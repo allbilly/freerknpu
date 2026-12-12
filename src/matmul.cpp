@@ -126,9 +126,17 @@ static int pack_weight(freerknpu_device & d, buffer & b, uint32_t n, uint32_t k,
     return 0;
 }
 
+// 112 rows at K=576 is the four-bank limit. The tinygrad recipe only qualified 64,
+// so this was checked against the exact CPU reference on this board.
+static uint32_t tile_cap() {
+    const char * e = getenv("FREERKNPU_TILE");
+    uint32_t cap = e ? (uint32_t) atoi(e) : 112u;
+    return cap ? cap : 112u;
+}
+
 static int run_tiles(freerknpu_device & d, uint32_t m, uint32_t n, uint32_t k,
                      const uint16_t * a, float * c, const buffer & wbuf, bool sync_weight) {
-    const uint32_t tile = std::min({ m, 64u, 65536u/k });
+    const uint32_t tile = std::min({ m, tile_cap(), 65536u/k });
     int rc;
     if ((rc = d.reserve(d.a, tile*k*2)) || (rc = d.reserve(d.c, tile*n*4)) ||
         (rc = d.reserve(d.commands, 4096)) || (!d.rocket && (rc = d.reserve(d.task, 4096)))) {
