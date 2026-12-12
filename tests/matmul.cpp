@@ -1,0 +1,183 @@
+#include "freerknpu.h"
+
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iterator>
+#include <random>
+#include <sys/resource.h>
+#include <thread>
+#include <vector>
+
+struct Shape {
+    uint32_t m, n, k;
+};
+
+static bool rejects_invalid(freerknpu_device *dev) {
+    uint16_t a[32]{}, w[32 * 32]{};
+    float out[32]{};
+    const Shape invalid[] = {
+        {0, 32, 32}, {513, 32, 32}, {1, 0, 32}, {1, 32, 0},
+        {1, 33, 32}, {1, 32, 33}, {1, 4128, 32}, {1, 32, 4128},
+    };
+    for (auto [m, n, k] : invalid) {
+        int rc = freerknpu_matmul(dev, m, n, k, a, w, out);
+        if (rc != -EINVAL) {
+            std::fprintf(stderr, "invalid M=%u N=%u K=%u returned %d\n", m, n, k, rc);
+            return false;
+        }
+    }
+    if (freerknpu_matmul(nullptr, 1, 32, 32, a, w, out) != -EINVAL ||
+        freerknpu_matmul(dev, 1, 32, 32, nullptr, w, out) != -EINVAL ||
+        freerknpu_matmul(dev, 1, 32, 32, a, nullptr, out) != -EINVAL ||
+        freerknpu_matmul(dev, 1, 32, 32, a, w, nullptr) != -EINVAL) {
+        std::fprintf(stderr, "expected -EINVAL for null matmul arguments\n");
+        return false;
+    }
+    a[0] = 0x7c00;
+    if (freerknpu_matmul(dev, 1, 32, 32, a, w, out) != -ERANGE) return false;
+    a[0] = 0;
+    w[0] = 0x7e00;
+    return freerknpu_matmul(dev, 1, 32, 32, a, w, out) == -ERANGE;
+}
+
+static bool accuracy(freerknpu_device *dev, Shape shape, std::mt19937 &rng) {
+    auto [m, n, k] = shape;
+    std::vector<uint16_t> a(m * k), w(n * k);
+    std::vector<float> cpu_a(a.size()), cpu_w(w.size()), out(m * n, NAN);
+    auto fill = [&](auto &bits, auto &values) {
+        constexpr struct { uint16_t bits; float value; } samples[] = {
+            {0, 0}, {0x3000, 0.125f}, {0x3400, 0.25f}, {0x3800, 0.5f}, {0x3a00, 0.75f}, {0x3c00, 1},
+        };
+        for (size_t i = 0; i < bits.size(); ++i) {
+            auto sample = samples[rng() % std::size(samples)];
+            bool negative = rng() & 1;
+            bits[i] = sample.bits | (negative ? 0x8000 : 0);
+            values[i] = negative ? -sample.value : sample.value;
+        }
+    };
+    fill(a, cpu_a);
+    fill(w, cpu_w);
+    int rc = freerknpu_matmul(dev, m, n, k, a.data(), w.data(), out.data());
+    if (rc) {
+        std::fprintf(stderr, "M=%u N=%u K=%u returned %d\n", m, n, k, rc);
+        return false;
+    }
+    for (uint32_t i = 0; i < m; ++i) {
+        for (uint32_t j = 0; j < n; ++j) {
+            float expected = 0;
+            for (uint32_t p = 0; p < k; ++p)
+                expected += cpu_a[i * k + p] * cpu_w[j * k + p];
+            float got = out[i * n + j];
+            // All products are multiples of 1/64 and every partial sum fits FP32 exactly.
+            if (got != expected) {
+                std::fprintf(stderr, "M=%u N=%u K=%u [%u,%u] got %g expected %g\n",
+                             m, n, k, i, j, got, expected);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool precision(freerknpu_device *dev) {
+    uint16_t a[64]{}, w[32 * 64]{};
+    float out[32]{};
+    a[0] = a[32] = 0x3c00; // 1
+    w[0] = 0x3c00;
+    w[32] = 0x0c00; // 2^-12
+    w[64] = 0x7bff;
+    w[128] = 0xfbff;
+    w[192] = 0x0400;
+    int rc = freerknpu_matmul(dev, 1, 32, 64, a, w, out);
+    if (rc) {
+        std::fprintf(stderr, "precision probe returned %d\n", rc);
+        return false;
+    }
+    std::printf("1 + 2^-12 across K lanes 0 and 32: got %.9g, FP32 1.00024414, "
+                "FP16 round-to-nearest 1; this probe cannot identify internal precision\n", out[0]);
+    if (out[0] != 1 + 0x1p-12f ||
+        out[1] != 65504 || out[2] != -65504 || out[3] != 0x1p-14f) {
+        std::fprintf(stderr, "probe outputs: %.9g %.9g %.9g %.9g\n", out[0], out[1], out[2], out[3]);
+        return false;
+    }
+    // Both factors are normal halves. Vary the product through the FP32 rounding boundary.
+    a[32] = 0x0c00;
+    for (int p = 12; p <= 26; ++p) {
+        w[p*64] = 0x3c00;
+        w[p*64 + 32] = uint16_t((27 - p) << 10);
+    }
+    if (freerknpu_matmul(dev, 1, 32, 64, a, w, out)) return false;
+    for (int p = 12; p <= 26; ++p) {
+        float expected = 1.0f + std::ldexp(1.0f, -p);
+        std::printf("1 + 2^-%d: got %a, FP32 %a\n", p, out[p], expected);
+        if (out[p] != expected) return false;
+    }
+    return true;
+}
+
+static bool mapping_failure(freerknpu_device *dev) {
+    uint16_t a[32]{}, w[32 * 32]{};
+    float out[32]{};
+    rlimit saved;
+    if (getrlimit(RLIMIT_AS, &saved)) return false;
+    rlimit limit = { 1, saved.rlim_max };
+    if (setrlimit(RLIMIT_AS, &limit)) return false;
+    int rc = freerknpu_matmul(dev, 1, 32, 32, a, w, out);
+    if (setrlimit(RLIMIT_AS, &saved)) return false;
+    return rc == -ENOMEM && freerknpu_matmul(dev, 1, 32, 32, a, w, out) == -EIO;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2 || (std::strcmp(argv[1], "rknpu") && std::strcmp(argv[1], "rocket"))) {
+        std::fprintf(stderr, "usage: %s rknpu|rocket\n", argv[0]);
+        return 2;
+    }
+    freerknpu_device *dev = nullptr;
+    if (freerknpu_open(&dev, "invalid") != -EINVAL || dev) return 1;
+    int rc = freerknpu_open(&dev, argv[1]);
+    if (rc) {
+        std::fprintf(stderr, "open %s returned %d\n", argv[1], rc);
+        return rc == -ENODEV ? 77 : 1;
+    }
+    std::mt19937 rng(42);
+    const Shape shapes[] = {
+        {1, 32, 32}, {17, 96, 64}, {17, 96, 64}, {512, 32, 32},
+        {1, 4096, 32}, {2, 64, 4096}, {1, 32, 32}, {65, 192, 576}, {33, 576, 1536},
+    };
+    bool ok = rejects_invalid(dev) && precision(dev);
+    for (Shape shape : shapes) {
+        if (!ok) break;
+        ok = accuracy(dev, shape, rng);
+    }
+    if (ok) {
+        freerknpu_device *other = nullptr;
+        ok = freerknpu_open(&other, argv[1]) == 0;
+        if (ok) {
+            bool second_ok = false;
+            std::thread worker([&] {
+                std::mt19937 second_rng(43);
+                second_ok = accuracy(other, shapes[1], second_rng);
+            });
+            ok = accuracy(dev, shapes[1], rng);
+            worker.join();
+            ok = ok && second_ok;
+        }
+        freerknpu_close(other);
+    }
+    freerknpu_close(dev);
+    if (ok) {
+        if (freerknpu_open(&dev, argv[1])) return 1;
+        ok = mapping_failure(dev);
+        freerknpu_close(dev);
+        if (!ok) std::fprintf(stderr, "failed mapping did not retire the device\n");
+    }
+    if (ok) {
+        if (freerknpu_open(&dev, argv[1])) return 1;
+        ok = accuracy(dev, shapes[0], rng);
+        freerknpu_close(dev);
+    }
+    return ok ? 0 : 1;
+}

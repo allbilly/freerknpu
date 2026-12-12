@@ -1,0 +1,23 @@
+#pragma once
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct freerknpu_device;
+
+// Return zero or negative errno. NULL selects FREERKNPU_DRIVER or "auto".
+int freerknpu_open(struct freerknpu_device ** out, const char * driver);
+// Wait for all callers to finish before closing.
+void freerknpu_close(struct freerknpu_device * device);
+
+// Synchronous C[M,N] = A[M,K] W[N,K]^T. Disjoint contiguous row-major arrays.
+// A and W contain finite IEEE binary16 bits. M=1..512, N,K=32..4096 in steps of 32.
+// On error discard the output. Reopen after a driver error.
+int freerknpu_matmul(struct freerknpu_device * device, uint32_t m, uint32_t n, uint32_t k,
+                     const uint16_t * a, const uint16_t * w, float * c);
+
+#ifdef __cplusplus
+}
+#endif
