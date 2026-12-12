@@ -17,6 +17,8 @@ cmake --install build
 
 For `libfreerknpu.a`, configure a separate build directory with `-DBUILD_SHARED_LIBS=OFF`. CMake consumers use `find_package(freerknpu CONFIG REQUIRED)` and link `freerknpu::freerknpu`.
 
+To build the operator benchmark, add `-DFREERKNPU_BUILD_EXAMPLES=ON` and run `build/freerknpu-bench rknpu` or `build/freerknpu-bench rocket`. It sweeps SmolLM2 projection shapes and prints microseconds per call and GFLOPS.
+
 Run `build/test-matmul rknpu` and `build/test-matmul rocket` on the respective kernels. Exit 77 means unavailable, not verified. Each successful trace line follows a completed output sync. The runtime has no CPU implementation.
 
 ## Contract
