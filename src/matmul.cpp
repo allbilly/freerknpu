@@ -4,11 +4,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <sys/file.h>
 
 // RK3588 streaming FP16 sequence from tinygrad-npu's _matmul_body.
 // Write inactive fields too: the previous job may have used different modes.
-static uint32_t emit(freerknpu_device & d, uint32_t m, uint32_t n, uint32_t k) {
+static uint32_t emit(freerknpu_device & d, uint32_t m, uint32_t n, uint32_t k, uint32_t w_dma) {
     auto * words = static_cast<uint64_t *>(d.commands.ptr);
     uint32_t count = 0;
     auto write = [&](uint64_t target, uint32_t reg, uint32_t value = 0) {
@@ -50,7 +51,7 @@ static uint32_t emit(freerknpu_device & d, uint32_t m, uint32_t n, uint32_t k) {
     write(cna, 0x1088, k);
     write(cna, 0x1100);
     write(cna, 0x1104);
-    write(cna, 0x1110, d.w.dma);
+    write(cna, 0x1110, w_dma);
     for (uint32_t r = 0x1140; r <= 0x1184; r += 4) {
         write(cna, r);
     }
@@ -108,16 +109,12 @@ static uint32_t emit(freerknpu_device & d, uint32_t m, uint32_t n, uint32_t k) {
     return body;
 }
 
-static int compute(freerknpu_device & d, uint32_t m, uint32_t n, uint32_t k,
-                   const uint16_t * a, const uint16_t * w, float * c) {
-    const uint32_t tile = std::min({ m, 64u, 65536u/k });
-    int rc;
-    if ((rc = d.reserve(d.a, tile*k*2)) || (rc = d.reserve(d.w, n*k*2)) ||
-        (rc = d.reserve(d.c, tile*n*4)) || (rc = d.reserve(d.commands, 4096)) ||
-        (!d.rocket && (rc = d.reserve(d.task, 4096)))) {
+static int pack_weight(freerknpu_device & d, buffer & b, uint32_t n, uint32_t k, const uint16_t * w) {
+    int rc = d.reserve(b, n*k*2);
+    if (rc) {
         return rc;
     }
-    auto * weights = static_cast<uint16_t *>(d.w.ptr);
+    auto * weights = static_cast<uint16_t *>(b.ptr);
     for (uint32_t j = 0; j < n; j += 16) {
         for (uint32_t p = 0; p < k; p += 32) {
             for (uint32_t lane = 0; lane < 16; ++lane) {
@@ -125,6 +122,17 @@ static int compute(freerknpu_device & d, uint32_t m, uint32_t n, uint32_t k,
                 weights += 32;
             }
         }
+    }
+    return 0;
+}
+
+static int run_tiles(freerknpu_device & d, uint32_t m, uint32_t n, uint32_t k,
+                     const uint16_t * a, float * c, const buffer & wbuf, bool sync_weight) {
+    const uint32_t tile = std::min({ m, 64u, 65536u/k });
+    int rc;
+    if ((rc = d.reserve(d.a, tile*k*2)) || (rc = d.reserve(d.c, tile*n*4)) ||
+        (rc = d.reserve(d.commands, 4096)) || (!d.rocket && (rc = d.reserve(d.task, 4096)))) {
+        return rc;
     }
     for (uint32_t base = 0; base < m; base += tile) {
         uint32_t rows = std::min(tile, m - base);
@@ -135,7 +143,7 @@ static int compute(freerknpu_device & d, uint32_t m, uint32_t n, uint32_t k,
                 input += 8;
             }
         }
-        rc = d.run(emit(d, rows, n, k));
+        rc = d.run(wbuf, emit(d, rows, n, k, wbuf.dma), sync_weight);
         if (rc) {
             return rc;
         }
@@ -152,6 +160,15 @@ static int compute(freerknpu_device & d, uint32_t m, uint32_t n, uint32_t k,
                 d.rocket ? "rocket" : "rknpu", m, n, k, (m + tile - 1)/tile);
     }
     return 0;
+}
+
+static int compute(freerknpu_device & d, uint32_t m, uint32_t n, uint32_t k,
+                   const uint16_t * a, const uint16_t * w, float * c) {
+    int rc = pack_weight(d, d.w, n, k, w);
+    if (rc) {
+        return rc;
+    }
+    return run_tiles(d, m, n, k, a, c, d.w, true);
 }
 
 int freerknpu_matmul(freerknpu_device * d, uint32_t m, uint32_t n, uint32_t k,
@@ -172,6 +189,93 @@ int freerknpu_matmul(freerknpu_device * d, uint32_t m, uint32_t n, uint32_t k,
         return -errno;
     }
     int rc = compute(*d, m, n, k, a, w, c);
+    if (!d->rocket && flock(d->fd, LOCK_UN) && !rc) {
+        rc = -errno;
+    }
+    d->failed = rc != 0;
+    return rc;
+}
+
+int freerknpu_weight_prepare(freerknpu_device * d, uint32_t n, uint32_t k,
+                             const uint16_t * w, freerknpu_weight ** out) {
+    if (!d || !w || !out) {
+        return -EINVAL;
+    }
+    *out = nullptr;
+    if (!n || n > 4096 || n % 32 || !k || k > 4096 || k % 32) {
+        return -EINVAL;
+    }
+    auto invalid = [](uint16_t x) { return (x & 0x7c00) == 0x7c00; };
+    if (std::any_of(w, w + (size_t) n*k, invalid)) {
+        return -ERANGE;
+    }
+
+    std::lock_guard<std::mutex> guard(d->lock);
+    if (d->failed) {
+        return -EIO;
+    }
+    auto * weight = new (std::nothrow) freerknpu_weight();
+    if (!weight) {
+        return -ENOMEM;
+    }
+    weight->dev = d;
+    weight->n = n;
+    weight->k = k;
+
+    int rc = pack_weight(*d, weight->packed, n, k, w);
+    if (!rc) {
+        rc = d->sync(weight->packed, true);
+        if (rc) {
+            d->failed = true;
+        }
+    }
+    if (rc) {
+        d->release(weight->packed);
+        delete weight;
+        return rc;
+    }
+    weight->next = d->weights;
+    d->weights = weight;
+    *out = weight;
+    return 0;
+}
+
+void freerknpu_weight_free(freerknpu_device * d, freerknpu_weight * weight) {
+    if (!d || !weight) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(d->lock);
+    freerknpu_weight ** p = &d->weights;
+    while (*p && *p != weight) {
+        p = &(*p)->next;
+    }
+    if (*p == weight) {
+        *p = weight->next;
+    }
+    d->release(weight->packed);
+    delete weight;
+}
+
+int freerknpu_matmul_prepared(freerknpu_device * d, uint32_t m, const uint16_t * a,
+                              const freerknpu_weight * weight, float * c) {
+    if (!d || !weight || weight->dev != d || !a || !c || !m || m > 512) {
+        return -EINVAL;
+    }
+    const uint32_t n = weight->n;
+    const uint32_t k = weight->k;
+    auto invalid = [](uint16_t x) { return (x & 0x7c00) == 0x7c00; };
+    if (std::any_of(a, a + (size_t) m*k, invalid)) {
+        return -ERANGE;
+    }
+
+    std::lock_guard<std::mutex> guard(d->lock);
+    if (d->failed) {
+        return -EIO;
+    }
+    if (!d->rocket && flock(d->fd, LOCK_EX)) {
+        return -errno;
+    }
+    int rc = run_tiles(*d, m, n, k, a, c, weight->packed, false);
     if (!d->rocket && flock(d->fd, LOCK_UN) && !rc) {
         rc = -errno;
     }

@@ -39,4 +39,8 @@ if(FREERKNPU_BUILD_EXAMPLES)
     add_executable(freerknpu-bench examples/bench.cpp)
     target_compile_features(freerknpu-bench PRIVATE cxx_std_17)
     target_link_libraries(freerknpu-bench PRIVATE freerknpu)
+
+    add_executable(freerknpu-bench-prepared examples/bench_prepared.cpp)
+    target_compile_features(freerknpu-bench-prepared PRIVATE cxx_std_17)
+    target_link_libraries(freerknpu-bench-prepared PRIVATE freerknpu)
 endif()

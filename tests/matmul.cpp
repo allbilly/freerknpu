@@ -40,7 +40,14 @@ static bool rejects_invalid(freerknpu_device *dev) {
     if (freerknpu_matmul(dev, 1, 32, 32, a, w, out) != -ERANGE) return false;
     a[0] = 0;
     w[0] = 0x7e00;
-    return freerknpu_matmul(dev, 1, 32, 32, a, w, out) == -ERANGE;
+    if (freerknpu_matmul(dev, 1, 32, 32, a, w, out) != -ERANGE) return false;
+
+    freerknpu_weight * weight = nullptr;
+    if (freerknpu_weight_prepare(dev, 31, 32, w, &weight) != -EINVAL || weight) return false;
+    if (freerknpu_weight_prepare(dev, 32, 32, w, &weight) != -ERANGE || weight) return false;
+    if (freerknpu_matmul_prepared(dev, 32, a, nullptr, out) != -EINVAL) return false;
+    freerknpu_weight_free(dev, nullptr);
+    return true;
 }
 
 static bool accuracy(freerknpu_device *dev, Shape shape, std::mt19937 &rng) {
@@ -60,26 +67,46 @@ static bool accuracy(freerknpu_device *dev, Shape shape, std::mt19937 &rng) {
     };
     fill(a, cpu_a);
     fill(w, cpu_w);
+    auto check = [&](const char * tag) {
+        for (uint32_t i = 0; i < m; ++i) {
+            for (uint32_t j = 0; j < n; ++j) {
+                float expected = 0;
+                for (uint32_t p = 0; p < k; ++p)
+                    expected += cpu_a[i * k + p] * cpu_w[j * k + p];
+                float got = out[i * n + j];
+                // All products are multiples of 1/64 and every partial sum fits FP32 exactly.
+                if (got != expected) {
+                    std::fprintf(stderr, "M=%u N=%u K=%u [%u,%u] %s got %g expected %g\n",
+                                 m, n, k, i, j, tag, got, expected);
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
     int rc = freerknpu_matmul(dev, m, n, k, a.data(), w.data(), out.data());
     if (rc) {
         std::fprintf(stderr, "M=%u N=%u K=%u returned %d\n", m, n, k, rc);
         return false;
     }
-    for (uint32_t i = 0; i < m; ++i) {
-        for (uint32_t j = 0; j < n; ++j) {
-            float expected = 0;
-            for (uint32_t p = 0; p < k; ++p)
-                expected += cpu_a[i * k + p] * cpu_w[j * k + p];
-            float got = out[i * n + j];
-            // All products are multiples of 1/64 and every partial sum fits FP32 exactly.
-            if (got != expected) {
-                std::fprintf(stderr, "M=%u N=%u K=%u [%u,%u] got %g expected %g\n",
-                             m, n, k, i, j, got, expected);
-                return false;
-            }
-        }
+    if (!check("matmul")) {
+        return false;
     }
-    return true;
+
+    freerknpu_weight * weight = nullptr;
+    rc = freerknpu_weight_prepare(dev, n, k, w.data(), &weight);
+    if (rc) {
+        std::fprintf(stderr, "M=%u N=%u K=%u prepare returned %d\n", m, n, k, rc);
+        return false;
+    }
+    std::fill(out.begin(), out.end(), NAN);
+    rc = freerknpu_matmul_prepared(dev, m, a.data(), weight, out.data());
+    freerknpu_weight_free(dev, weight);
+    if (rc) {
+        std::fprintf(stderr, "M=%u N=%u K=%u prepared returned %d\n", m, n, k, rc);
+        return false;
+    }
+    return check("prepared");
 }
 
 static bool precision(freerknpu_device *dev) {

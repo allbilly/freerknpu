@@ -147,6 +147,12 @@ int freerknpu_device::release(buffer & b) {
 
 void freerknpu_close(freerknpu_device * d) {
     if (d) {
+        while (d->weights) {
+            freerknpu_weight * w = d->weights;
+            d->weights = w->next;
+            d->release(w->packed);
+            delete w;
+        }
         d->release(d->task);
         d->release(d->commands);
         d->release(d->c);
@@ -224,26 +230,28 @@ int freerknpu_device::sync(const buffer & b, bool to_device) {
     return call(fd, _IOW('d', 0x42, rocket_prep), &req);
 }
 
-int freerknpu_device::run(uint32_t body_words) {
+int freerknpu_device::run(const buffer & wbuf, uint32_t body_words, bool sync_weight) {
     int rc;
-    for (auto * b : { &a, &w, &commands, &c }) {
+    if (sync_weight && (rc = sync(wbuf, true))) {
+        return rc;
+    }
+    for (auto * b : { &a, &commands, &c }) {
         if ((rc = sync(*b, true))) {
             return rc;
         }
     }
     if (rocket) {
         rocket_task desc = { commands.dma, body_words + 4 };
-        uint32_t inputs[] = { commands.handle, a.handle, w.handle };
+        uint32_t inputs[] = { commands.handle, a.handle, wbuf.handle };
         rocket_job job = { uintptr_t(&desc), uintptr_t(inputs), uintptr_t(&c.handle), 1, sizeof(desc), 3, 1 };
         rocket_submit req = { uintptr_t(&job), 1, sizeof(job), 0 };
         if ((rc = call(fd, _IOW('d', 0x41, rocket_submit), &req))) {
             return rc;
         }
         // Wait on the output fence before reusing any input.
-        for (auto * b : { &c, &commands, &a, &w }) {
-            if ((rc = sync(*b, false))) {
-                return rc;
-            }
+        if ((rc = sync(c, false)) || (rc = sync(commands, false)) || (rc = sync(a, false)) ||
+            (rc = sync(wbuf, false))) {
+            return rc;
         }
         return 0;
     }
