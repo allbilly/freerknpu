@@ -101,6 +101,15 @@ static bool accuracy(freerknpu_device *dev, Shape shape, std::mt19937 &rng) {
     }
     std::fill(out.begin(), out.end(), NAN);
     rc = freerknpu_matmul_prepared(dev, m, a.data(), weight, out.data());
+    if (!rc && m == 1) {
+        if (!check("prepared")) {
+            freerknpu_weight_free(dev, weight);
+            return false;
+        }
+        fill(a, cpu_a);
+        std::fill(out.begin(), out.end(), NAN);
+        rc = freerknpu_matmul_prepared(dev, m, a.data(), weight, out.data());
+    }
     freerknpu_weight_free(dev, weight);
     if (rc) {
         std::fprintf(stderr, "M=%u N=%u K=%u prepared returned %d\n", m, n, k, rc);
@@ -157,6 +166,18 @@ static bool mapping_failure(freerknpu_device *dev) {
     return rc == -ENOMEM && freerknpu_matmul(dev, 1, 32, 32, a, w, out) == -EIO;
 }
 
+static bool exclusive_session(std::mt19937 &rng) {
+    freerknpu_device *dev = nullptr, *other = nullptr;
+    if (freerknpu_open(&dev, "rknpu-exclusive")) return false;
+    bool ok = accuracy(dev, {1, 1536, 576}, rng) &&
+              freerknpu_open(&other, "rknpu-exclusive") == -EWOULDBLOCK && !other;
+    freerknpu_close(other);
+    freerknpu_close(dev);
+    if (!ok || freerknpu_open(&dev, "rknpu-exclusive")) return false;
+    freerknpu_close(dev);
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 || (std::strcmp(argv[1], "rknpu") && std::strcmp(argv[1], "rocket"))) {
         std::fprintf(stderr, "usage: %s rknpu|rocket\n", argv[0]);
@@ -173,6 +194,10 @@ int main(int argc, char **argv) {
     const Shape shapes[] = {
         {1, 32, 32}, {17, 96, 64}, {17, 96, 64}, {512, 32, 32},
         {1, 4096, 32}, {2, 64, 4096}, {1, 32, 32}, {65, 192, 576}, {33, 576, 1536},
+        {113, 1536, 576}, {1, 192, 576}, {43, 576, 1536}, {1, 1536, 576},
+        {337, 544, 576}, {144, 96, 1024}, {176, 128, 1536}, {1, 192, 576},
+        {288, 512, 1536}, {304, 544, 1536}, {512, 576, 1536}, {1, 576, 1536},
+        {512, 192, 576}, {257, 192, 576},
     };
     bool ok = rejects_invalid(dev) && precision(dev);
     for (Shape shape : shapes) {
@@ -195,6 +220,10 @@ int main(int argc, char **argv) {
         freerknpu_close(other);
     }
     freerknpu_close(dev);
+    if (ok && !std::strcmp(argv[1], "rknpu")) {
+        ok = exclusive_session(rng);
+        if (!ok) std::fprintf(stderr, "exclusive session or lock release failed\n");
+    }
     if (ok) {
         if (freerknpu_open(&dev, argv[1])) return 1;
         ok = mapping_failure(dev);

@@ -1,8 +1,10 @@
 #include "freerknpu.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 struct shape {
@@ -12,6 +14,7 @@ struct shape {
 
 int main(int argc, char ** argv) {
     const char * driver = argc > 1 ? argv[1] : nullptr;
+    const bool sweep = argc > 2 && !std::strcmp(argv[2], "sweep");
     freerknpu_device * dev = nullptr;
     int rc = freerknpu_open(&dev, driver);
     if (rc) {
@@ -19,7 +22,8 @@ int main(int argc, char ** argv) {
         return rc == -ENODEV ? 77 : 1;
     }
 
-    const shape shapes[] = {
+    // Default is the SmolLM2 comparison set. "sweep" adds the M ramp.
+    const shape parity[] = {
         { 512,  576,  576, "attn q/o" },
         { 512, 1536,  576, "ffn up" },
         { 512,  576, 1536, "ffn down" },
@@ -29,6 +33,17 @@ int main(int argc, char ** argv) {
         {   1, 1536,  576, "ffn up" },
         {   1,  576, 1536, "ffn down" },
     };
+    const shape ramp[] = {
+        {  16, 1536,  576, "ffn up" },
+        {  32, 1536,  576, "ffn up" },
+        {  64, 1536,  576, "ffn up" },
+        { 128, 1536,  576, "ffn up" },
+        { 256, 1536,  576, "ffn up" },
+    };
+    std::vector<shape> shapes(parity, parity + 8);
+    if (sweep) {
+        shapes.insert(shapes.end(), ramp, ramp + 5);
+    }
 
     std::printf("%-9s %4s %5s %5s %12s %12s %10s\n", "op", "M", "N", "K", "prepare_ms", "us/call", "GFLOPS");
     for (const auto & s : shapes) {
@@ -61,6 +76,11 @@ int main(int argc, char ** argv) {
         freerknpu_weight_free(dev, weight);
         if (rc) {
             std::fprintf(stderr, "%s M=%u N=%u K=%u: %d\n", s.name, s.m, s.n, s.k, rc);
+            freerknpu_close(dev);
+            return 1;
+        }
+        if (!std::all_of(c.begin(), c.end(), [&](float x) { return x == s.k * 0.5f; })) {
+            std::fprintf(stderr, "wrong output M=%u N=%u K=%u\n", s.m, s.n, s.k);
             freerknpu_close(dev);
             return 1;
         }

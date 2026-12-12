@@ -1,4 +1,7 @@
 @PACKAGE_INIT@
 include(CMakeFindDependencyMacro)
 find_dependency(Threads)
+if("@FREERKNPU_NEEDS_OPENMP@" AND NOT "@BUILD_SHARED_LIBS@")
+    find_dependency(OpenMP COMPONENTS CXX)
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/freerknpuTargets.cmake")

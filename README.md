@@ -19,6 +19,8 @@ For `libfreerknpu.a`, configure a separate build directory with `-DBUILD_SHARED_
 
 To build the operator benchmark, add `-DFREERKNPU_BUILD_EXAMPLES=ON` and run `build/freerknpu-bench rknpu` or `build/freerknpu-bench rocket`. It sweeps SmolLM2 projection shapes and prints microseconds per call and GFLOPS.
 
+Run `taskset -c 4-7 build/freerknpu-bench-prepared rknpu` for steady-state latency. It reports weight preparation separately and checks the output after timing. The vendor path uses NPU core 0. On AArch64 with OpenMP, large transfers can use up to four CPU threads and RK3588 userspace cache maintenance instructions. Configure with `-DFREERKNPU_OPENMP=OFF` for serial transfers and kernel cache synchronization. Setting `FREERKNPU_TILE` selects the basic tiled path for experiments.
+
 Run `build/test-matmul rknpu` and `build/test-matmul rocket` on the respective kernels. Exit 77 means unavailable, not verified. Each successful trace line follows a completed output sync. The runtime has no CPU implementation.
 
 ## Contract
@@ -29,7 +31,9 @@ Include `freerknpu.h`. Call `freerknpu_open(&device, NULL)` to try vendor DRM, t
 
 The NPU multiplies half inputs. A two-product probe preserved `1 + 2^-23` but rounded `1 + 2^-24` to 1 on vendor hardware. That tests the returned value, not the width or rounding of every internal reduction. Do not rely on IEEE F32 accumulation or subnormal preservation.
 
-Calls on one handle serialize. Each vendor matmul takes an advisory exclusive lock on the card; clients that ignore it are not protected. Stop all callers before `freerknpu_close(device)`. After a driver failure discard the result, close and investigate kernel errors before reopening. The library does not reset hardware, select another domain, change clocks or change thread affinity.
+Calls on one handle serialize. The default vendor mode takes an advisory card lock per matmul. For a dedicated session, pass `"rknpu-exclusive"` to `freerknpu_open` or run `taskset -c 4-7 build/freerknpu-bench-prepared rknpu-exclusive`. This mode takes the same lock at open and releases it at close. A competing exclusive open returns `-EWOULDBLOCK`. Regular vendor calls on other handles wait until the exclusive handle closes. The lock only coordinates clients that honor it.
+
+Stop all callers before `freerknpu_close(device)`. After a driver failure discard the result, close and investigate kernel errors before reopening. The library does not reset hardware, select another domain, change clocks or change thread affinity.
 
 ## Sources
 

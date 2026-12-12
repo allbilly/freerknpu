@@ -9,6 +9,7 @@ struct freerknpu_device;
 struct freerknpu_weight;
 
 // Return zero or negative errno. NULL selects FREERKNPU_DRIVER or "auto".
+// "rknpu-exclusive" holds the vendor card lock until close. Returns -EWOULDBLOCK if busy.
 int freerknpu_open(struct freerknpu_device ** out, const char * driver);
 // Wait for all callers to finish before closing.
 void freerknpu_close(struct freerknpu_device * device);
