@@ -12,9 +12,9 @@ struct mem_destroy { uint32_t handle, pad; uint64_t object; };
 struct mem_sync { uint32_t flags, pad; uint64_t object, offset, size; };
 struct vendor_task { uint32_t flags, index, enable, interrupt, clear, status, count, offset; uint64_t commands; };
 struct vendor_submit {
-    uint32_t flags = 1 | 4, timeout_ms = 6000, start, count, counter, priority;
+    uint32_t flags = 1 | 4, timeout_ms = 6000, start, count = 1, counter, priority;
     uint64_t task_object; uint32_t domain, pad; uint64_t base, elapsed;
-    uint32_t mask = 1; int32_t fence = -1; struct { uint32_t start, count; } cores[5];
+    uint32_t mask = 1; int32_t fence = -1; struct { uint32_t start, count; } cores[5] = {{0,1}};
 };
 static_assert(sizeof(vendor_submit) == 104 && sizeof(vendor_task) == 40);
 // Linux include/uapi/drm/rocket_accel.h (MIT, Tomeu Vizoso).
@@ -26,8 +26,7 @@ struct rocket_job { uint64_t tasks, inputs, outputs; uint32_t count, stride, n_i
 struct rocket_submit { uint64_t jobs; uint32_t count, stride; uint64_t reserved; };
 static_assert(sizeof(rocket_job) == 40 && sizeof(rocket_submit) == 24);
 int call(int fd, unsigned long op, void * data) { return ioctl(fd, op, data) < 0 ? -errno : 0; }
-int discover(bool rocket) {
-    int error = -ENODEV;
+int discover(bool rocket, int error = -ENODEV) {
     for (int i = 0; i < 64; ++i) {
         char path[64], name[32] = {};
         snprintf(path, sizeof(path), rocket ? "/dev/accel/accel%d" : "/dev/dri/card%d", i);
@@ -48,7 +47,7 @@ int freerknpu_open(freerknpu_device ** out, const char * driver) {
     bool automatic = !driver || !strcmp(driver, "auto"), rocket = driver && !strcmp(driver, "rocket");
     const bool exclusive = driver && !strcmp(driver, "rknpu-exclusive");
     if (!automatic && !rocket && !exclusive && strcmp(driver, "rknpu")) return -EINVAL;
-    FILE * file = fopen("/proc/device-tree/compatible", "rb");
+    FILE *file = fopen("/proc/device-tree/compatible", "rb");
     if (!file) return -ENODEV;
     char compatible[256] = {}; bool rk3588 = false;
     size_t len = fread(compatible, 1, sizeof(compatible) - 1, file);
@@ -57,10 +56,7 @@ int freerknpu_open(freerknpu_device ** out, const char * driver) {
         rk3588 |= !strcmp(p, "rockchip,rk3588") || !strcmp(p, "rockchip,rk3588s");
     if (!rk3588) return -ENODEV;
     int fd = discover(rocket);
-    if (fd < 0 && automatic) {
-        rocket = true;
-        if (int other = discover(true); other != -ENODEV) fd = other;
-    }
+    if (fd < 0 && automatic) { rocket = true; fd = discover(true, fd); }
     if (fd < 0) return fd;
     if (exclusive && flock(fd, LOCK_EX | LOCK_NB)) { int rc = -errno; close(fd); return rc; }
     *out = new (std::nothrow) freerknpu_device{fd, rocket, !rocket && !exclusive};
@@ -128,30 +124,26 @@ int freerknpu_device::sync(const buffer & b, bool to_device) {
     mem_sync req = {to_device ? 1u : 2u, 0, b.object, 0, b.active_bytes};
     return call(fd, _IOWR('d', 0x45, mem_sync), &req);
 }
-int freerknpu_device::run(const buffer & wbuf, uint32_t body_words, uint32_t tasks) {
+int freerknpu_device::submit(const buffer & wbuf, uint32_t body_words) {
     int rc;
-    if ((rc = sync(a, true)) || (rocket && body_words && (rc = sync(commands, true))) || (rc = sync(c, true))) return rc;
-    if (!rocket) return (rc = submit(body_words, tasks)) ? rc : sync(c, false);
-    rocket_task desc = {commands.dma, body_words + 4};
-    uint32_t inputs[] = {commands.handle, a.handle, wbuf.handle};
-    rocket_job job = {uintptr_t(&desc), uintptr_t(inputs), uintptr_t(&c.handle), 1, sizeof(desc), 3, 1};
-    rocket_submit req = {uintptr_t(&job), 1, sizeof(job), 0};
-    if ((rc = call(fd, _IOW('d', 0x41, rocket_submit), &req))) return rc;
-    if ((rc = sync(c, false)) || (rc = sync(commands, false)) || (rc = sync(a, false))) return rc;
-    return sync(wbuf, false);
-}
-int freerknpu_device::submit(uint32_t body_words, uint32_t tasks) {
+    if (body_words && (rc = sync(commands, true))) return rc;
+    if (rocket) {
+        rocket_task desc = {commands.dma, body_words + 4};
+        uint32_t inputs[] = {commands.handle, a.handle, wbuf.handle};
+        rocket_job job = {uintptr_t(&desc), uintptr_t(inputs), uintptr_t(&c.handle), 1, sizeof(desc), 3, 1};
+        rocket_submit req = {uintptr_t(&job), 1, sizeof(job), 0};
+        if ((rc = sync(wbuf, true)) || (rc = call(fd, _IOW('d', 0x41, rocket_submit), &req))) return rc;
+        if ((rc = sync(c, false)) || (rc = sync(commands, false)) || (rc = sync(a, false))) return rc;
+        return sync(wbuf, false);
+    }
     if (body_words) {
-        if (int rc = sync(commands, true)) return rc;
         auto * desc = static_cast<vendor_task *>(task.ptr);
-        const uint32_t stride = commands.active_bytes / tasks;
-        for (uint32_t i = 0; i < tasks; ++i)
-            desc[i] = {0, 0, 0xd, 0x300, 0x1ffff, 0, body_words, 0, commands.dma + i*stride};
-        task.active_bytes = tasks * sizeof(*desc);
+        *desc = {0, 0, 0xd, 0x300, 0x1ffff, 0, body_words, 0, commands.dma};
+        task.active_bytes = sizeof(*desc);
         if (int rc = sync(task, true)) return rc;
     }
     vendor_submit req = {};
-    req.count = req.cores[0].count = tasks; req.task_object = task.object;
-    int rc = call(fd, _IOWR('d', 0x41, vendor_submit), &req);
+    req.task_object = task.object;
+    rc = call(fd, _IOWR('d', 0x41, vendor_submit), &req);
     submit_failed = rc != 0; return rc;
 }

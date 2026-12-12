@@ -41,6 +41,5 @@ struct freerknpu_device {
     int release(buffer & b);
     int reserve(buffer & b, uint32_t bytes);
     int sync(const buffer & b, bool to_device);
-    int run(const buffer & wbuf, uint32_t body_words, uint32_t tasks);
-    int submit(uint32_t body_words, uint32_t tasks);
+    int submit(const buffer & wbuf, uint32_t body_words);
 };

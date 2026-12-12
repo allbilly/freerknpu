@@ -45,6 +45,16 @@ static bool rejects_invalid(freerknpu_device *dev) {
     freerknpu_weight * weight = nullptr;
     if (freerknpu_weight_prepare(dev, 31, 32, w, &weight) != -EINVAL || weight) return false;
     if (freerknpu_weight_prepare(dev, 32, 32, w, &weight) != -ERANGE || weight) return false;
+    w[0] = 0;
+    for (int i = 0; i < 32; ++i) {
+        w[31*32+i] = 0xfc00;
+        if (freerknpu_matmul(dev, 1, 32, 32, a, w, out) != -ERANGE) return false;
+        w[31*32+i] = 0;
+        a[i] = 0xfe00;
+        if (freerknpu_matmul(dev, 1, 32, 32, a, w, out) != -ERANGE) return false;
+        a[i] = 0;
+    }
+    if (freerknpu_matmul(dev, 1, 32, 32, a, w, out)) return false;
     if (freerknpu_matmul_prepared(dev, 32, a, nullptr, out) != -EINVAL) return false;
     freerknpu_weight_free(dev, nullptr);
     return true;
