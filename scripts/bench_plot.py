@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Plot FreeRKNPU M/N/K sweep CSVs as 3D GFLOPS and latency surfaces.
+"""Plot FreeRKNPU M/N/K sweep CSVs.
 
-Inputs are CSVs from scripts/bench_sweep.sh. Each backend, mode and M gets
-one figure with GFLOPS and latency panels. N and K are the horizontal axes.
-Pass --input once per CSV. Requires numpy and matplotlib.
+Each backend, mode and M gets one figure with GFLOPS and latency surfaces.
+Log-log roofline charts use green for FreeRKNPU, red for RKNN, squares for
+prepared weights and circles for unprepared weights. Pass --input once per
+CSV. Requires numpy and matplotlib.
 """
 import argparse
 import csv
 import os
+import statistics
 import sys
 from collections import defaultdict
 
@@ -19,6 +21,13 @@ try:
     import numpy as np
 except ImportError:
     sys.exit("bench_plot.py needs numpy and matplotlib")
+
+# LPDDR4X at 2112 MHz on a 64-bit bus: 2112e6 * 8 bytes * 2 (DDR) / 1e9.
+# This is the whole-interface theoretical peak, not the NPU-accessible peak.
+THEORETICAL_DDR_GBPS = 33.792
+
+FREE_COLOR = "#16A34A"
+RKNN_COLOR = "#DC2626"
 
 
 def parse_args():
@@ -36,9 +45,17 @@ def parse_args():
 
 def load(paths):
     rows = []
+    clocks = set()
     for path in paths:
         with open(path, newline="", encoding="utf-8") as f:
-            lines = [line for line in f if not line.startswith("#")]
+            lines = []
+            for line in f:
+                if line.startswith("#"):
+                    for token in line.split():
+                        if token.startswith("clocks="):
+                            clocks.add(token.split("=", 1)[1])
+                    continue
+                lines.append(line)
         for row in csv.DictReader(lines):
             try:
                 if int(row["error"]) != 0:
@@ -56,15 +73,229 @@ def load(paths):
                 )
             except (KeyError, TypeError, ValueError):
                 continue
-    return rows
+    return rows, clocks
+
+
+def tensor_flops(row):
+    return 2.0 * row["m"] * row["n"] * row["k"]
+
+
+def logical_bytes(row):
+    return 2.0 * row["m"] * row["k"] + 2.0 * row["n"] * row["k"] + 4.0 * row["m"] * row["n"]
+
+
+def arithmetic_intensity(row):
+    return tensor_flops(row) / logical_bytes(row)
+
+
+def achieved_gflops(row):
+    return tensor_flops(row) / row["latency_us"] / 1e3
+
+
+def effective_gbps(row):
+    # bytes per microsecond divided by 1e3 is GB/s.
+    return logical_bytes(row) / row["latency_us"] / 1e3
+
+
+def intensity_points(rows):
+    cells = defaultdict(list)
+    for row in rows:
+        cells[(row["mode"], row["m"], row["n"], row["k"])].append(row["latency_us"])
+    return [
+        {"mode": mode, "m": m, "n": n, "k": k, "latency_us": min(values)}
+        for (mode, m, n, k), values in cells.items()
+    ]
+
+
+def best_per_m(points):
+    best = {}
+    for point in points:
+        key = (point["mode"], point["m"])
+        if key not in best or achieved_gflops(point) > achieved_gflops(best[key]):
+            best[key] = point
+    return list(best.values())
+
+
+def clock_label(clocks):
+    return ", ".join(sorted(clocks)) if clocks else "unknown"
+
+
+def observed_ceilings(points):
+    # Prepared mode removes the per-call weight pack. Unprepared points still
+    # appear in the scatter, but the empirical roofline uses prepared mode.
+    prepared = [point for point in points if point["mode"] == "prepared"] or points
+    count = min(5, len(prepared))
+    compute = statistics.median(
+        achieved_gflops(point) for point in sorted(prepared, key=achieved_gflops, reverse=True)[:count]
+    )
+    bandwidth = statistics.median(
+        effective_gbps(point) for point in sorted(prepared, key=effective_gbps, reverse=True)[:count]
+    )
+    return bandwidth, compute
+
+
+def backend_style(backend, driver):
+    if backend == "rknn" or driver == "rknnrt":
+        return RKNN_COLOR, "--"
+    return FREE_COLOR, "-"
+
+
+def backend_name(backend):
+    return "RKNN" if backend == "rknn" else "FreeRKNPU"
+
+
+def x_axis_limits(points):
+    ais = [arithmetic_intensity(point) for point in points]
+    return min(ais) / 1.1, max(ais) * 1.1
+
+
+def y_axis_limits(points, compute):
+    ys = [achieved_gflops(point) for point in points]
+    return min(ys) / 1.25, max(max(ys), compute) * 1.08
+
+
+def draw_roofline(ax, bandwidth, compute, color, linestyle, x_lo, x_hi, label):
+    # The empirical roofline is min(compute, bandwidth * AI): a bandwidth
+    # segment up to the knee, then the compute plateau.
+    knee = compute / bandwidth
+    if knee <= x_lo:
+        xs, ys = [x_lo, x_hi], [compute, compute]
+    elif knee >= x_hi:
+        xs, ys = [x_lo, x_hi], [bandwidth * x_lo, bandwidth * x_hi]
+    else:
+        xs, ys = [x_lo, knee, x_hi], [bandwidth * x_lo, compute, compute]
+    ax.plot(xs, ys, color=color, linestyle=linestyle, linewidth=2.0, label=label, zorder=2)
+
+
+def style_roofline(ax, x_lo, x_hi, y_lo, y_hi, clocks, legend_size):
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(x_lo, x_hi)
+    ax.set_ylim(y_lo, y_hi)
+    ax.set_xlabel("Arithmetic intensity (FLOP/byte, logical)")
+    ax.set_ylabel("Achieved performance (GFLOP/s)")
+    ax.set_title("RK3588 NPU Roofline")
+    ax.grid(True, which="major", color="0.92", linewidth=0.6)
+    ax.grid(False, which="minor")
+    ax.legend(fontsize=legend_size, loc="lower right", framealpha=0.95)
+    fig = ax.figure
+    fig.text(
+        0.01,
+        0.01,
+        "Arithmetic intensity uses logical tensor bytes. Empirical rooflines are "
+        f"observed, not validated hardware ceilings. Clocks: {clock_label(clocks)}.",
+        fontsize=8,
+    )
+    fig.tight_layout(rect=(0, 0.04, 1, 1))
+
+
+def plot_intensity(rows, output, clocks):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[(row["backend"], row["driver"])].append(row)
+    for (backend, driver), group in sorted(groups.items()):
+        points = intensity_points(group)
+        scatter_points = best_per_m(points)
+        color, linestyle = backend_style(backend, driver)
+        name = backend_name(backend)
+        x_lo, x_hi = x_axis_limits(scatter_points)
+        bandwidth, compute = observed_ceilings(points)
+        y_lo, y_hi = y_axis_limits(scatter_points, compute)
+
+        fig, ax = plt.subplots(figsize=(8, 6))
+        for mode, marker in (("unprepared", "o"), ("prepared", "s")):
+            subset = [point for point in scatter_points if point["mode"] == mode]
+            if not subset:
+                continue
+            ax.scatter(
+                [arithmetic_intensity(point) for point in subset],
+                [achieved_gflops(point) for point in subset],
+                marker=marker,
+                s=44,
+                color=color,
+                edgecolors="0.2",
+                linewidths=0.5,
+                label=f"{name} {mode}",
+                zorder=3,
+            )
+        draw_roofline(ax, bandwidth, compute, color, linestyle, x_lo, x_hi, f"{name} empirical roofline")
+        ax.plot(
+            [x_lo, x_hi],
+            [THEORETICAL_DDR_GBPS * x_lo, THEORETICAL_DDR_GBPS * x_hi],
+            color="0.55",
+            linestyle=":",
+            linewidth=0.8,
+            label="Theoretical DDR 33.8 GB/s",
+            zorder=1,
+        )
+        style_roofline(ax, x_lo, x_hi, y_lo, y_hi, clocks, legend_size=9)
+        path = os.path.join(output, f"roofline_{driver}.png")
+        fig.savefig(path, dpi=120)
+        plt.close(fig)
+        print(f"[ok] {path}")
+
+
+def plot_comparison(rows, output, clocks):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[(row["backend"], row["driver"])].append(row)
+    if len(groups) < 2:
+        return
+
+    groups_points = {key: intensity_points(group) for key, group in groups.items()}
+    all_scatter = [point for points in groups_points.values() for point in best_per_m(points)]
+    computes = [observed_ceilings(points)[1] for points in groups_points.values()]
+    x_lo, x_hi = x_axis_limits(all_scatter)
+    y_lo, y_hi = y_axis_limits(all_scatter, max(computes))
+
+    fig, ax = plt.subplots(figsize=(9, 6.5))
+    for (backend, driver), points in sorted(groups_points.items()):
+        scatter_points = best_per_m(points)
+        color, _ = backend_style(backend, driver)
+        name = backend_name(backend)
+        for mode, marker in (("unprepared", "o"), ("prepared", "s")):
+            subset = [point for point in scatter_points if point["mode"] == mode]
+            if not subset:
+                continue
+            ax.scatter(
+                [arithmetic_intensity(point) for point in subset],
+                [achieved_gflops(point) for point in subset],
+                marker=marker,
+                s=44,
+                color=color,
+                edgecolors="0.2",
+                linewidths=0.5,
+                label=f"{name} {mode}",
+                zorder=3,
+            )
+    for (backend, driver), points in sorted(groups_points.items()):
+        color, linestyle = backend_style(backend, driver)
+        name = backend_name(backend)
+        bandwidth, compute = observed_ceilings(points)
+        draw_roofline(ax, bandwidth, compute, color, linestyle, x_lo, x_hi, f"{name} empirical roofline")
+    ax.plot(
+        [x_lo, x_hi],
+        [THEORETICAL_DDR_GBPS * x_lo, THEORETICAL_DDR_GBPS * x_hi],
+        color="0.55",
+        linestyle=":",
+        linewidth=0.8,
+        label="Theoretical DDR 33.8 GB/s",
+        zorder=1,
+    )
+    style_roofline(ax, x_lo, x_hi, y_lo, y_hi, clocks, legend_size=8.5)
+    path = os.path.join(output, "roofline_compare.png")
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+    print(f"[ok] {path}")
 
 
 def main():
     args = parse_args()
-    rows = load(args.input)
+    rows, clocks = load(args.input)
     if not rows:
         sys.exit("no valid sweep rows")
     os.makedirs(args.output, exist_ok=True)
+    label = clock_label(clocks)
 
     cells = defaultdict(list)
     for row in rows:
@@ -104,13 +335,16 @@ def main():
             ax.set_xlim(min(all_n), max(all_n))
             ax.set_ylim(min(all_k), max(all_k))
             ax.set_title(f"M={m} {label}")
-        fig.suptitle(f"{backend} driver={driver} mode={mode} M={m} (min latency)")
+        fig.suptitle(f"{backend} driver={driver} mode={mode} M={m} (min latency, clocks: {label})")
         fig.tight_layout()
         name = f"sweep_{backend}_{mode}_m{m}.png".replace("/", "_").replace(" ", "_")
         path = os.path.join(args.output, name)
         fig.savefig(path, dpi=120)
         plt.close(fig)
         print(f"[ok] {path}")
+
+    plot_intensity(rows, args.output, clocks)
+    plot_comparison(rows, args.output, clocks)
 
 
 if __name__ == "__main__":
