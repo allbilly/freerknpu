@@ -14,26 +14,14 @@ jobs:
         shared: [ON, OFF]
     steps:
       - uses: actions/checkout@v4
-      - name: Install DRM headers
+      - name: Install DRM headers and compilers
         run: sudo apt-get update && sudo apt-get install -y libdrm-dev clang
-      - name: Configure
-        run: >
-          cmake -S . -B build
-          -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_CXX_COMPILER=${{ matrix.compiler }}
-          -DBUILD_SHARED_LIBS=${{ matrix.shared }}
-          -DCMAKE_INSTALL_PREFIX=$PWD/prefix
-          -DCMAKE_INSTALL_LIBDIR=lib
-          -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
-          -DFREERKNPU_BUILD_EXAMPLES=ON
-      - name: Build
-        run: cmake --build build -j2
-      - name: Test
-        run: ctest --test-dir build --output-on-failure
-      - name: Install
-        run: cmake --install build
-      - name: Check installed package
-        run: |
-          cmake -S tests/consumer -B consumer -DCMAKE_PREFIX_PATH="$PWD/prefix"
-          cmake --build consumer -j2
-          LD_LIBRARY_PATH="$PWD/prefix/lib" ./consumer/consumer
+      # The same script the pre-commit hook runs: format gate, build, tests,
+      # install and the installed-package consumer check.
+      - name: scripts/ci.sh matrix
+        env:
+          CI_COMPILER: ${{ matrix.compiler }}
+          CI_SHARED: ${{ matrix.shared }}
+          CI_OPENMP: "OFF"
+          FREERKNPU_JOBS: "2"
+        run: bash scripts/ci.sh matrix

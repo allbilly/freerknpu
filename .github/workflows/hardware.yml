@@ -1,0 +1,25 @@
+name: hardware
+
+# Full RK3588 run: clock pinning, both drivers' correctness tests and the
+# operator benchmarks. Needs a self-hosted RK3588 runner with access to the
+# NPU device nodes and passwordless sudo for scripts/prepare_clocks_rk3588.sh.
+on:
+  workflow_dispatch:
+    inputs:
+      driver:
+        description: NPU driver to exercise
+        type: choice
+        options: [rknpu, rocket]
+        default: rknpu
+      save_baseline:
+        description: Record the perf baseline instead of comparing against it
+        type: boolean
+        default: false
+
+jobs:
+  rk3588:
+    runs-on: [self-hosted, rk3588]
+    steps:
+      - uses: actions/checkout@v4
+      - name: scripts/ci.sh hardware
+        run: bash scripts/ci.sh hardware "${{ inputs.driver }}" ${{ inputs.save_baseline && '--save-baseline' || '' }}

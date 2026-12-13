@@ -21,7 +21,22 @@ To build the operator benchmark, add `-DFREERKNPU_BUILD_EXAMPLES=ON` and run `bu
 
 Run `taskset -c 4-7 build/freerknpu-bench-prepared rknpu` for steady-state latency. It reports weight preparation separately and checks the output after timing. The vendor path splits work across up to three NPU cores and PC-chains row tiles into a single submission. On AArch64 with OpenMP, large transfers use up to four CPU threads and RK3588 userspace cache maintenance instructions. Configure with `-DFREERKNPU_OPENMP=OFF` for serial transfers and kernel cache synchronization.
 
+For comparable timing, pin clocks first with `sudo scripts/prepare_clocks_rk3588.sh`. The `--check` and `--status` modes are read-only, and the script exits non-zero if any domain fails to pin.
+
 Run `build/test-matmul rknpu` and `build/test-matmul rocket` on the respective kernels. Exit 77 means unavailable, not verified. Each successful trace line follows a completed output sync. The runtime has no CPU implementation.
+
+## Checks
+
+`scripts/ci.sh` is the single entry point for every gate. The version-controlled pre-commit hook runs the local gate on every commit; enable it once per clone with `git config core.hooksPath .githooks`.
+
+| Command | What it runs |
+|---|---|
+| `scripts/ci.sh local` | Formatting hygiene, `-Wall -Wextra -Werror` build, unit tests, install and the installed-package consumer check |
+| `scripts/ci.sh pre-commit` | The same, but hygiene checks the staged blobs. This is what the hook runs |
+| `scripts/ci.sh matrix` | One GitHub Actions cell, selected by `CI_COMPILER`, `CI_SHARED` and `CI_OPENMP`. CI runs this same script |
+| `scripts/ci.sh hardware rknpu` | RK3588 only: pins clocks, runs the full suite and both benchmarks, and compares against `.ci/perf-baseline-<driver>.tsv` (`--save-baseline` records it) |
+
+Hygiene covers trailing whitespace, CRLF, final newline, conflict markers and shell syntax; `clang-format` is enforced once a `.clang-format` exists. Do not bypass the hook with `--no-verify`. The hardware mode needs root for clock pinning, and `FREERKNPU_SKIP_CLOCKS=1` skips the pin when the clocks are already verified. A skipped test means the driver is unavailable, not that it passed.
 
 ## Contract
 
