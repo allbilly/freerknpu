@@ -14,9 +14,6 @@
 #   DDR Memory (DMC) [#####################   ] 2.112 GHz
 #
 #   CPU idle state 1  DISABLED (all 8 cores)
-#
-# Frequencies are read from the OPP table, not this picture. The vendor
-# script's 2352 MHz for the A76 clusters is not in this SoC's OPP table.
 set -euo pipefail
 [ $# -eq 0 ] || { echo "usage: $0" >&2; exit 2; }
 
@@ -26,6 +23,7 @@ gpu=$sys/sys/class/devfreq/fb000000.gpu
 dmc=$sys/sys/class/devfreq/dmc
 cpu=$sys/sys/devices/system/cpu
 
+# Read each domain's maximum from the OPP table.
 npu_hz=$(tr ' ' '\n' < "$npu/available_frequencies" | sort -n | tail -1)
 gpu_hz=$(tr ' ' '\n' < "$gpu/available_frequencies" | sort -n | tail -1)
 dmc_hz=$(tr ' ' '\n' < "$dmc/available_frequencies" | sort -n | tail -1)
@@ -33,6 +31,7 @@ p0_hz=$(tr ' ' '\n' < "$cpu/cpufreq/policy0/scaling_available_frequencies" | sor
 p4_hz=$(tr ' ' '\n' < "$cpu/cpufreq/policy4/scaling_available_frequencies" | sort -n | tail -1)
 p6_hz=$(tr ' ' '\n' < "$cpu/cpufreq/policy6/scaling_available_frequencies" | sort -n | tail -1)
 
+# Disable cpuidle state 1 on all eight cores.
 echo 1 > "$cpu/cpu0/cpuidle/state1/disable"
 echo 1 > "$cpu/cpu1/cpuidle/state1/disable"
 echo 1 > "$cpu/cpu2/cpuidle/state1/disable"
@@ -42,21 +41,25 @@ echo 1 > "$cpu/cpu5/cpuidle/state1/disable"
 echo 1 > "$cpu/cpu6/cpuidle/state1/disable"
 echo 1 > "$cpu/cpu7/cpuidle/state1/disable"
 
+# NPU
 echo "$npu_hz" > "$npu/max_freq"
 echo "$npu_hz" > "$npu/min_freq"
 echo userspace > "$npu/governor"
 echo "$npu_hz" > "$npu/userspace/set_freq"
 
+# GPU
 echo "$gpu_hz" > "$gpu/max_freq"
 echo "$gpu_hz" > "$gpu/min_freq"
 echo userspace > "$gpu/governor"
 echo "$gpu_hz" > "$gpu/userspace/set_freq"
 
+# DDR
 echo "$dmc_hz" > "$dmc/max_freq"
 echo "$dmc_hz" > "$dmc/min_freq"
 echo userspace > "$dmc/governor"
 echo "$dmc_hz" > "$dmc/userspace/set_freq"
 
+# CPU
 echo "$p0_hz" > "$cpu/cpufreq/policy0/scaling_max_freq"
 echo performance > "$cpu/cpufreq/policy0/scaling_governor"
 echo "$p4_hz" > "$cpu/cpufreq/policy4/scaling_max_freq"
@@ -64,4 +67,5 @@ echo performance > "$cpu/cpufreq/policy4/scaling_governor"
 echo "$p6_hz" > "$cpu/cpufreq/policy6/scaling_max_freq"
 echo performance > "$cpu/cpufreq/policy6/scaling_governor"
 
+# Verify the result.
 exec "$(dirname "$0")/clock_check.sh"
