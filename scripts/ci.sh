@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/ci.sh — the single entry point for every check.
+# The single entry point for every check: local, pre-commit, matrix, hardware.
 #
 # Usage:
 #   scripts/ci.sh local                    format, build and unit-test the working tree
