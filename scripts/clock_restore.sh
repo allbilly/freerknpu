@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Restore default RK3588 clock and CPU idle settings.
 set -euo pipefail
 
 sys=${SYS:-}

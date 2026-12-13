@@ -1,22 +1,40 @@
 #!/usr/bin/env bash
+# Run FreeRKNPU continuous integration checks.
+#
+# Supports local development, staged pre-commit checks,
+# GitHub Actions build matrices, and RK3588 hardware validation.
+#
 # Usage:
-#   scripts/ci.sh local                    format, build and unit-test the working tree
-#   scripts/ci.sh pre-commit               the same, on the staged snapshot (used by .githooks/pre-commit)
-#   scripts/ci.sh matrix                   one GitHub Actions cell; reads CI_COMPILER, CI_SHARED, CI_OPENMP
-#   scripts/ci.sh hardware [rknpu|rocket]  RK3588: clocks, driver check, benchmarks; [--save-baseline]
+#   scripts/ci.sh local
+#       Check formatting, build, test, install and validate the consumer.
+#
+#   scripts/ci.sh pre-commit
+#       Run local checks against the staged snapshot.
+#
+#   scripts/ci.sh matrix
+#       Run one CI build configuration.
+#
+#   scripts/ci.sh hardware [rknpu|rocket] [--save-baseline] [--bypass-clock-check]
+#       Verify clock configuration, build, test, check driver
+#       functionality, and benchmark matmul performance.
 #
 # Environment:
 #   FREERKNPU_JOBS=2                 parallel build jobs
 #   CI_COMPILER=g++                  matrix compiler: g++ or clang++
 #   CI_SHARED=ON                     matrix BUILD_SHARED_LIBS: ON or OFF
-#   CI_OPENMP=ON                     matrix FREERKNPU_OPENMP (only meaningful on aarch64)
-#   FREERKNPU_SKIP_CLOCKS=1          hardware: continue even though the clocks are not pinned
-#   FREERKNPU_CI_REQUIRE_ROCKET=1    hardware: an unavailable Rocket driver fails the run
-#   FREERKNPU_PERF_TOLERANCE=10      hardware: allowed regression against the baseline, percent
-#   FREERKNPU_PERF_REPEATS=3         hardware: benchmark repetitions; the fastest time per shape counts
-#   FREERKNPU_PERF_BASELINE=<path>   hardware: baseline file, default .ci/perf-baseline-<driver>.tsv
+#   CI_OPENMP=ON                     matrix FREERKNPU_OPENMP (aarch64)
+#   FREERKNPU_SKIP_CLOCKS=1          hardware: bypass clock verification failures
+#   FREERKNPU_CI_REQUIRE_ROCKET=1    hardware: fail if Rocket is unavailable
+#   FREERKNPU_PERF_TOLERANCE=10      hardware: allowed latency increase (%)
+#   FREERKNPU_PERF_REPEATS=3         hardware: repetitions; use minimum latency per shape
+#   FREERKNPU_PERF_BASELINE=<path>   hardware: baseline file
+#                                    default: .ci/perf-baseline-<driver>.tsv
 #
-# Exit codes: 0 pass, 1 fail, 77 not verified: not an RK3588, or the requested driver did not run.
+# Exit codes:
+#   0   Passed.
+#   1   Failed.
+#   77  Hardware validation unavailable: unsupported SoC or unavailable driver.
+#
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
@@ -24,9 +42,10 @@ jobs=${FREERKNPU_JOBS:-2}
 mode=${1:-local}
 [ $# -gt 0 ] && shift
 
+step_n=0
 note() { printf '%s\n' "$*"; }
-die() { printf 'ci: %s\n' "$*" >&2; exit 1; }
-step() { printf '\n== %s ==\n' "$*"; }
+die() { printf '[!] %s\n' "$*" >&2; exit 1; }
+step() { step_n=$((step_n + 1)); printf '\n[%d] %s\n' "$step_n" "$*"; }
 
 format_gate() {
     local formatter
@@ -38,9 +57,9 @@ format_gate() {
     if [ -n "$formatter" ]; then
         git ls-files -z -- '*.cpp' '*.h' | xargs -0 -r "$formatter" --dry-run --Werror -- || return 1
     else
-        note "  clang-format not installed, skipped"
+        note "  [?] clang-format not installed, skipped"
     fi
-    note "  format OK"
+    note "  [ok] format"
 }
 
 pre_commit() (
@@ -75,22 +94,26 @@ build_test() { # dir compiler shared openmp
         > "$dir/configure.log" 2>&1 || { tail -20 "$dir/configure.log"; return 1; }
 
     step "build"
-    cmake --build "$dir" -j"$jobs" || return 1
+    cmake --build "$dir" -j"$jobs" > "$dir/build.log" 2>&1 \
+        || { tail -20 "$dir/build.log"; return 1; }
 
     step "test"
     local tests='.'
     if [ "$mode" = hardware ]; then tests='^api$'; fi
-    (cd "$dir" && FREERKNPU_TRACE=1 ctest -R "$tests" --output-on-failure --timeout 300) || return 1
+    (cd "$dir" && FREERKNPU_TRACE=1 ctest -R "$tests" --no-tests=error --output-on-failure --timeout 300) || return 1
 
     step "install and consumer"
     cmake --install "$dir" --prefix "$prefix" > "$dir/install.log" 2>&1 || { tail -20 "$dir/install.log"; return 1; }
+    if [ -f "$dir/install_manifest.txt" ]; then
+        grep -E '\.(so|a)$' "$dir/install_manifest.txt" | sed 's/^/  library: /'
+    fi
     cmake -S tests/consumer -B "$consumer" -DCMAKE_CXX_COMPILER="$compiler" \
         -Dfreerknpu_DIR="$prefix/lib/cmake/freerknpu" \
         > "$dir/consumer.log" 2>&1 || { tail -20 "$dir/consumer.log"; return 1; }
     cmake --build "$consumer" -j"$jobs" >> "$dir/consumer.log" 2>&1 \
         || { tail -20 "$dir/consumer.log"; return 1; }
     LD_LIBRARY_PATH="$prefix/lib" "$consumer/consumer" || return 1
-    note "  consumer OK"
+    note "  [ok] consumer"
 }
 
 require_rk3588() {
@@ -99,22 +122,27 @@ require_rk3588() {
     case $compatible in
         *rockchip,rk3588*) return 0 ;;
     esac
-    note "ci: not an RK3588, hardware mode unavailable"
+    note "[?] RK3588 not detected; hardware validation unavailable."
     return 77
 }
 
 clocks_ensure() {
-    local check=$PWD/scripts/clock_check.sh
-    local pin=$PWD/scripts/clock_pin.sh
+    local check=scripts/clock_check.sh
+    local pin=scripts/clock_pin.sh
+    local out
     step "clocks"
-    [ -x "$check" ] || { note "  FAIL $check is not executable"; return 1; }
-    [ -x "$pin" ] || { note "  FAIL $pin is not executable"; return 1; }
-    "$check" && return 0
-    if [ "${FREERKNPU_SKIP_CLOCKS:-0}" = 1 ]; then
-        note "  WARNING: clocks are not pinned and FREERKNPU_SKIP_CLOCKS=1"
+    [ -x "$check" ] || { note "  [!] $check is not executable"; return 1; }
+    [ -x "$pin" ] || { note "  [!] $pin is not executable"; return 1; }
+    if out=$("$check"); then
+        note "  [ok] Clock configuration verified."
         return 0
     fi
-    note "  Run sudo $pin before the hardware checks."
+    printf '%s\n' "$out"
+    if [ "${FREERKNPU_SKIP_CLOCKS:-0}" = 1 ]; then
+        note "  [!] Clock verification failed; continuing with the check bypassed."
+        return 0
+    fi
+    note "  [!] Run sudo $pin before the hardware checks."
     return 1
 }
 
@@ -143,8 +171,12 @@ perf_rows() {
         /^=== / { kind = $3; next }
         /^op / { prep = ($0 ~ /prepare_ms/); next }
         kind != "" && NF >= 7 && $NF ~ /^[0-9.]+$/ {
-            if (prep) print kind, $(NF-5), $(NF-4), $(NF-3), $(NF-1)
-            else      print kind, $(NF-4), $(NF-3), $(NF-2), $(NF-1)
+            m = prep ? $(NF-5) : $(NF-4)
+            n = prep ? $(NF-4) : $(NF-3)
+            k = prep ? $(NF-3) : $(NF-2)
+            us = $(NF-1)
+            if (m ~ /^[0-9]+$/ && n ~ /^[0-9]+$/ && k ~ /^[0-9]+$/ && us ~ /^[0-9.]+$/ && m > 0 && n > 0 && k > 0 && us > 0)
+                print kind, m, n, k, us
         }
     ' "$@"
 }
@@ -152,26 +184,26 @@ perf_rows() {
 perf_gate() { # rows baseline
     local rows=$1 baseline=$2 driver=$3 tolerance=${FREERKNPU_PERF_TOLERANCE:-10}
     [[ $tolerance =~ ^[0-9]+([.][0-9]+)?$ ]] || die "invalid tolerance: $tolerance"
-    [ -f "$baseline" ] || { note "  no baseline: $baseline (run with --save-baseline to create one)"; return 1; }
+    [ -f "$baseline" ] || { note "  [!] no baseline: $baseline (run with --save-baseline to create one)"; return 1; }
     head -1 "$baseline" | grep -q "^# freerknpu-perf 2 $driver " \
-        || { note "  FAIL baseline format changed: rerun with --save-baseline"; return 1; }
+        || { note "  [!] baseline format changed: rerun with --save-baseline"; return 1; }
     awk -v tol="$tolerance" '
         NR == FNR { if ($1 !~ /^#/) base[$1" "$2" "$3" "$4] = $5; next }
         { key = $1" "$2" "$3" "$4
           if (key in base) {
               limit = base[key] * (1 + tol / 100)
               if ($5 + 0 > limit) {
-                  printf "  FAIL %s M=%s N=%s K=%s: %.1f us exceeds %.1f us (baseline %.1f, +%s%%)\n", $1, $2, $3, $4, $5, limit, base[key], tol
+                  printf "  [!] %s M=%s N=%s K=%s: %.1f us exceeds %.1f us (baseline %.1f, +%s%%)\n", $1, $2, $3, $4, $5, limit, base[key], tol
                   bad = 1
               }
               delete base[key]
-          } else { print "  FAIL missing baseline for", key; bad = 1 } }
+          } else { print "  [!] missing baseline for", key; bad = 1 } }
         END {
-            for (key in base) { print "  FAIL missing result for", key; bad = 1 }
+            for (key in base) { print "  [!] missing result for", key; bad = 1 }
             exit bad
         }
     ' "$baseline" "$rows" || return 1
-    note "  perf within ${tolerance}% of baseline"
+    note "  [ok] Matmul latency within allowed regression tolerance (${tolerance}%)."
 }
 
 # 77 means the driver is unavailable: not verified, never a pass.
@@ -181,24 +213,33 @@ driver_check() { # driver
     FREERKNPU_TRACE=1 .ci/hardware/test-matmul "$driver" > "$log" 2>&1
     rc=$?
     case $rc in
-        0)  note "  $driver: passed" ;;
-        77) note "  $driver: unavailable (exit 77), not verified"
+        0)  note "  [ok] $driver: passed" ;;
+        77) note "  [?] $driver: unavailable (exit 77), not verified"
             if [ "$driver" = rocket ] && [ "${FREERKNPU_CI_REQUIRE_ROCKET:-0}" = 1 ]; then return 1; fi
             return 77 ;;
-        *)  note "  $driver: failed (exit $rc), see $log"
+        *)  note "  [!] $driver: failed (exit $rc), see $log"
             return 1 ;;
     esac
 }
 
 hardware() {
-    local driver=${1:-rknpu} save=0
-    case $driver in rknpu|rocket) ;; *) die "driver must be rknpu or rocket" ;; esac
-    [[ $# -le 2 && ( $# -lt 2 || $2 == --save-baseline ) ]] || die "expected [driver] [--save-baseline]"
-    [ "${2:-}" = --save-baseline ] && save=1
+    local driver= save=0 bypass=0 arg
+    for arg in "$@"; do
+        case $arg in
+            rknpu|rocket) driver=$arg ;;
+            --save-baseline) save=1 ;;
+            --bypass-clock-check) bypass=1 ;;
+            *) die "expected driver, --save-baseline or --bypass-clock-check" ;;
+        esac
+    done
+    [ -n "$driver" ] || driver=rknpu
+    if [ "$bypass" = 1 ]; then
+        export FREERKNPU_SKIP_CLOCKS=1
+    fi
     local repeats=${FREERKNPU_PERF_REPEATS:-3} i
     [[ $repeats =~ ^[1-9][0-9]*$ ]] || die "invalid repeat count: $repeats"
     require_rk3588 || return 77
-    mkdir -p .ci/hardware
+    mkdir -p .ci/hardware || return 1
 
     clocks_ensure || return 1
     build_test .ci/hardware g++ ON ON || return 1
@@ -212,24 +253,29 @@ hardware() {
         bench_run "$PWD/.ci/hardware/freerknpu-bench" "$driver" "$log" || return 1
         bench_run "$PWD/.ci/hardware/freerknpu-bench-prepared" "$driver" "$log" || return 1
     done
-    # The fastest time per shape: small shapes are otherwise dominated by
-    # transient stalls, which would flake the gate.
+    # Use the minimum latency per shape to reduce the impact of
+    # transient stalls on the performance regression gate.
     perf_rows "$log" | sort -k1,1 -k2,2n -k3,3n -k4,4n -k5,5n \
         | awk '!seen[$1" "$2" "$3" "$4]++' > "$rows" || return 1
     [ -s "$rows" ] || die "no benchmark rows"
     note "  repeats: $repeats, log: $log"
     note "  rows:    $rows"
+    note ""
+    note "  Minimum latency per shape:"
+    printf '  %-24s %4s %5s %5s %9s %8s\n' "binary" "M" "N" "K" "us" "GFLOPS"
+    awk '$1 !~ /^#/ && NF >= 5 { printf "  %-24s %4s %5s %5s %9s %8.1f\n", $1, $2, $3, $4, $5, 2 * $2 * $3 * $4 / $5 / 1e3 }' "$rows"
+    note ""
 
     if [ $save = 1 ]; then
         mkdir -p "$(dirname "$baseline")" || return 1
         { printf '# freerknpu-perf 2 %s %s\n' "$driver" "$(git rev-parse --short HEAD 2>/dev/null || echo no-commit)"
           cat "$rows"; } > "$baseline.new" || return 1
         mv "$baseline.new" "$baseline" || return 1
-        note "  baseline written: $baseline"
+        note "  [ok] baseline written: $baseline"
     else
         perf_gate "$rows" "$baseline" "$driver" || return 1
     fi
-    note "  hardware run complete: $driver"
+    note "  [ok] Hardware validation complete: $driver"
 }
 
 # Modes
