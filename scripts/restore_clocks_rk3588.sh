@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+sys=${SYS:-}
+npu=$sys/sys/class/devfreq/fdab0000.npu
+gpu=$sys/sys/class/devfreq/fb000000.gpu
+dmc=$sys/sys/class/devfreq/dmc
+cpu=$sys/sys/devices/system/cpu
+
+npu_min=$(tr ' ' '\n' < "$npu/available_frequencies" | sort -n | head -1)
+npu_max=$(tr ' ' '\n' < "$npu/available_frequencies" | sort -n | tail -1)
+gpu_min=$(tr ' ' '\n' < "$gpu/available_frequencies" | sort -n | head -1)
+gpu_max=$(tr ' ' '\n' < "$gpu/available_frequencies" | sort -n | tail -1)
+dmc_min=$(tr ' ' '\n' < "$dmc/available_frequencies" | sort -n | head -1)
+dmc_max=$(tr ' ' '\n' < "$dmc/available_frequencies" | sort -n | tail -1)
+p0_max=$(tr ' ' '\n' < "$cpu/cpufreq/policy0/scaling_available_frequencies" | sort -n | tail -1)
+p4_max=$(tr ' ' '\n' < "$cpu/cpufreq/policy4/scaling_available_frequencies" | sort -n | tail -1)
+p6_max=$(tr ' ' '\n' < "$cpu/cpufreq/policy6/scaling_available_frequencies" | sort -n | tail -1)
+
+echo rknpu_ondemand > "$npu/governor"
+echo "$npu_min" > "$npu/min_freq"
+echo "$npu_max" > "$npu/max_freq"
+
+echo simple_ondemand > "$gpu/governor"
+echo "$gpu_min" > "$gpu/min_freq"
+echo "$gpu_max" > "$gpu/max_freq"
+
+echo dmc_ondemand > "$dmc/governor"
+echo "$dmc_min" > "$dmc/min_freq"
+echo "$dmc_max" > "$dmc/max_freq"
+
+echo ondemand > "$cpu/cpufreq/policy0/scaling_governor"
+echo "$p0_max" > "$cpu/cpufreq/policy0/scaling_max_freq"
+echo ondemand > "$cpu/cpufreq/policy4/scaling_governor"
+echo "$p4_max" > "$cpu/cpufreq/policy4/scaling_max_freq"
+echo ondemand > "$cpu/cpufreq/policy6/scaling_governor"
+echo "$p6_max" > "$cpu/cpufreq/policy6/scaling_max_freq"
+
+echo 0 | tee "$cpu"/cpu{0..7}/cpuidle/state1/disable > /dev/null

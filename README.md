@@ -114,12 +114,15 @@ scripts/check_clocks_rk3588.sh
 sudo scripts/prepare_clocks_rk3588.sh
 taskset -c 4-7 build/freerknpu-bench rknpu
 taskset -c 4-7 build/freerknpu-bench-prepared rknpu
+sudo scripts/restore_clocks_rk3588.sh
 ```
 
 `check_clocks_rk3588.sh` reads the clocks and exits nonzero unless every
 domain is pinned. `prepare_clocks_rk3588.sh` writes the pins and then runs
-the same check. Thermal throttling can still lower the NPU clock. A reboot
-restores the original governor settings.
+the same check. `restore_clocks_rk3588.sh` sets the devfreq governors back
+to their driver defaults, the floors to the OPP minimum, the CPU governor
+to `ondemand`, and enables cpuidle. It resets to defaults, not to a saved
+snapshot. Thermal throttling can still lower the NPU clock.
 
 The vendor path splits work across up to three NPU cores and chains row
 tiles in one submission. On AArch64 with OpenMP, large transfers use up to
