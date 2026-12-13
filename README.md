@@ -19,7 +19,7 @@ For `libfreerknpu.a`, configure a separate build directory with `-DBUILD_SHARED_
 
 To build the operator benchmark, add `-DFREERKNPU_BUILD_EXAMPLES=ON` and run `build/freerknpu-bench rknpu` or `build/freerknpu-bench rocket`. It sweeps SmolLM2 projection shapes and prints microseconds per call and GFLOPS.
 
-Run `taskset -c 4-7 build/freerknpu-bench-prepared rknpu` for steady-state latency. It reports weight preparation separately and checks the output after timing. The vendor path uses NPU core 0. On AArch64 with OpenMP, large transfers can use up to four CPU threads and RK3588 userspace cache maintenance instructions. Configure with `-DFREERKNPU_OPENMP=OFF` for serial transfers and kernel cache synchronization. Setting `FREERKNPU_TILE` selects the basic tiled path for experiments.
+Run `taskset -c 4-7 build/freerknpu-bench-prepared rknpu` for steady-state latency. It reports weight preparation separately and checks the output after timing. The vendor path splits work across up to three NPU cores and PC-chains row tiles into a single submission. On AArch64 with OpenMP, large transfers use up to four CPU threads and RK3588 userspace cache maintenance instructions. Configure with `-DFREERKNPU_OPENMP=OFF` for serial transfers and kernel cache synchronization.
 
 Run `build/test-matmul rknpu` and `build/test-matmul rocket` on the respective kernels. Exit 77 means unavailable, not verified. Each successful trace line follows a completed output sync. The runtime has no CPU implementation.
 
