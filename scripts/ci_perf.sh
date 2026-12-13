@@ -156,8 +156,12 @@ if [ "$save" = 1 ]; then
     npu_hz=$(cat /sys/class/devfreq/fdab0000.npu/cur_freq 2>/dev/null || true)
     cpu_khz=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq 2>/dev/null || true)
     if command -v taskset > /dev/null; then affinity=4-7; else affinity=none; fi
+    commit=$(git rev-parse --short HEAD 2>/dev/null || echo no-commit)
+    if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+        commit=$commit-dirty
+    fi
     { printf '# freerknpu-perf 2 %s %s kernel=%s compiler=%s shared=%s openmp=%s clocks=verified npu_hz=%s cpu_khz=%s affinity=%s\n' \
-        "$driver" "$(git rev-parse --short HEAD 2>/dev/null || echo no-commit)" \
+        "$driver" "$commit" \
         "$(uname -r)" "$compiler" "$shared" "$openmp" \
         "${npu_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity"
       cat "$rows"; } > "$baseline.new" || exit 1

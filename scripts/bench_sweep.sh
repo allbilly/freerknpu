@@ -74,6 +74,9 @@ fi
 
 kernel=$(uname -r)
 commit=$(git rev-parse --short HEAD 2>/dev/null || echo no-commit)
+if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+    commit=$commit-dirty
+fi
 npu_hz=$(cat /sys/class/devfreq/fdab0000.npu/cur_freq 2>/dev/null || true)
 cpu_khz=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq 2>/dev/null || true)
 if command -v taskset > /dev/null; then
