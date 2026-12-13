@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# The single entry point for every check: local, pre-commit, matrix, hardware.
-#
 # Usage:
 #   scripts/ci.sh local                    format, build and unit-test the working tree
 #   scripts/ci.sh pre-commit               the same, on the staged snapshot (used by .githooks/pre-commit)
@@ -30,74 +28,49 @@ note() { printf '%s\n' "$*"; }
 die() { printf 'ci: %s\n' "$*" >&2; exit 1; }
 step() { printf '\n== %s ==\n' "$*"; }
 
-# Formatting
-
-# A formatter is enforced only when the repository carries a config for it.
-hygiene() {
-    if [ "${1:-tree}" = staged ]; then
-        git diff --cached --check || return 1
-    elif git grep -nI -e '[[:blank:]]$' -e '^\(<<<<<<<\|=======\|>>>>>>>\)' -e $'\r'; then
-        return 1
-    fi
-}
-
-shell_syntax() {
-    local target=${1:-tree} f
-    if [ "$target" = staged ]; then
-        while IFS= read -r f; do
-            bash -n <(git show ":$f") || { printf '  FAIL %s: shell syntax\n' "$f"; return 1; }
-        done < <(git diff --cached --name-only --diff-filter=ACMR -- '*.sh' '.githooks/*')
-    else
-        while IFS= read -r f; do
-            bash -n "$f" || { printf '  FAIL %s: shell syntax\n' "$f"; return 1; }
-        done < <(git ls-files -- '*.sh' '.githooks/*')
-    fi
-}
-
-clang_format_check() {
-    [ -f .clang-format ] || return 0
-    command -v clang-format > /dev/null || { note "  clang-format not installed, skipped"; return 0; }
-    while IFS= read -r f; do
-        clang-format --dry-run --Werror "$f" || { printf '  FAIL %s: clang-format\n' "$f"; return 1; }
-    done < <(git ls-files -- '*.cpp' '*.h')
-}
-
-# Unstaged edits to a staged file would hide the commit behind the working tree.
-staged_snapshot() {
-    local overlap f
-    overlap=$(comm -12 <(git diff --cached --name-only --diff-filter=ACMR | sort) \
-                       <(git diff --name-only | sort))
-    [ -z "$overlap" ] && return 0
-    while IFS= read -r f; do printf '  FAIL %s: staged and unstaged changes\n' "$f"; done <<< "$overlap"
-    note "  commit or stash the remaining edits before committing"
-    return 1
-}
-
 format_gate() {
-    local target=${1:-tree}
-    step "format ($target)"
-    hygiene "$target" || return 1
-    shell_syntax "$target" || return 1
-    clang_format_check || return 1
-    if [ "$target" = staged ]; then staged_snapshot || return 1; fi
+    local formatter
+    step "format"
+    git grep -nI -e '[[:blank:]]$' -e '^\(<<<<<<<\|=======\|>>>>>>>\)' -e $'\r'
+    [ $? = 1 ] || return 1
+    git ls-files -z -- '*.sh' '.githooks/*' | xargs -0 -r -n1 bash -n -- || return 1
+    formatter=$(command -v clang-format-18 || command -v clang-format)
+    if [ -n "$formatter" ]; then
+        git ls-files -z -- '*.cpp' '*.h' | xargs -0 -r "$formatter" --dry-run --Werror -- || return 1
+    else
+        note "  clang-format not installed, skipped"
+    fi
     note "  format OK"
 }
 
-# Build and test
+pre_commit() (
+    git diff --cached --check || exit 1
+    mkdir -p .ci || exit 1
+    snapshot=$(mktemp -d "$PWD/.ci/staged.XXXXXXXX") || exit 1
+    trap 'rm -rf -- "$snapshot"' EXIT
+    git checkout-index --all --prefix="$snapshot/" || exit 1
+    GIT_DIR=$(git rev-parse --absolute-git-dir) || exit 1
+    GIT_INDEX_FILE=$(realpath "$(git rev-parse --git-path index)") || exit 1
+    export GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE="$snapshot"
+    bash "$snapshot/scripts/ci.sh" local
+)
 
 build_test() { # dir compiler shared openmp
-    local dir=$1 compiler=$2 shared=$3 omp=$4 tag
-    tag=$(printf '%s' "$compiler-$shared-$omp" | tr '+' 'p')
-    local prefix="$PWD/.ci/prefix-$tag"
-    mkdir -p .ci "$dir"
+    local dir=$1 compiler=$2 shared=$3 omp=$4
+    local prefix="$PWD/$dir/install" consumer="$dir/consumer"
+    mkdir -p "$dir" || return 1
+    # Switching compilers in an existing CMake cache can discard the requested build options.
+    rm -f "$dir/CMakeCache.txt" "$consumer/CMakeCache.txt" || return 1
 
     step "configure ($compiler, shared=$shared, openmp=$omp)"
     cmake -S . -B "$dir" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_CXX_COMPILER="$compiler" \
+        -DBUILD_TESTING=ON \
         -DBUILD_SHARED_LIBS="$shared" \
         -DFREERKNPU_OPENMP="$omp" \
         -DFREERKNPU_BUILD_EXAMPLES=ON \
         -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
         -DCMAKE_INSTALL_PREFIX="$prefix" \
         > "$dir/configure.log" 2>&1 || { tail -20 "$dir/configure.log"; return 1; }
 
@@ -105,19 +78,20 @@ build_test() { # dir compiler shared openmp
     cmake --build "$dir" -j"$jobs" || return 1
 
     step "test"
-    FREERKNPU_TRACE=1 ctest --test-dir "$dir" --output-on-failure --timeout 300 || return 1
+    local tests='.'
+    if [ "$mode" = hardware ]; then tests='^api$'; fi
+    (cd "$dir" && FREERKNPU_TRACE=1 ctest -R "$tests" --output-on-failure --timeout 300) || return 1
 
     step "install and consumer"
-    cmake --install "$dir" > "$dir/install.log" 2>&1 || { tail -20 "$dir/install.log"; return 1; }
-    cmake -S tests/consumer -B "$dir/consumer" -DCMAKE_PREFIX_PATH="$prefix" \
+    cmake --install "$dir" --prefix "$prefix" > "$dir/install.log" 2>&1 || { tail -20 "$dir/install.log"; return 1; }
+    cmake -S tests/consumer -B "$consumer" -DCMAKE_CXX_COMPILER="$compiler" \
+        -Dfreerknpu_DIR="$prefix/lib/cmake/freerknpu" \
         > "$dir/consumer.log" 2>&1 || { tail -20 "$dir/consumer.log"; return 1; }
-    cmake --build "$dir/consumer" -j"$jobs" >> "$dir/consumer.log" 2>&1 \
+    cmake --build "$consumer" -j"$jobs" >> "$dir/consumer.log" 2>&1 \
         || { tail -20 "$dir/consumer.log"; return 1; }
-    LD_LIBRARY_PATH="$prefix/lib" "$dir/consumer/consumer" || return 1
+    LD_LIBRARY_PATH="$prefix/lib" "$consumer/consumer" || return 1
     note "  consumer OK"
 }
-
-# Hardware
 
 require_rk3588() {
     local compatible
@@ -138,11 +112,8 @@ clocks_ensure() {
         note "  WARNING: clocks are not pinned and FREERKNPU_SKIP_CLOCKS=1"
         return 0
     fi
-    if [ "$(id -u)" -eq 0 ]; then
-        "$script" || return 1
-    else
-        sudo -n "$script" || { note "  pinning needs root: run sudo $script, or set FREERKNPU_SKIP_CLOCKS=1"; return 1; }
-    fi
+    note "  Run sudo $script before the hardware checks."
+    return 1
 }
 
 clocks_status() { printf '  %-8s cur=%s max=%s\n' "$1" "$(cat "$2/cur_freq" 2>/dev/null)" "$(cat "$2/max_freq" 2>/dev/null)"; }
@@ -177,10 +148,10 @@ perf_rows() {
 }
 
 perf_gate() { # rows baseline
-    local rows=$1 baseline=$2 tolerance=${FREERKNPU_PERF_TOLERANCE:-10}
-    [ -s "$rows" ] || { note "  FAIL no benchmark rows"; return 1; }
-    [ -f "$baseline" ] || { note "  no baseline yet: $baseline (run with --save-baseline to create one)"; return 0; }
-    head -1 "$baseline" | grep -q '^# freerknpu-perf 2 ' \
+    local rows=$1 baseline=$2 driver=$3 tolerance=${FREERKNPU_PERF_TOLERANCE:-10}
+    [[ $tolerance =~ ^[0-9]+([.][0-9]+)?$ ]] || die "invalid tolerance: $tolerance"
+    [ -f "$baseline" ] || { note "  no baseline: $baseline (run with --save-baseline to create one)"; return 1; }
+    head -1 "$baseline" | grep -q "^# freerknpu-perf 2 $driver " \
         || { note "  FAIL baseline format changed: rerun with --save-baseline"; return 1; }
     awk -v tol="$tolerance" '
         NR == FNR { if ($1 !~ /^#/) base[$1" "$2" "$3" "$4] = $5; next }
@@ -191,8 +162,12 @@ perf_gate() { # rows baseline
                   printf "  FAIL %s M=%s N=%s K=%s: %.1f us exceeds %.1f us (baseline %.1f, +%s%%)\n", $1, $2, $3, $4, $5, limit, base[key], tol
                   bad = 1
               }
-          } }
-        END { exit bad }
+              delete base[key]
+          } else { print "  FAIL missing baseline for", key; bad = 1 } }
+        END {
+            for (key in base) { print "  FAIL missing result for", key; bad = 1 }
+            exit bad
+        }
     ' "$baseline" "$rows" || return 1
     note "  perf within ${tolerance}% of baseline"
 }
@@ -216,7 +191,10 @@ driver_check() { # driver
 hardware() {
     local driver=${1:-rknpu} save=0
     case $driver in rknpu|rocket) ;; *) die "driver must be rknpu or rocket" ;; esac
+    [[ $# -le 2 && ( $# -lt 2 || $2 == --save-baseline ) ]] || die "expected [driver] [--save-baseline]"
     [ "${2:-}" = --save-baseline ] && save=1
+    local repeats=${FREERKNPU_PERF_REPEATS:-3} i
+    [[ $repeats =~ ^[1-9][0-9]*$ ]] || die "invalid repeat count: $repeats"
     require_rk3588 || return 77
     mkdir -p .ci/hardware
 
@@ -227,8 +205,7 @@ hardware() {
     step "benchmarks ($driver)"
     local log=.ci/hardware/bench-$driver.log rows=.ci/hardware/perf-$driver.tsv
     local baseline=${FREERKNPU_PERF_BASELINE:-$PWD/.ci/perf-baseline-$driver.tsv}
-    local repeats=${FREERKNPU_PERF_REPEATS:-3} i
-    : > "$log"
+    : > "$log" || return 1
     for ((i = 0; i < repeats; i++)); do
         bench_run "$PWD/.ci/hardware/freerknpu-bench" "$driver" "$log" || return 1
         bench_run "$PWD/.ci/hardware/freerknpu-bench-prepared" "$driver" "$log" || return 1
@@ -236,17 +213,19 @@ hardware() {
     # The fastest time per shape: small shapes are otherwise dominated by
     # transient stalls, which would flake the gate.
     perf_rows "$log" | sort -k1,1 -k2,2n -k3,3n -k4,4n -k5,5n \
-        | awk '!seen[$1" "$2" "$3" "$4]++' > "$rows"
+        | awk '!seen[$1" "$2" "$3" "$4]++' > "$rows" || return 1
+    [ -s "$rows" ] || die "no benchmark rows"
     note "  repeats: $repeats, log: $log"
     note "  rows:    $rows"
 
-    mkdir -p "$(dirname "$baseline")"
     if [ $save = 1 ]; then
+        mkdir -p "$(dirname "$baseline")" || return 1
         { printf '# freerknpu-perf 2 %s %s\n' "$driver" "$(git rev-parse --short HEAD 2>/dev/null || echo no-commit)"
-          cat "$rows"; } > "$baseline"
+          cat "$rows"; } > "$baseline.new" || return 1
+        mv "$baseline.new" "$baseline" || return 1
         note "  baseline written: $baseline"
     else
-        perf_gate "$rows" "$baseline" || return 1
+        perf_gate "$rows" "$baseline" "$driver" || return 1
     fi
     note "  hardware run complete: $driver"
 }
@@ -254,12 +233,15 @@ hardware() {
 # Modes
 
 case $mode in
-    local)      format_gate tree && build_test .ci/local "${CXX:-g++}" ON ON ;;
-    pre-commit) format_gate staged && build_test .ci/local "${CXX:-g++}" ON ON ;;
+    local)      format_gate && build_test .ci/local "${CXX:-g++}" ON ON ;;
+    pre-commit) pre_commit ;;
     matrix)
-        format_gate tree || exit 1
-        build_test ".ci/matrix-${CI_COMPILER:-g++}-${CI_SHARED:-ON}-${CI_OPENMP:-ON}" \
-            "${CI_COMPILER:-g++}" "${CI_SHARED:-ON}" "${CI_OPENMP:-ON}" ;;
+        format_gate || exit 1
+        compiler=${CI_COMPILER:-g++}
+        shared=${CI_SHARED:-ON}
+        omp=${CI_OPENMP:-ON}
+        [[ $shared =~ ^(ON|OFF)$ && $omp =~ ^(ON|OFF)$ ]] || die "CI_SHARED and CI_OPENMP must be ON or OFF"
+        build_test ".ci/matrix-${compiler##*/}-$shared-$omp" "$compiler" "$shared" "$omp" ;;
     hardware)   hardware "$@" ;;
     *)          die "unknown mode '$mode' (local, pre-commit, matrix, hardware)" ;;
 esac

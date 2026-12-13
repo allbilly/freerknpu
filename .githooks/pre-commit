@@ -1,13 +1,4 @@
 #!/usr/bin/env bash
-# Version-controlled pre-commit hook.
-#
-# Enable it once per clone:
-#   git config core.hooksPath .githooks
-#
-# Every commit runs scripts/ci.sh pre-commit: formatting on the staged blobs,
-# then -Wall -Wextra -Werror build, unit tests and the installed-package
-# consumer check. Do not bypass it with git commit --no-verify; a failing gate
-# means the commit is not ready.
 set -euo pipefail
 root=$(git rev-parse --show-toplevel)
 exec "$root/scripts/ci.sh" pre-commit
