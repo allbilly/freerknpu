@@ -108,20 +108,20 @@ committed.
 ```sh
 sudo scripts/clock_restore.sh   # optional: start from defaults
 sudo scripts/clock_pin.sh
-scripts/ci.sh hardware rknpu --save-baseline   # first run only
+scripts/ci_hardware.sh rknpu --save-baseline   # first run only
 ```
 
 `clock_pin.sh` pins NPU, GPU, DDR and CPU, then runs `clock_check.sh`.
-`scripts/ci.sh hardware` builds, runs the driver test, repeats both benchmarks
+`scripts/ci_hardware.sh` builds, runs the driver test, repeats both modes
 three times, and compares the fastest time per shape against the baseline.
-`clock_restore.sh` resets to the driver defaults; thermal throttling can still
-lower the NPU clock. `--bypass-clock-check` runs the benchmarks when the clock
-check fails, for comparing a different pin. The manual GitHub workflow pins
-the clocks when needed, so its runner needs passwordless sudo for
-`scripts/clock_pin.sh`.
+`clock_restore.sh` resets to the tested board's driver defaults; thermal
+throttling can still lower the NPU clock. `--bypass-clock-check` runs the
+benchmarks when the clock check fails, for comparing a different pin. The
+manual GitHub workflow pins the clocks when needed, so its runner needs
+passwordless sudo for `scripts/clock_pin.sh`.
 
 Orange Pi 5 (RK3588S), vendor `rknpu`, `6.1.99-rockchip-rk3588`, clocks pinned, one run,
-fastest of three. Prepared weights, so preparation is outside the timed call:
+fastest of three. `--prepared` mode, so preparation is outside the timed call:
 
 | Shape      | M   | N    | K    | us/call | GFLOPS |
 | ---------- | --- | ---- | ---- | ------- | ------ |
@@ -134,24 +134,107 @@ fastest of three. Prepared weights, so preparation is outside the timed call:
 | ffn up     | 1   | 1536 | 576  | 77.2    | 22.9   |
 | ffn down   | 1   | 576  | 1536 | 75.8    | 23.3   |
 
-The unprepared benchmark packs weights on every call. Configure with
-`-DFREERKNPU_BUILD_EXAMPLES=ON` to build both. On AArch64 with OpenMP, large
-transfers use up to four CPU threads and userspace cache maintenance. Set
-`-DFREERKNPU_OPENMP=OFF` for kernel cache synchronization.
+Configure with `-DFREERKNPU_BUILD_EXAMPLES=ON` to build the benchmark, then
+run `taskset -c 4-7 build/freerknpu-bench rknpu --unprepared` or
+`--prepared`. The first packs weights on every call. The second prepares them
+once and reports preparation separately. `--all` runs both; the default is
+`--unprepared`. Both modes check the final output after timing. On AArch64
+with OpenMP, large transfers use up to four CPU threads and userspace cache
+maintenance. Set `-DFREERKNPU_OPENMP=OFF` for kernel cache synchronization.
+
+### Sweep
+
+The sweep is manual. The CI scripts never run it; the fixed `--unprepared`
+and `--prepared` runs remain the regression gate.
+
+`freerknpu-bench --sweep` walks a grid of shapes and writes one CSV row per
+timed call, by default to `freerknpu-sweep.csv`. The default grid is
+M = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512} and N = K = {32, 64, 128, 256,
+512, 1024, 2048, 4096}, with three repetitions. `--unprepared` or `--prepared`
+limits the run to one mode; the default is both.
+
+Build the benchmark and pin the clocks before a sweep:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DFREERKNPU_BUILD_EXAMPLES=ON
+cmake --build build
+sudo scripts/clock_pin.sh
+scripts/bench_sweep.sh --binary build/freerknpu-bench \
+  --m 1,16,128 --n 256,1024 --k 256,1024 --all --csv sweep.csv
+```
+
+`bench_sweep.sh` runs `clock_check.sh` first, then writes the build and machine
+metadata into the CSV. `--skip-clock-check` skips the check and records
+`clocks=bypassed`; such numbers are not comparable to a pinned run.
+
+The CSV opens with a `# freerknpu-sweep 1` line, followed by a metadata line of
+`key=value` fields: `commit=`, `kernel=`, `driver=`, `compiler=`, `shared=`,
+`openmp=`, `clocks=`, `npu_hz=`, `cpu_khz=`, `affinity=` and `reps=`. The
+sweep binary repeats the `# freerknpu-sweep 1` marker with its backend and
+driver, and the wrapper applies `taskset -c 4-7` when it records
+`affinity=4-7`. Comment lines are metadata; parsers skip every line starting
+with `#`. The columns are `backend,driver,mode,m,n,k,run,latency_us,gflops,prepare_ms,error`.
+`run` indexes the repetition. `latency_us` times one call. `gflops` is
+`2*M*N*K/latency_us/1e3`. `prepare_ms` is the weight preparation time, and is
+0 for unprepared rows. `error=0` means the output matched exactly; a nonzero
+`error` marks a failed call or a wrong result, and that row is not performance
+data.
+
+`scripts/plot_sweep.py` draws a GFLOPS surface and a latency surface from the
+CSV. It needs numpy and matplotlib. Each figure covers one backend, driver,
+mode and M, with N and K on the horizontal axes. The script writes the figures
+to `--out`:
+
+```sh
+python3 scripts/plot_sweep.py sweep.csv --out sweep_plots
+```
+
+The file name is `sweep_<backend>_<mode>_m<M>.png`, so plot one driver per
+`--out` directory. `--agg min`, `median` or `mean` selects the per-cell
+latency aggregate, `min` by default. `--dpi` sets the resolution. Rows with a
+nonzero `error` are skipped.
+
+The RKNN comparison is optional. It links Rockchip's proprietary RKNN runtime.
+The core library and its tests do not. Build it with:
+
+```sh
+cmake -S . -B build-rknn -DCMAKE_BUILD_TYPE=Release \
+  -DFREERKNPU_BUILD_EXAMPLES=ON -DFREERKNPU_BUILD_RKNN=ON \
+  -DFREERKNPU_RKNN_INCLUDE_DIR=/path/to/rknn-sdk/include \
+  -DFREERKNPU_RKNN_LIBRARY=/path/to/rknn-sdk/lib/librknnrt.so
+cmake --build build-rknn
+```
+
+`bench_sweep.sh --rknn` runs `freerknpu-bench-rknn` from the directory that
+holds `--binary` and writes `sweep.rknn.csv` beside `sweep.csv`. The comparison
+is prepared-only, so `--rknn` with `--unprepared` is skipped. Compare its
+numbers only with another run on the same RKNN SDK and runtime version.
 
 ## Checks
 
-`scripts/ci.sh local` checks whitespace and shell syntax, builds with
-`-Wall -Wextra -Werror`, runs the tests, installs, and tests the installed
-package. Install `clang-format-18` to match CI. Enable the staged snapshot
-hook with `git config core.hooksPath .githooks`. `scripts/ci.sh matrix` runs
-one CI cell selected by `CI_COMPILER`, `CI_SHARED` and `CI_OPENMP`.
+`scripts/ci_format.sh` checks whitespace, conflict markers, shell syntax and
+C++ formatting; install `clang-format-18` to match CI. `scripts/ci_build.sh`
+builds with `-Wall -Wextra -Werror`, runs the tests, installs, and tests the
+installed package. Enable the staged snapshot hook with
+`git config core.hooksPath .githooks`; the hook runs both checks against the
+staged tree. A matrix cell is the same build command with explicit options,
+e.g. `scripts/ci_build.sh --compiler clang++ --shared OFF --openmp OFF`.
 
 ## TODO
 
 - Verify Rocket on Linux 6.18 hardware, including the 500 ms timeout and
   failed-submission crash. Record the kernel version and patches.
+- Audit the Rocket submission failure and teardown path before enabling it.
+- Validate userspace cache maintenance and the 64-byte line assumption, with
+  a fallback when they do not apply.
+- Add a realistic FP16 accuracy test with relative L2 and maximum absolute
+  error.
+- Add AddressSanitizer and UndefinedBehaviorSanitizer builds, and compile the
+  public header from a C translation unit.
 - Record a Rocket baseline.
+- Verify the optional RKNN comparison against an RKNN SDK build, and record
+  the SDK and runtime version with each result.
 - Review the source provenance and every line before release.
 
 ## License and sources
@@ -163,6 +246,9 @@ See [LICENSE](LICENSE) for the MIT license and register map notice.
 - Rocket command tail: tinygrad-npu and the Linux `rocket_accel.h` ABI.
 - Vendor DRM interface: [llama.cpp](https://github.com/allbilly/llama.cpp)
   and tinygrad-npu.
+- Sweep workflow and RKNN matmul setup:
+  [rk3588-matmul-bench](https://github.com/marty1885/rk3588-matmul-bench)
+  (ISC). The notice is in `LICENSES/rk3588-matmul-bench-ISC.txt`.
 - Clock controls: [Rockchip's RK3588 script](https://github.com/airockchip/rknn-llm/blob/main/scripts/fix_freq_rk3588.sh).
 
 Parts of this reference were written with DeepSeek V4.1 Flash 1017.
