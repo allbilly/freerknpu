@@ -18,6 +18,8 @@
 #
 set -uo pipefail
 
+[ $# -eq 0 ] || { printf '[!] clock_check.sh takes no arguments\n' >&2; exit 2; }
+
 sys=${SYS:-}
 npu=$sys/sys/class/devfreq/fdab0000.npu
 gpu=$sys/sys/class/devfreq/fb000000.gpu

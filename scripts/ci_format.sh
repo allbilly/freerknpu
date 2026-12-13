@@ -11,6 +11,8 @@ set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
 
+[ $# -eq 0 ] || { printf '[!] ci_format.sh takes no arguments\n' >&2; exit 2; }
+
 note() { printf '%s\n' "$*"; }
 die() { printf '[!] %s\n' "$*" >&2; exit 1; }
 

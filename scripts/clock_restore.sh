@@ -2,6 +2,8 @@
 # Restore the Orange Pi 5 vendor-kernel clock and CPU idle defaults.
 set -euo pipefail
 
+[ $# -eq 0 ] || { printf '[!] clock_restore.sh takes no arguments\n' >&2; exit 2; }
+
 sys=${SYS:-}
 npu=$sys/sys/class/devfreq/fdab0000.npu
 gpu=$sys/sys/class/devfreq/fb000000.gpu
