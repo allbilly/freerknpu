@@ -105,24 +105,28 @@ The library does not reset hardware, change clocks, or set thread affinity.
 
 ## Benchmark on RK3588
 
-Configure with `-DFREERKNPU_BUILD_EXAMPLES=ON` and rebuild. The first
-benchmark packs weights on every call. The second reports preparation time
-separately. Both check the final output after timing.
-
 ```sh
-scripts/clock_check.sh
+sudo scripts/clock_restore.sh   # optional: start from the driver defaults
 sudo scripts/clock_pin.sh
-taskset -c 4-7 build/freerknpu-bench rknpu
-taskset -c 4-7 build/freerknpu-bench-prepared rknpu
-sudo scripts/clock_restore.sh
+scripts/ci.sh hardware rknpu
 ```
 
-`clock_check.sh` reads the clocks and exits nonzero unless every
-domain is pinned. `clock_pin.sh` writes the pins and then runs
-the same check. `clock_restore.sh` sets the devfreq governors back
-to their driver defaults, the floors to the OPP minimum, the CPU governor
-to `ondemand`, and enables cpuidle. It resets to defaults, not to a saved
-snapshot. Thermal throttling can still lower the NPU clock.
+`clock_pin.sh` writes the pins and runs `clock_check.sh`, which exits nonzero
+unless every domain is pinned. The hardware mode checks the clocks again,
+builds, runs the driver test, repeats both benchmarks three times, and compares
+the fastest time per shape against the baseline. Create the baseline once with
+`scripts/ci.sh hardware rknpu --save-baseline`.
+
+`clock_restore.sh` resets the devfreq governors to their driver defaults, the
+floors to the OPP minimum, the CPU governor to `ondemand`, and enables cpuidle.
+It resets to defaults, not to a saved snapshot. Thermal throttling can still
+lower the NPU clock.
+
+For a single run without the gate, configure with
+`-DFREERKNPU_BUILD_EXAMPLES=ON` and run `taskset -c 4-7 build/freerknpu-bench
+rknpu` or `build/freerknpu-bench-prepared rknpu`. The first benchmark packs
+weights on every call. The second reports preparation time separately. Both
+check the final output after timing.
 
 The vendor path splits work across up to three NPU cores and chains row
 tiles in one submission. On AArch64 with OpenMP, large transfers use up to
