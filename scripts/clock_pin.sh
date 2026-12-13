@@ -1,4 +1,22 @@
 #!/usr/bin/env bash
+# Pin the RK3588 NPU, GPU, DDR and CPU, and verify the pin.
+#
+# Orange Pi 5 target:
+#
+#                     0         1.0       2.0 2.4 GHz
+#                     |---------|---------|---|
+#   Cortex-A55 (0-3) [##################      ] 1.800 GHz
+#   Cortex-A76 (4-5) [####################### ] 2.256 GHz
+#   Cortex-A76 (6-7) [####################### ] 2.256 GHz
+#
+#   Rockchip NPU     [##########              ] 1.000 GHz
+#   Mali-G610 GPU    [##########              ] 1.000 GHz
+#   DDR Memory (DMC) [#####################   ] 2.112 GHz
+#
+#   CPU idle state 1  DISABLED (all 8 cores)
+#
+# Frequencies are read from the OPP table, not this picture. The vendor
+# script's 2352 MHz for the A76 clusters is not in this SoC's OPP table.
 set -euo pipefail
 [ $# -eq 0 ] || { echo "usage: $0" >&2; exit 2; }
 
