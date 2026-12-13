@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Plot FreeRKNPU M/N/K sweep CSVs as 3D GFLOPS and latency surfaces.
 
-The inputs are CSVs from scripts/bench_sweep.sh or freerknpu-bench --sweep.
-Each backend, mode and M gets one figure with GFLOPS and latency panels.
-N and K are the horizontal axes. Requires numpy and matplotlib.
+Inputs are CSVs from scripts/bench_sweep.sh. Each backend, mode and M gets
+one figure with GFLOPS and latency panels. N and K are the horizontal axes.
+Pass --input once per CSV. Requires numpy and matplotlib.
 """
 import argparse
 import csv
 import os
-import statistics
 import sys
 from collections import defaultdict
 
@@ -23,11 +22,15 @@ except ImportError:
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("inputs", nargs="+", help="sweep CSV files")
-    p.add_argument("--out", default="sweep_plots", help="output directory")
-    p.add_argument("--agg", choices=("min", "median", "mean"), default="min")
-    p.add_argument("--dpi", type=int, default=120)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p.add_argument(
+        "--input",
+        action="append",
+        required=True,
+        metavar="CSV",
+        help="sweep CSV (repeatable)",
+    )
+    p.add_argument("--output", default="sweep_plots", metavar="DIR", help="output directory")
     return p.parse_args()
 
 
@@ -56,20 +59,12 @@ def load(paths):
     return rows
 
 
-def aggregate(values, how):
-    if how == "median":
-        return statistics.median(values)
-    if how == "mean":
-        return statistics.fmean(values)
-    return min(values)
-
-
 def main():
     args = parse_args()
-    rows = load(args.inputs)
+    rows = load(args.input)
     if not rows:
         sys.exit("no valid sweep rows")
-    os.makedirs(args.out, exist_ok=True)
+    os.makedirs(args.output, exist_ok=True)
 
     cells = defaultdict(list)
     for row in rows:
@@ -88,7 +83,7 @@ def main():
             for k in k_vals:
                 values = [r["latency_us"] for r in group if r["n"] == n and r["k"] == k]
                 if values:
-                    latency[k_index[k], n_index[n]] = aggregate(values, args.agg)
+                    latency[k_index[k], n_index[n]] = min(values)
         gflops = np.full_like(latency, np.nan)
         for i, k in enumerate(k_vals):
             for j, n in enumerate(n_vals):
@@ -109,11 +104,11 @@ def main():
             ax.set_xlim(min(all_n), max(all_n))
             ax.set_ylim(min(all_k), max(all_k))
             ax.set_title(f"M={m} {label}")
-        fig.suptitle(f"{backend} driver={driver} mode={mode} M={m} ({args.agg} latency)")
+        fig.suptitle(f"{backend} driver={driver} mode={mode} M={m} (min latency)")
         fig.tight_layout()
         name = f"sweep_{backend}_{mode}_m{m}.png".replace("/", "_").replace(" ", "_")
-        path = os.path.join(args.out, name)
-        fig.savefig(path, dpi=args.dpi)
+        path = os.path.join(args.output, name)
+        fig.savefig(path, dpi=120)
         plt.close(fig)
         print(f"[ok] {path}")
 
