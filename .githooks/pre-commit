@@ -21,5 +21,4 @@ GIT_WORK_TREE=$snapshot
 export GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
 
 bash "$snapshot/scripts/ci_format.sh"
-bash "$snapshot/scripts/ci_build.sh" --dir "$snapshot/.ci/build" --compiler "${CXX:-g++}" \
-    --shared ON --openmp ON --tests . --jobs "${FREERKNPU_JOBS:-2}"
+bash "$snapshot/scripts/ci_build.sh"

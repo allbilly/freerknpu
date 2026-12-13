@@ -15,6 +15,8 @@ jobs:
       matrix:
         compiler: [g++, clang++]
         shared: ["ON", "OFF"]
+    env:
+      CXX: ${{ matrix.compiler }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,14 +25,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libdrm-dev clang clang-format-18
       - name: scripts/ci_format.sh
         run: bash scripts/ci_format.sh
-      - name: scripts/ci_build.sh
-        env:
-          CI_COMPILER: ${{ matrix.compiler }}
-          CI_SHARED: ${{ matrix.shared }}
-          CI_OPENMP: "OFF"
-          FREERKNPU_JOBS: "2"
+      - name: Configure matrix cell
         run: |
-          bash scripts/ci_build.sh \
-            --dir ".ci/matrix-$CI_COMPILER-$CI_SHARED-$CI_OPENMP" \
-            --compiler "$CI_COMPILER" --shared "$CI_SHARED" --openmp "$CI_OPENMP" \
-            --tests . --jobs "$FREERKNPU_JOBS"
+          cmake -S . -B .ci/build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=${{ matrix.shared }} \
+            -DFREERKNPU_OPENMP=ON
+      - name: scripts/ci_build.sh
+        run: bash scripts/ci_build.sh
