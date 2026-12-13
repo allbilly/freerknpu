@@ -30,9 +30,9 @@ jobs:
           persist-credentials: false
       - name: Pin clocks if needed
         run: scripts/clock_check.sh || sudo -n scripts/clock_pin.sh
-      - name: scripts/ci.sh hardware
+      - name: scripts/ci_hardware.sh
         env:
           DRIVER: ${{ inputs.driver }}
         run: |
           export FREERKNPU_PERF_BASELINE="$HOME/.local/state/freerknpu/$DRIVER.tsv"
-          bash scripts/ci.sh hardware "$DRIVER" ${{ inputs.save_baseline && '--save-baseline' || '' }}
+          bash scripts/ci_hardware.sh "$DRIVER" ${{ inputs.save_baseline && '--save-baseline' || '' }}

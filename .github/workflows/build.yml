@@ -21,10 +21,16 @@ jobs:
           persist-credentials: false
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y libdrm-dev clang clang-format-18
-      - name: scripts/ci.sh matrix
+      - name: scripts/ci_format.sh
+        run: bash scripts/ci_format.sh
+      - name: scripts/ci_build.sh
         env:
           CI_COMPILER: ${{ matrix.compiler }}
           CI_SHARED: ${{ matrix.shared }}
           CI_OPENMP: "OFF"
           FREERKNPU_JOBS: "2"
-        run: bash scripts/ci.sh matrix
+        run: |
+          bash scripts/ci_build.sh \
+            --dir ".ci/matrix-$CI_COMPILER-$CI_SHARED-$CI_OPENMP" \
+            --compiler "$CI_COMPILER" --shared "$CI_SHARED" --openmp "$CI_OPENMP" \
+            --tests . --jobs "$FREERKNPU_JOBS"
