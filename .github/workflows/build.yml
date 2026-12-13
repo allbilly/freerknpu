@@ -17,6 +17,8 @@ jobs:
         shared: ["ON", "OFF"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y libdrm-dev clang clang-format-18
       - name: scripts/ci.sh matrix
