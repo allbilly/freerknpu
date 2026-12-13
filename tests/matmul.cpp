@@ -207,6 +207,19 @@ static bool exclusive_session(std::mt19937 &rng) {
     return true;
 }
 
+static bool shared_device(freerknpu_device *dev, std::mt19937 &rng) {
+    bool results[2] = {};
+    std::thread worker([&] {
+        std::mt19937 worker_rng(44);
+        results[1] = accuracy(dev, {17, 96, 64}, worker_rng);
+    });
+    results[0] = accuracy(dev, {17, 96, 64}, rng);
+    worker.join();
+    if (!results[0] || !results[1])
+        std::fprintf(stderr, "concurrent calls on one device failed\n");
+    return results[0] && results[1];
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 || (std::strcmp(argv[1], "rknpu") && std::strcmp(argv[1], "rocket"))) {
         std::fprintf(stderr, "usage: %s rknpu|rocket\n", argv[0]);
@@ -249,6 +262,8 @@ int main(int argc, char **argv) {
         }
         freerknpu_close(other);
     }
+    if (ok)
+        ok = shared_device(dev, rng);
     freerknpu_close(dev);
     if (ok && !std::strcmp(argv[1], "rknpu")) {
         ok = exclusive_session(rng);

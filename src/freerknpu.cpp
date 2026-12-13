@@ -132,6 +132,8 @@ static void dc1(void *, bool) {}
 
 static void dcache(void *, uint32_t, bool) {}
 #endif
+// Command words encode <type><register><value>. The program covers CNA
+// (0x1xxx), CORE (0x3xxx), DPU (0x4xxx) and PC (0x10/0x14) registers.
 static void emit_task(uint64_t *dst, uint32_t m, uint32_t n, uint32_t k, uint32_t a, uint32_t wt, uint32_t c,
                       uint32_t next, bool rocket) {
     uint32_t cnt = 0, banks = (m * k + 16383) / 16384, split = ((12 - banks) << 4) | banks, u = 1u << 16,
