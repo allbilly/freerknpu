@@ -45,3 +45,24 @@ jobs:
         run: |
           mkdir -p "$HOME/.local/state/freerknpu"
           cp ".ci/perf-baseline-${{ inputs.driver }}.tsv" "$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
+      # Same key and path for both drivers, so rknpu and rocket reuse one file.
+      - name: Cache F16 llama.cpp model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/freerknpu/models
+          key: smollm2-135m-instruct-f16-f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57
+      - name: Download F16 llama.cpp model
+        run: |
+          model="$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-f16.gguf"
+          if [ ! -f "$model" ]; then
+            mkdir -p "$(dirname "$model")"
+            curl -fL --retry 3 --retry-delay 2 -o "$model.part" \
+              "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-f16.gguf"
+            mv "$model.part" "$model"
+          fi
+          echo "f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57  $model" \
+            | sha256sum -c -
+      - name: scripts/ci_llamacpp.sh
+        run: |
+          bash scripts/ci_llamacpp.sh --driver "${{ inputs.driver }}" \
+            --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-f16.gguf"

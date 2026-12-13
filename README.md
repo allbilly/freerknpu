@@ -257,6 +257,30 @@ compiler. Builds use all CPUs unless `CMAKE_BUILD_PARALLEL_LEVEL` is set.
 - `git config core.hooksPath .githooks` enables the staged snapshot hook, which
   runs both checks.
 
+The downstream llama.cpp smoke test is separate and is not part of the library
+build or unit tests. It builds a pinned allbilly/llama.cpp fork against the
+current installation, runs `test-backend-ops`, and runs a small F16 GGUF
+model:
+
+```sh
+./scripts/ci_llamacpp.sh --driver rknpu \
+  --llama-dir ../freerknpu-llama \
+  --model ../models/SmolLM2-135M-Instruct-f16.gguf
+```
+
+Without `--llama-dir` it clones the pinned fork. Use `--build-only` to
+compile the fork without hardware. The backend supports F16 weights only;
+BF16, F32 and quantized models fall back to CPU. The script requires at least
+one passing `MUL_MAT` case on FreeRKNPU, so token generation through CPU
+fallback is not accepted.
+
+Hardware CI downloads `SmolLM2-135M-Instruct-f16.gguf` from
+`bartowski/SmolLM2-135M-Instruct-GGUF`, verifies its pinned SHA-256, and caches
+it at `~/.cache/freerknpu/models` for both drivers. The x86 `--build-only` job
+downloads no model. The hardware run prints prompt and generation tokens per
+second and writes them to the GitHub job summary; it is a smoke test, not a
+benchmark.
+
 ## TODO
 
 - Verify Rocket on Linux 6.18 hardware, including the 500 ms timeout and

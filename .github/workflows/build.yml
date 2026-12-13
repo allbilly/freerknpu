@@ -32,3 +32,15 @@ jobs:
             -DFREERKNPU_OPENMP=ON
       - name: scripts/ci_build.sh
         run: bash scripts/ci_build.sh
+
+  llama:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libdrm-dev
+      - name: scripts/ci_llamacpp.sh --build-only
+        run: bash scripts/ci_llamacpp.sh --build-only
