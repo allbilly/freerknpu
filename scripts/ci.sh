@@ -174,7 +174,7 @@ bench_run() { # binary driver logfile
     {
         printf '=== %s %s %s\n' "$(date -Is)" "$(basename "$bin")" "$driver"
         clocks_status NPU /sys/class/devfreq/fdab0000.npu
-    } > "$log"
+    } >> "$log"
     if command -v taskset > /dev/null; then
         taskset -c 4-7 "$bin" "$driver" >> "$log" 2>&1
     else
@@ -222,6 +222,7 @@ hardware() {
 
     step "benchmarks ($driver)"
     local log=.ci/hardware/bench-$driver.log
+    : > "$log"
     bench_run "$PWD/.ci/hardware/freerknpu-bench" "$driver" "$log" || return 1
     bench_run "$PWD/.ci/hardware/freerknpu-bench-prepared" "$driver" "$log" || return 1
     note "  log: $log"
