@@ -5,53 +5,45 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <vector>
 
 struct shape {
     uint32_t m, n, k;
-    const char * name;
+    const char *name;
 };
 
-int main(int argc, char ** argv) {
-    const char * driver = argc > 1 ? argv[1] : nullptr;
+int main(int argc, char **argv) {
+    const char *driver = argc > 1 ? argv[1] : nullptr;
     const bool sweep = argc > 2 && !std::strcmp(argv[2], "sweep");
-    freerknpu_device * dev = nullptr;
+    freerknpu_device *dev = nullptr;
     int rc = freerknpu_open(&dev, driver);
     if (rc) {
         std::fprintf(stderr, "open failed: %d\n", rc);
         return rc == -ENODEV ? 77 : 1;
     }
 
-    // Default is the SmolLM2 comparison set. "sweep" adds the M ramp.
     const shape parity[] = {
-        { 512,  576,  576, "attn q/o" },
-        { 512, 1536,  576, "ffn up" },
-        { 512,  576, 1536, "ffn down" },
-        { 128, 4096, 1024, "vendor ref" },
-        {   1,  576,  576, "attn q/o" },
-        {   1,  192,  576, "attn k/v" },
-        {   1, 1536,  576, "ffn up" },
-        {   1,  576, 1536, "ffn down" },
+        {512, 576, 576, "attn q/o"},     {512, 1536, 576, "ffn up"}, {512, 576, 1536, "ffn down"},
+        {128, 4096, 1024, "vendor ref"}, {1, 576, 576, "attn q/o"},  {1, 192, 576, "attn k/v"},
+        {1, 1536, 576, "ffn up"},        {1, 576, 1536, "ffn down"},
     };
     const shape ramp[] = {
-        {  16, 1536,  576, "ffn up" },
-        {  32, 1536,  576, "ffn up" },
-        {  64, 1536,  576, "ffn up" },
-        { 128, 1536,  576, "ffn up" },
-        { 256, 1536,  576, "ffn up" },
+        {16, 1536, 576, "ffn up"},  {32, 1536, 576, "ffn up"},  {64, 1536, 576, "ffn up"},
+        {128, 1536, 576, "ffn up"}, {256, 1536, 576, "ffn up"},
     };
-    std::vector<shape> shapes(parity, parity + 8);
+    std::vector<shape> shapes(std::begin(parity), std::end(parity));
     if (sweep) {
-        shapes.insert(shapes.end(), ramp, ramp + 5);
+        shapes.insert(shapes.end(), std::begin(ramp), std::end(ramp));
     }
 
     std::printf("%-9s %4s %5s %5s %12s %12s %10s\n", "op", "M", "N", "K", "prepare_ms", "us/call", "GFLOPS");
-    for (const auto & s : shapes) {
-        std::vector<uint16_t> a((size_t) s.m * s.k, 0x3c00);
-        std::vector<uint16_t> w((size_t) s.n * s.k, 0x3800);
-        std::vector<float> c((size_t) s.m * s.n, 0.0f);
+    for (const auto &s : shapes) {
+        std::vector<uint16_t> a((size_t)s.m * s.k, 0x3c00);
+        std::vector<uint16_t> w((size_t)s.n * s.k, 0x3800);
+        std::vector<float> c((size_t)s.m * s.n, 0.0f);
 
-        freerknpu_weight * weight = nullptr;
+        freerknpu_weight *weight = nullptr;
         auto t0 = std::chrono::steady_clock::now();
         rc = freerknpu_weight_prepare(dev, s.n, s.k, w.data(), &weight);
         auto t1 = std::chrono::steady_clock::now();
@@ -63,7 +55,8 @@ int main(int argc, char ** argv) {
 
         for (int i = 0; i < 2; ++i) {
             rc = freerknpu_matmul_prepared(dev, s.m, a.data(), weight, c.data());
-            if (rc) break;
+            if (rc)
+                break;
         }
         const int reps = s.m <= 1 ? 200 : (s.m >= 256 ? 10 : 30);
         auto t2 = std::chrono::steady_clock::now();
