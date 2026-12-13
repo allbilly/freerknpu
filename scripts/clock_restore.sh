@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Restore default RK3588 clock and CPU idle settings.
+# Restore the Orange Pi 5 vendor-kernel clock and CPU idle defaults.
 set -euo pipefail
 
 sys=${SYS:-}
