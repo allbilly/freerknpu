@@ -61,7 +61,7 @@ static bool rejects_invalid(freerknpu_device *dev) {
 }
 
 static bool accuracy(freerknpu_device *dev, Shape shape, std::mt19937 &rng) {
-    auto [m, n, k] = shape;
+    const uint32_t m = shape.m, n = shape.n, k = shape.k;
     std::vector<uint16_t> a(m * k), w(n * k);
     std::vector<float> cpu_a(a.size()), cpu_w(w.size()), out(m * n, NAN);
     auto fill = [&](auto &bits, auto &values) {

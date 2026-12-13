@@ -94,7 +94,7 @@ struct freerknpu_device {
             for (uint32_t p = 0; p < k; p += 32) for (uint32_t l = 0; l < 16; ++l, out += 32) {
                 const auto *blk = src + (j + l) * k + p; if (p + 64 < k) __builtin_prefetch(blk + 64);
                 for (int i = 0; i < 4; ++i) copy16(out + i * 8, blk + i * 8, pk[i]);
-                if constexpr (kFast) if (!rocket) dc1(out, true);
+                if (!rocket && kFast) dc1(out, true);
             }
             for (auto v : pk) bad |= bad_vec(v);
         }
