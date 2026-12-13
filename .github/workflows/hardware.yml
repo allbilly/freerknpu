@@ -30,7 +30,18 @@ jobs:
           persist-credentials: false
       - name: Pin clocks if needed
         run: scripts/clock_check.sh || sudo -n scripts/clock_pin.sh
+      - name: Restore perf baseline
+        run: |
+          mkdir -p .ci
+          state="$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
+          if [ -f "$state" ]; then
+            cp "$state" ".ci/perf-baseline-${{ inputs.driver }}.tsv"
+          fi
       - name: scripts/ci_hardware.sh
         run: |
-          export FREERKNPU_PERF_BASELINE="$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
           bash scripts/ci_hardware.sh --driver "${{ inputs.driver }}" ${{ inputs.save_baseline && '--save-baseline' || '' }}
+      - name: Save perf baseline
+        if: ${{ inputs.save_baseline }}
+        run: |
+          mkdir -p "$HOME/.local/state/freerknpu"
+          cp ".ci/perf-baseline-${{ inputs.driver }}.tsv" "$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"

@@ -23,7 +23,7 @@ cmake --install build
 CTest skips unavailable drivers; run the test directly on the RK3588:
 
 ```sh
-FREERKNPU_TRACE=1 build/test-matmul rknpu  # trace: driver, shape, task count per matmul
+build/test-matmul rknpu
 ```
 
 - Exit 0: the device passed. Exit 77: the driver was unavailable.
@@ -101,7 +101,9 @@ Rocket needs a 6.18 runner. See [TODO](#todo).
 The first hardware run on a machine has no baseline. Record one with
 `--save-baseline`; later runs omit it and compare against the recorded times.
 `--save-baseline` writes `.ci/perf-baseline-<driver>.tsv`, which is not
-committed.
+committed. The hardware workflow copies it to
+`$HOME/.local/state/freerknpu/` so it survives the ephemeral runner
+workspace.
 
 ```sh
 sudo scripts/clock_restore.sh   # optional: start from defaults

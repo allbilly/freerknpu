@@ -658,9 +658,6 @@ struct freerknpu_device {
                         memcpy(dst + (row + i) * n + p, s + p * rows + i * 4, 16);
             }
         }
-        if (getenv("FREERKNPU_TRACE"))
-            fprintf(stderr, "FreeRKNPU %s completed M=%u N=%u K=%u tasks=%u\n",
-                    use_rocket ? "rocket" : "rknpu", m, n, k, total);
         return 0;
     }
 };

@@ -6,9 +6,6 @@
 # These arguments are internal; ci_hardware.sh supplies them. The policy is
 # fixed: 10% tolerance, 3 repetitions, clocks verified.
 #
-# Environment:
-#   FREERKNPU_PERF_BASELINE=<path>  default .ci/perf-baseline-<driver>.tsv
-#
 # Exit codes: 0 passed, 1 failed, 77 driver unavailable.
 set -uo pipefail
 
@@ -57,7 +54,7 @@ fi
 
 log=$build_dir/bench-$driver.log
 rows=$build_dir/perf-$driver.tsv
-baseline=${FREERKNPU_PERF_BASELINE:-$PWD/.ci/perf-baseline-$driver.tsv}
+baseline="$PWD/.ci/perf-baseline-$driver.tsv"
 
 step "clocks"
 scripts/clock_check.sh || exit 1

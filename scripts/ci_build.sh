@@ -39,7 +39,7 @@ cmake --build "$dir" -j"$jobs" > "$dir/build.log" 2>&1 \
     || { tail -20 "$dir/build.log"; exit 1; }
 
 step "test"
-(cd "$dir" && FREERKNPU_TRACE=1 ctest --no-tests=error --output-on-failure --timeout 300) || exit 1
+(cd "$dir" && ctest --no-tests=error --output-on-failure --timeout 300) || exit 1
 
 step "install and consumer"
 cmake --install "$dir" --prefix "$prefix" > "$dir/install.log" 2>&1 || { tail -20 "$dir/install.log"; exit 1; }

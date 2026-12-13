@@ -54,7 +54,7 @@ clocks_ensure() {
 driver_check() { # driver
     local drv=$1 log=$build_dir/test-$1.log rc
     step "driver check ($drv)"
-    FREERKNPU_TRACE=1 "$build_dir/test-matmul" "$drv" > "$log" 2>&1
+    "$build_dir/test-matmul" "$drv" > "$log" 2>&1
     rc=$?
     case $rc in
         0)  note "  [ok] $drv: passed" ;;
