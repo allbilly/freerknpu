@@ -13,24 +13,23 @@ On Debian or Ubuntu:
 
 ```sh
 sudo apt-get update && sudo apt-get install -y libdrm-dev
+# System-wide install: omit -DCMAKE_INSTALL_PREFIX and run install with sudo.
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
-cmake --build build
+cmake --build build -j "$(nproc)"
 (cd build && ctest --output-on-failure)
 cmake --install build
 ```
 
-CTest skips unavailable drivers, so a pass without an RK3588 verifies
-nothing. On an RK3588 board, run one directly:
+CTest skips unavailable drivers; run the test directly on the RK3588:
 
 ```sh
-# Prints one line per completed matmul to stderr: driver, shape, task count.
-FREERKNPU_TRACE=1 build/test-matmul rknpu
+FREERKNPU_TRACE=1 build/test-matmul rknpu  # trace: driver, shape, task count per matmul
 ```
 
-Exit 0 means the device passed. Exit 77 means the driver was unavailable. For
-a static library, configure with `-DBUILD_SHARED_LIBS=OFF`. CMake consumers
-set `CMAKE_PREFIX_PATH` to the install prefix, call
-`find_package(freerknpu CONFIG REQUIRED)`, and link `freerknpu::freerknpu`.
+- Exit 0: the device passed. Exit 77: the driver was unavailable.
+- Static library: configure with `-DBUILD_SHARED_LIBS=OFF`.
+- CMake consumers: set `CMAKE_PREFIX_PATH` to the install prefix, then
+  `find_package(freerknpu CONFIG REQUIRED)` and link `freerknpu::freerknpu`.
 
 ## Use
 
@@ -67,9 +66,8 @@ int main(void) {
 }
 ```
 
-To reuse W, prepare it once with `freerknpu_weight_prepare`, then call
-`freerknpu_matmul_prepared` on the same device. Free the weight before
-closing the device.
+To reuse `W`, call `freerknpu_weight_prepare` once, then
+`freerknpu_matmul_prepared` on the same device. Free it before closing.
 
 The runtime handles partial row tiles without scaling, quantization, or K
 splitting. On vendor hardware, the precision test preserved `1 + 2^-23` and
@@ -111,14 +109,14 @@ sudo scripts/clock_pin.sh
 scripts/ci_hardware.sh --driver rknpu --save-baseline   # first run only
 ```
 
-`clock_pin.sh` pins NPU, GPU, DDR and CPU, then runs `clock_check.sh`.
-`scripts/ci_hardware.sh` builds, runs the driver test, repeats both modes
-three times, and compares the fastest time per shape against the baseline.
-`clock_restore.sh` resets to the tested board's driver defaults; thermal
-throttling can still lower the NPU clock. The hardware and sweep scripts
-verify the clocks before benchmarking and stop if the check fails. The manual
-GitHub workflow pins the clocks when needed, so its runner needs passwordless
-sudo for `scripts/clock_pin.sh`.
+- `clock_pin.sh` pins NPU, GPU, DDR and CPU, then runs `clock_check.sh`.
+- `scripts/ci_hardware.sh` builds, runs the driver test, repeats both modes
+  three times, and compares the fastest time per shape with the baseline.
+- `clock_restore.sh` restores the board's driver defaults. Thermal throttling
+  can still lower the NPU clock.
+- The hardware and sweep scripts stop when the clock check fails.
+- The manual GitHub workflow runs `clock_pin.sh`, so its runner needs
+  passwordless sudo.
 
 Orange Pi 5 (RK3588S), vendor `rknpu`, `6.1.99-rockchip-rk3588`, clocks pinned, one run,
 fastest of three. `--weight-mode prepared`, so preparation is outside the timed call:
@@ -162,9 +160,13 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DFREERKNPU_BUILD_EXAMPLES=ON
 cmake --build build
 sudo scripts/clock_pin.sh
-scripts/bench_sweep.sh --binary build/freerknpu-bench --output sweep.csv \
-  --weight-mode both -- --m 1,16,128 --n 256,1024 --k 256,1024
+scripts/bench_sweep.sh --binary build/freerknpu-bench --output roofline.csv \
+  --weight-mode both --repeats 3 -- \
+  --m 1,8,32,128,512 --n 512,1024,2048,4096 --k 512,1024,2048,4096
 ```
+
+The public API caps M at 512, so M=1024 is outside the current contract and is
+not measured.
 
 `bench_sweep.sh` runs `clock_check.sh` first and stops if the check fails,
 then writes the build and machine metadata into the CSV.
@@ -195,6 +197,29 @@ python3 scripts/bench_plot.py --input sweep.csv --output sweep_plots
 The file name is `sweep_<backend>_<mode>_m<M>.png`. The per-cell latency is
 the minimum. Rows with a nonzero `error` are skipped.
 
+### Roofline
+
+It also writes `roofline_<driver>.png` and, for multiple backends,
+`roofline_compare.png`. FreeRKNPU is green with solid lines; RKNN is red with
+dashed lines; squares are `prepared` and circles are `unprepared`. Intensity
+uses logical tensor bytes: `2*M*K` input, `2*N*K` weights and `4*M*N` output,
+so actual DRAM traffic differs. Each empirical roofline is the piecewise
+minimum of the observed effective bandwidth and compute medians (five fastest
+prepared-mode points) with its knee. The thin dotted grey line is the
+theoretical 33.792 GB/s LPDDR4X whole-interface peak, not NPU-accessible. The
+empirical rooflines are observed, not validated hardware ceilings. No
+validated FP16 compute peak is drawn, and the advertised 6 INT8 TOPS is not
+used. The footnote records the CSV clock state, including `unknown` or
+`unverified`. The scatter shows the fastest shape for each M and mode; the CSV
+keeps every shape.
+
+![RKNPU and RKNNRT roofline comparison](docs/roofline-compare.png)
+
+*Pinned RK3588 run, prepared and unprepared weights, three repeats. Empirical
+rooflines are observed, not validated hardware peaks.*
+
+### RKNN comparison
+
 The RKNN comparison is optional. It links Rockchip's proprietary RKNN runtime.
 The core library and its tests do not. Build it with:
 
@@ -206,23 +231,28 @@ cmake -S . -B build-rknn -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-rknn
 ```
 
-`bench_sweep.sh --rknn` runs `freerknpu-bench-rknn` from the directory that
-holds `--binary` and writes `sweep.rknn.csv` beside `sweep.csv`. The comparison
-is prepared-only, so `--rknn` with `--weight-mode unprepared` is skipped.
-Compare its numbers only with another run on the same RKNN SDK and runtime
-version.
+- `bench_sweep.sh --rknn` runs `freerknpu-bench-rknn` from the `--binary`
+  directory and writes `sweep.rknn.csv` next to `sweep.csv`.
+- The comparison is prepared-only, so `--rknn` with `--weight-mode unprepared`
+  is skipped. Compare only within one RKNN SDK and runtime version.
 
-## Checks
+## Development and CI
 
-`scripts/ci_format.sh` checks whitespace, conflict markers, shell syntax and
-C++ formatting; install `clang-format-18` to match CI. `scripts/ci_build.sh`
-builds with `-Wall -Wextra -Werror`, runs the tests, installs, and tests the
-installed package. It uses `.ci/build` and keeps the cached CMake options;
-configure that directory first to choose `BUILD_SHARED_LIBS`,
-`FREERKNPU_OPENMP` or another compiler. Builds use all CPUs unless
-`CMAKE_BUILD_PARALLEL_LEVEL` is set. Enable the staged snapshot hook with
-`git config core.hooksPath .githooks`; the hook runs both checks against the
-staged tree.
+The commands above are the public build interface. For development and CI,
+`./scripts/ci_build.sh` automates configuration, compilation, the tests,
+installation and the external consumer check. It uses `.ci/build`, keeps the
+cached CMake options, and builds with `-Wall -Wextra -Werror`; configure that
+directory first to choose `BUILD_SHARED_LIBS`, `FREERKNPU_OPENMP` or another
+compiler. Builds use all CPUs unless `CMAKE_BUILD_PARALLEL_LEVEL` is set.
+
+```sh
+./scripts/ci_build.sh
+```
+
+- `./scripts/ci_format.sh` checks whitespace, conflict markers, shell syntax
+  and C++ formatting; install `clang-format-18` to match CI.
+- `git config core.hooksPath .githooks` enables the staged snapshot hook, which
+  runs both checks.
 
 ## TODO
 
@@ -244,11 +274,15 @@ staged tree.
 
 See [LICENSE](LICENSE) for the MIT license and register map notice.
 
+FreeRKNPU is a separate C++ implementation. The tinygrad-npu credit records
+the development lineage of the Rockchip protocol.
+
 - FP16 sequence and packing: [tinygrad-npu](https://github.com/allbilly/tinygrad-npu)
   and [allbilly/rk3588](https://github.com/allbilly/rk3588).
 - Rocket command tail: tinygrad-npu and the Linux `rocket_accel.h` ABI.
-- Vendor DRM interface: [llama.cpp](https://github.com/allbilly/llama.cpp)
-  and tinygrad-npu.
+- Vendor DRM interface: the author's
+  [llama.cpp `ggml-rknpu2` fork](https://github.com/allbilly/llama.cpp) and
+  tinygrad-npu.
 - Sweep workflow and RKNN matmul setup:
   [rk3588-matmul-bench](https://github.com/marty1885/rk3588-matmul-bench)
   (ISC). The notice is in `LICENSES/rk3588-matmul-bench-ISC.txt`.
