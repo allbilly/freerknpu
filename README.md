@@ -108,20 +108,20 @@ committed.
 ```sh
 sudo scripts/clock_restore.sh   # optional: start from defaults
 sudo scripts/clock_pin.sh
-scripts/ci_hardware.sh rknpu --save-baseline   # first run only
+scripts/ci_hardware.sh --driver rknpu --save-baseline   # first run only
 ```
 
 `clock_pin.sh` pins NPU, GPU, DDR and CPU, then runs `clock_check.sh`.
 `scripts/ci_hardware.sh` builds, runs the driver test, repeats both modes
 three times, and compares the fastest time per shape against the baseline.
 `clock_restore.sh` resets to the tested board's driver defaults; thermal
-throttling can still lower the NPU clock. `--bypass-clock-check` runs the
-benchmarks when the clock check fails, for comparing a different pin. The
-manual GitHub workflow pins the clocks when needed, so its runner needs
-passwordless sudo for `scripts/clock_pin.sh`.
+throttling can still lower the NPU clock. The hardware and sweep scripts
+verify the clocks before benchmarking and stop if the check fails. The manual
+GitHub workflow pins the clocks when needed, so its runner needs passwordless
+sudo for `scripts/clock_pin.sh`.
 
 Orange Pi 5 (RK3588S), vendor `rknpu`, `6.1.99-rockchip-rk3588`, clocks pinned, one run,
-fastest of three. `--prepared` mode, so preparation is outside the timed call:
+fastest of three. `--weight-mode prepared`, so preparation is outside the timed call:
 
 | Shape      | M   | N    | K    | us/call | GFLOPS |
 | ---------- | --- | ---- | ---- | ------- | ------ |
@@ -135,23 +135,25 @@ fastest of three. `--prepared` mode, so preparation is outside the timed call:
 | ffn down   | 1   | 576  | 1536 | 75.8    | 23.3   |
 
 Configure with `-DFREERKNPU_BUILD_EXAMPLES=ON` to build the benchmark, then
-run `taskset -c 4-7 build/freerknpu-bench rknpu --unprepared` or
-`--prepared`. The first packs weights on every call. The second prepares them
-once and reports preparation separately. `--all` runs both; the default is
-`--unprepared`. Both modes check the final output after timing. On AArch64
-with OpenMP, large transfers use up to four CPU threads and userspace cache
-maintenance. Set `-DFREERKNPU_OPENMP=OFF` for kernel cache synchronization.
+run `taskset -c 4-7 build/freerknpu-bench --driver rknpu` with
+`--weight-mode unprepared` or `--weight-mode prepared`. The first packs
+weights on every call. The second prepares them once and reports preparation
+separately. `--weight-mode both` runs both; the default is `unprepared`. Both
+modes check the final output after timing. On AArch64 with OpenMP, large
+transfers use up to four CPU threads and userspace cache maintenance. Set
+`-DFREERKNPU_OPENMP=OFF` for kernel cache synchronization.
 
 ### Sweep
 
-The sweep is manual. The CI scripts never run it; the fixed `--unprepared`
-and `--prepared` runs remain the regression gate.
+The sweep is manual. The CI scripts never run it; the fixed
+`--weight-mode unprepared` and `--weight-mode prepared` runs remain the
+regression gate.
 
 `freerknpu-bench --sweep` walks a grid of shapes and writes one CSV row per
 timed call, by default to `freerknpu-sweep.csv`. The default grid is
 M = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512} and N = K = {32, 64, 128, 256,
-512, 1024, 2048, 4096}, with three repetitions. `--unprepared` or `--prepared`
-limits the run to one mode; the default is both.
+512, 1024, 2048, 4096}, with three repetitions. `--weight-mode` limits the
+run to `prepared` or `unprepared`; the default is `both`.
 
 Build the benchmark and pin the clocks before a sweep:
 
@@ -160,22 +162,22 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DFREERKNPU_BUILD_EXAMPLES=ON
 cmake --build build
 sudo scripts/clock_pin.sh
-scripts/bench_sweep.sh --binary build/freerknpu-bench \
-  --m 1,16,128 --n 256,1024 --k 256,1024 --all --csv sweep.csv
+scripts/bench_sweep.sh --binary build/freerknpu-bench --output sweep.csv \
+  --weight-mode both -- --m 1,16,128 --n 256,1024 --k 256,1024
 ```
 
-`bench_sweep.sh` runs `clock_check.sh` first, then writes the build and machine
-metadata into the CSV. `--skip-clock-check` skips the check and records
-`clocks=bypassed`; such numbers are not comparable to a pinned run.
+`bench_sweep.sh` runs `clock_check.sh` first and stops if the check fails,
+then writes the build and machine metadata into the CSV.
 
 The CSV opens with a `# freerknpu-sweep 1` line, followed by a metadata line of
 `key=value` fields: `commit=`, `kernel=`, `driver=`, `compiler=`, `shared=`,
-`openmp=`, `clocks=`, `npu_hz=`, `cpu_khz=`, `affinity=` and `reps=`. The
+`openmp=`, `clocks=`, `npu_hz=`, `cpu_khz=`, `affinity=` and `repeats=`. The
 sweep binary repeats the `# freerknpu-sweep 1` marker with its backend and
 driver, and the wrapper applies `taskset -c 4-7` when it records
 `affinity=4-7`. Comment lines are metadata; parsers skip every line starting
-with `#`. The columns are `backend,driver,mode,m,n,k,run,latency_us,gflops,prepare_ms,error`.
-`run` indexes the repetition. `latency_us` times one call. `gflops` is
+with `#`. The columns are
+`backend,driver,mode,m,n,k,run,latency_us,gflops,prepare_ms,error`. `run`
+indexes the repetition. `latency_us` times one call. `gflops` is
 `2*M*N*K/latency_us/1e3`. `prepare_ms` is the weight preparation time, and is
 0 for unprepared rows. `error=0` means the output matched exactly; a nonzero
 `error` marks a failed call or a wrong result, and that row is not performance
@@ -183,17 +185,15 @@ data.
 
 `scripts/bench_plot.py` draws a GFLOPS surface and a latency surface from the
 CSV. It needs numpy and matplotlib. Each figure covers one backend, driver,
-mode and M, with N and K on the horizontal axes. The script writes the figures
-to `--out`:
+mode and M, with N and K on the horizontal axes. Pass `--input` once per CSV
+and `--output` for the directory:
 
 ```sh
-python3 scripts/bench_plot.py sweep.csv --out sweep_plots
+python3 scripts/bench_plot.py --input sweep.csv --output sweep_plots
 ```
 
-The file name is `sweep_<backend>_<mode>_m<M>.png`, so plot one driver per
-`--out` directory. `--agg min`, `median` or `mean` selects the per-cell
-latency aggregate, `min` by default. `--dpi` sets the resolution. Rows with a
-nonzero `error` are skipped.
+The file name is `sweep_<backend>_<mode>_m<M>.png`. The per-cell latency is
+the minimum. Rows with a nonzero `error` are skipped.
 
 The RKNN comparison is optional. It links Rockchip's proprietary RKNN runtime.
 The core library and its tests do not. Build it with:
@@ -208,18 +208,21 @@ cmake --build build-rknn
 
 `bench_sweep.sh --rknn` runs `freerknpu-bench-rknn` from the directory that
 holds `--binary` and writes `sweep.rknn.csv` beside `sweep.csv`. The comparison
-is prepared-only, so `--rknn` with `--unprepared` is skipped. Compare its
-numbers only with another run on the same RKNN SDK and runtime version.
+is prepared-only, so `--rknn` with `--weight-mode unprepared` is skipped.
+Compare its numbers only with another run on the same RKNN SDK and runtime
+version.
 
 ## Checks
 
 `scripts/ci_format.sh` checks whitespace, conflict markers, shell syntax and
 C++ formatting; install `clang-format-18` to match CI. `scripts/ci_build.sh`
 builds with `-Wall -Wextra -Werror`, runs the tests, installs, and tests the
-installed package. Enable the staged snapshot hook with
+installed package. It uses `.ci/build` and keeps the cached CMake options;
+configure that directory first to choose `BUILD_SHARED_LIBS`,
+`FREERKNPU_OPENMP` or another compiler. Builds use all CPUs unless
+`CMAKE_BUILD_PARALLEL_LEVEL` is set. Enable the staged snapshot hook with
 `git config core.hooksPath .githooks`; the hook runs both checks against the
-staged tree. A matrix cell is the same build command with explicit options,
-e.g. `scripts/ci_build.sh --compiler clang++ --shared OFF --openmp OFF`.
+staged tree.
 
 ## TODO
 
