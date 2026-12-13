@@ -1,57 +1,165 @@
 # FreeRKNPU
 
-An independent, open-source userspace runtime for Rockchip NPUs, supporting vendor RKNPU and mainline Rocket Linux kernel drivers without proprietary RKNN runtime dependencies.
+FreeRKNPU runs FP16 matrix multiplication on the Rockchip RK3588 NPU from C or
+C++. It talks directly to Linux kernel drivers. It needs no proprietary RKNN
+runtime and has no CPU fallback.
 
-This is a pre-RFC reference for RK3588. The C interface is provisional. Only FreeRKNPU on the vendor `rknpu` driver on an Orange Pi 5 running `6.1.99-rockchip-rk3588` has passed the standalone tests. The Rocket path targets the Linux 6.18 UAPI and needs hardware validation. The tinygrad-npu mainline port reports a 500 ms scheduler timeout and a kernel crash on failed submit cleanup on 6.18. Record the exact kernel and patches before testing. Do not assume a timeout is recoverable.
+The C API is provisional. The vendor `rknpu` driver passed the standalone
+tests on an Orange Pi 5 running `6.1.99-rockchip-rk3588`.
 
-## Build
+**Rocket is experimental.** The implementation targets the Linux 6.18 UAPI
+and has not been verified on hardware. The tinygrad-npu mainline port reports
+a 500 ms scheduler timeout and a kernel crash during failed submission cleanup
+on 6.18. Record the kernel version and patches before testing. A timeout may
+require a reboot.
 
-Use 64-bit Linux, CMake 3.16+, a C++17 compiler and the system DRM headers (`libdrm-dev` on Debian). No Python, SDK, firmware blobs or vendor userspace libraries are part of the build.
+## Build and install
+
+Use 64-bit Linux, CMake 3.16 or newer, GCC or Clang with C++17 support, and
+the DRM headers (`libdrm-dev` on Debian). To run on hardware, you need read
+and write access to the appropriate `/dev/dri/card*` or `/dev/accel/accel*`
+node.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build build
-FREERKNPU_TRACE=1 ctest --test-dir build -V
+(cd build && ctest --output-on-failure)
 cmake --install build
 ```
 
-For `libfreerknpu.a`, configure a separate build directory with `-DBUILD_SHARED_LIBS=OFF`. CMake consumers use `find_package(freerknpu CONFIG REQUIRED)` and link `freerknpu::freerknpu`.
+CTest skips unavailable drivers. To check a specific driver, run
+`FREERKNPU_TRACE=1 build/test-matmul rknpu` or substitute `rocket`.
+Exit code 77 means the driver was unavailable. A trace line reports the
+number of tasks after the runtime synchronizes the output.
 
-To build the operator benchmark, add `-DFREERKNPU_BUILD_EXAMPLES=ON` and run `build/freerknpu-bench rknpu` or `build/freerknpu-bench rocket`. It sweeps SmolLM2 projection shapes and prints microseconds per call and GFLOPS.
+For a static library, configure a separate build with `-DBUILD_SHARED_LIBS=OFF`.
+For a [CMake consumer](tests/consumer), set `CMAKE_PREFIX_PATH` to the install
+prefix and link the imported target:
 
-Run `taskset -c 4-7 build/freerknpu-bench-prepared rknpu` for steady-state latency. It reports weight preparation separately and checks the output after timing. The vendor path splits work across up to three NPU cores and PC-chains row tiles into a single submission. On AArch64 with OpenMP, large transfers use up to four CPU threads and RK3588 userspace cache maintenance instructions. Configure with `-DFREERKNPU_OPENMP=OFF` for serial transfers and kernel cache synchronization.
+```cmake
+find_package(freerknpu CONFIG REQUIRED)
+target_link_libraries(my_app PRIVATE freerknpu::freerknpu)
+```
 
-For comparable timing, pin clocks first with `sudo scripts/prepare_clocks_rk3588.sh`. The `--check`, `--status` and `--verify` modes are read-only; `--verify` exits non-zero if any domain is not pinned. `--restore` puts back the state saved before the first pin of the boot.
+## Multiply matrices
 
-Run `build/test-matmul rknpu` and `build/test-matmul rocket` on the respective kernels. Exit 77 means unavailable, not verified. Each successful trace line follows a completed output sync. The runtime has no CPU implementation.
+The [C API](include/freerknpu.h) computes `C = A W^T` synchronously.
+Use contiguous, nonoverlapping row-major arrays.
 
-## Checks
+| Array | Dimensions | Element type |
+| --- | --- | --- |
+| A | M × K | `uint16_t` containing finite binary16 values |
+| W | N × K | `uint16_t` containing finite binary16 values |
+| C | M × N | `float` |
 
-`scripts/ci.sh` is the single entry point for every gate. The version-controlled pre-commit hook runs the local gate on every commit; enable it once per clone with `git config core.hooksPath .githooks`.
+M ranges from 1 to 512. N and K must each be multiples of 32 from 32 to 4096.
+Functions that return `int` report zero on success or a negative errno.
+Invalid shapes return `-EINVAL`. Nonfinite inputs return `-ERANGE`.
 
-| Command | What it runs |
-|---|---|
-| `scripts/ci.sh local` | Formatting hygiene, `-Wall -Wextra -Werror` build, unit tests, install and the installed-package consumer check |
-| `scripts/ci.sh pre-commit` | The same, but hygiene checks the staged blobs. This is what the hook runs |
-| `scripts/ci.sh matrix` | One GitHub Actions cell, selected by `CI_COMPILER`, `CI_SHARED` and `CI_OPENMP`. CI runs this same script |
-| `scripts/ci.sh hardware rknpu` | RK3588 only: verifies or pins clocks, checks the driver, then repeats both benchmarks (`FREERKNPU_PERF_REPEATS`, default 3) and gates on the fastest time per shape against the baseline (`--save-baseline` records it). `FREERKNPU_PERF_BASELINE` moves the file out of `.ci` |
+```c
+#include <freerknpu.h>
+#include <stdio.h>
 
-Hygiene covers trailing whitespace, CRLF, conflict markers and shell syntax; `clang-format` is enforced once a `.clang-format` exists. The pre-commit gate also refuses a staged file that has unstaged edits, so the build tests the commit and not the working tree. Do not bypass the hook with `--no-verify`. The hardware mode needs root for clock pinning, and `FREERKNPU_SKIP_CLOCKS=1` continues without a pin. A skipped test means the driver is unavailable, not that it passed.
+int main(void) {
+    struct freerknpu_device *device;
+    int rc = freerknpu_open(&device, "rknpu");
+    if (rc)
+        return 1;
 
-## Contract
+    uint16_t a[32] = {0x3c00};      // 1, then zeros
+    uint16_t w[32 * 32] = {0x3800}; // 0.5, then zeros
+    float c[32];
+    rc = freerknpu_matmul(device, 1, 32, 32, a, w, c);
+    if (!rc)
+        printf("%g\n", c[0]); // 0.5
+    freerknpu_close(device);
+    return rc != 0;
+}
+```
 
-Include `freerknpu.h`. Call `freerknpu_open(&device, NULL)` to try vendor DRM, then Rocket. Pass `"rknpu"` or `"rocket"` to require a driver. `FREERKNPU_DRIVER` selects the default when the argument is null. Discovery checks the device tree and DRM driver name. The process needs read/write access to the appropriate `/dev/dri/card*` or `/dev/accel/accel*` node.
+To reuse W, call `freerknpu_weight_prepare` once and pass the resulting
+weight to `freerknpu_matmul_prepared` on the same device. Preparation copies
+W. Finish all calls that use the weight before `freerknpu_weight_free`.
+Closing the device releases any remaining weights.
 
-`freerknpu_matmul(device, m, n, k, a, w, c)` computes `C = A W^T`. Supply nonoverlapping contiguous arrays of `m*k` and `n*k` finite binary16 bit patterns and space for `m*n` floats. M is 1 through 512; N and K are multiples of 32 through 4096. The runtime handles partial row tiles. Other shapes return `-EINVAL`. Nonfinite inputs return `-ERANGE`. No scaling, quantization or K splitting is performed.
+The runtime handles partial row tiles without scaling, quantization, or K
+splitting. On vendor hardware, the [precision test](tests/matmul.cpp)
+preserved `1 + 2^-23` and rounded `1 + 2^-24` to 1. This result does not
+establish IEEE FP32 accumulation or subnormal preservation.
 
-The NPU multiplies half inputs. A two-product probe preserved `1 + 2^-23` but rounded `1 + 2^-24` to 1 on vendor hardware. That tests the returned value, not the width or rounding of every internal reduction. Do not rely on IEEE F32 accumulation or subnormal preservation.
+## Select a driver
 
-Calls on one handle serialize. The default vendor mode takes an advisory card lock per matmul. For a dedicated session, pass `"rknpu-exclusive"` to `freerknpu_open` or run `taskset -c 4-7 build/freerknpu-bench-prepared rknpu-exclusive`. This mode takes the same lock at open and releases it at close. A competing exclusive open returns `-EWOULDBLOCK`. Regular vendor calls on other handles wait until the exclusive handle closes. The lock only coordinates clients that honor it.
+Pass `"rknpu"` or `"rocket"` to require a driver. With `NULL`,
+`freerknpu_open` reads `FREERKNPU_DRIVER` and defaults to `"auto"`, which
+tries vendor DRM first, then Rocket.
 
-Stop all callers before `freerknpu_close(device)`. After a driver failure discard the result, close and investigate kernel errors before reopening. The library does not reset hardware, select another domain, change clocks or change thread affinity.
+Calls on one handle serialize. By default, the vendor driver path takes an
+advisory card lock per multiplication. `"rknpu-exclusive"` holds the lock
+from open to close. A competing exclusive open returns `-EWOULDBLOCK`.
+Regular vendor calls on other handles wait for the lock. Only clients that
+honor the lock participate.
 
-## Sources
+Stop all callers before closing the device. After a driver failure, discard
+the result, close the device, and check kernel errors before reopening.
+The library does not reset hardware, change clocks, or set thread affinity.
 
-The FP16 sequence and packing follow allbilly/tinygrad-npu `73f6fcc38` (`ops_rockchip.py`, `extra/rockchip/smoke_matmul.py`). The Rocket command tail and job handling follow `78162a51` and the Linux `rocket_accel.h` ABI. The vendor DRM interface follows allbilly/llama.cpp `d5d9b43c` and tinygrad-npu. See `LICENSE` for notices. Final source provenance review is pending.
+## Benchmark on RK3588
 
-AI assistance: parts of this reference were written with DeepSeek V4.1 Flash 1017. The human maintainer must review every line before release.
+Configure with `-DFREERKNPU_BUILD_EXAMPLES=ON` and rebuild. The first
+benchmark packs weights on every call. The second reports preparation time
+separately. Both check the final output after timing.
+
+```sh
+scripts/prepare_clocks_rk3588.sh --check
+sudo scripts/prepare_clocks_rk3588.sh
+taskset -c 4-7 build/freerknpu-bench rknpu
+taskset -c 4-7 build/freerknpu-bench-prepared rknpu
+sudo scripts/prepare_clocks_rk3588.sh --restore
+```
+
+`--check` previews the settings. `--status` prints current clocks.
+`--verify` checks device frequency limits, CPU governors and current
+frequencies, and idle-state settings. Thermal throttling can still lower
+the NPU clock. `--restore` restores the settings saved before the first
+pin of the boot.
+
+The vendor path splits work across up to three NPU cores and chains row
+tiles in one submission. On AArch64 with OpenMP, large transfers use up to
+four CPU threads and userspace cache maintenance. Set `-DFREERKNPU_OPENMP=OFF`
+for serial transfers and kernel cache synchronization.
+
+## Development checks
+
+Run `scripts/ci.sh local` to check whitespace and shell syntax, build with
+warnings as errors, run tests, install, and test the installed package.
+Install `clang-format-18` to match CI. The script falls back to
+`clang-format` and skips C++ formatting if neither is installed.
+
+Enable the staged snapshot check with `git config core.hooksPath .githooks`.
+The hook exports the index to a temporary directory under `.ci` and runs
+the local checks there. `scripts/ci.sh matrix` runs one build selected by
+`CI_COMPILER`, `CI_SHARED`, and `CI_OPENMP`.
+
+For hardware checks, pin clocks first. Run
+`scripts/ci.sh hardware rknpu --save-baseline` once, then
+`scripts/ci.sh hardware rknpu` to compare the fastest time per shape over
+three repetitions. The default tolerance is 10%. See [scripts/ci.sh](scripts/ci.sh)
+for overrides. The manual GitHub workflow runs on the default branch and
+keeps each driver's baseline in `$HOME/.local/state/freerknpu` on the runner.
+
+## License and sources
+
+See [LICENSE](LICENSE) for the MIT license and register map notice.
+
+- The FP16 sequence and packing follow local tinygrad-npu revision `73f6fcc38`.
+  See the public [Rockchip backend](https://github.com/allbilly/tinygrad-npu/blob/3cdb4433e289bc985507a12d6a92f2aff403a90b/tinygrad/runtime/ops_rockchip.py)
+  and [matmul example](https://github.com/allbilly/tinygrad-npu/blob/3cdb4433e289bc985507a12d6a92f2aff403a90b/extra/rockchip/smoke_matmul.py).
+- [tinygrad-npu at `78162a51`](https://github.com/allbilly/tinygrad-npu/tree/78162a51)
+  and the Linux `rocket_accel.h` ABI for the Rocket command tail and job handling.
+- The vendor DRM interface follows local llama.cpp revision `d5d9b43c`
+  and tinygrad-npu. See the public [DRM structures](https://github.com/allbilly/llama.cpp/blob/45780e19c0e3427cdb0cd42f5df495b2d0c34b68/ggml/src/ggml-rknpu2/ggml-rknpu2.cpp#L37-L53).
+- [Rockchip's RK3588 clock script](https://github.com/airockchip/rknn-llm/blob/main/scripts/fix_freq_rk3588.sh)
+  for the sysfs clock controls.
+
+Parts of this reference were written with DeepSeek V4.1 Flash 1017.
+Final source provenance review and line-by-line maintainer review are pending.
