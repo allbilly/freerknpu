@@ -19,7 +19,7 @@ try:
     import matplotlib.pyplot as plt
     import numpy as np
 except ImportError:
-    sys.exit("plot_sweep.py needs numpy and matplotlib")
+    sys.exit("bench_plot.py needs numpy and matplotlib")
 
 
 def parse_args():

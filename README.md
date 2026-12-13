@@ -181,13 +181,13 @@ with `#`. The columns are `backend,driver,mode,m,n,k,run,latency_us,gflops,prepa
 `error` marks a failed call or a wrong result, and that row is not performance
 data.
 
-`scripts/plot_sweep.py` draws a GFLOPS surface and a latency surface from the
+`scripts/bench_plot.py` draws a GFLOPS surface and a latency surface from the
 CSV. It needs numpy and matplotlib. Each figure covers one backend, driver,
 mode and M, with N and K on the horizontal axes. The script writes the figures
 to `--out`:
 
 ```sh
-python3 scripts/plot_sweep.py sweep.csv --out sweep_plots
+python3 scripts/bench_plot.py sweep.csv --out sweep_plots
 ```
 
 The file name is `sweep_<backend>_<mode>_m<M>.png`, so plot one driver per
