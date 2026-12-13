@@ -104,15 +104,17 @@ require_rk3588() {
 }
 
 clocks_ensure() {
-    local script=$PWD/scripts/prepare_clocks_rk3588.sh
+    local check=$PWD/scripts/check_clocks_rk3588.sh
+    local pin=$PWD/scripts/prepare_clocks_rk3588.sh
     step "clocks"
-    [ -x "$script" ] || { note "  FAIL $script is not executable"; return 1; }
-    "$script" --check && return 0
+    [ -x "$check" ] || { note "  FAIL $check is not executable"; return 1; }
+    [ -x "$pin" ] || { note "  FAIL $pin is not executable"; return 1; }
+    "$check" && return 0
     if [ "${FREERKNPU_SKIP_CLOCKS:-0}" = 1 ]; then
         note "  WARNING: clocks are not pinned and FREERKNPU_SKIP_CLOCKS=1"
         return 0
     fi
-    note "  Run sudo $script before the hardware checks."
+    note "  Run sudo $pin before the hardware checks."
     return 1
 }
 
