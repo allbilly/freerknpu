@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # Pin the RK3588 NPU, GPU, DDR and CPU, and verify the pin.
 #
+# Reference for RK3588 clock-control interfaces:
+# https://github.com/airockchip/rknn-llm/blob/main/scripts/fix_freq_rk3588.sh
+#
+# Implementation:
+# - Discover maximum frequencies from available OPPs.
+# - Pin min_freq == max_freq on NPU/GPU/DDR.
+# - Use performance + scaling_max_freq on CPU policies.
+# - Verify clock settings through clock_check.sh.
+#
 # Orange Pi 5 target:
 #
 #                     0         1.0       2.0 2.4 GHz
@@ -14,6 +23,7 @@
 #   DDR Memory (DMC) [#####################   ] 2.112 GHz
 #
 #   CPU idle state 1  DISABLED (all 8 cores)
+#
 set -euo pipefail
 [ $# -eq 0 ] || { echo "usage: $0" >&2; exit 2; }
 
@@ -27,9 +37,9 @@ cpu=$sys/sys/devices/system/cpu
 npu_hz=$(tr ' ' '\n' < "$npu/available_frequencies" | sort -n | tail -1)
 gpu_hz=$(tr ' ' '\n' < "$gpu/available_frequencies" | sort -n | tail -1)
 dmc_hz=$(tr ' ' '\n' < "$dmc/available_frequencies" | sort -n | tail -1)
-p0_hz=$(tr ' ' '\n' < "$cpu/cpufreq/policy0/scaling_available_frequencies" | sort -n | tail -1)
-p4_hz=$(tr ' ' '\n' < "$cpu/cpufreq/policy4/scaling_available_frequencies" | sort -n | tail -1)
-p6_hz=$(tr ' ' '\n' < "$cpu/cpufreq/policy6/scaling_available_frequencies" | sort -n | tail -1)
+p0_khz=$(tr ' ' '\n' < "$cpu/cpufreq/policy0/scaling_available_frequencies" | sort -n | tail -1)
+p4_khz=$(tr ' ' '\n' < "$cpu/cpufreq/policy4/scaling_available_frequencies" | sort -n | tail -1)
+p6_khz=$(tr ' ' '\n' < "$cpu/cpufreq/policy6/scaling_available_frequencies" | sort -n | tail -1)
 
 # Disable cpuidle state 1 on all eight cores.
 echo 1 > "$cpu/cpu0/cpuidle/state1/disable"
@@ -60,11 +70,11 @@ echo userspace > "$dmc/governor"
 echo "$dmc_hz" > "$dmc/userspace/set_freq"
 
 # CPU
-echo "$p0_hz" > "$cpu/cpufreq/policy0/scaling_max_freq"
+echo "$p0_khz" > "$cpu/cpufreq/policy0/scaling_max_freq"
 echo performance > "$cpu/cpufreq/policy0/scaling_governor"
-echo "$p4_hz" > "$cpu/cpufreq/policy4/scaling_max_freq"
+echo "$p4_khz" > "$cpu/cpufreq/policy4/scaling_max_freq"
 echo performance > "$cpu/cpufreq/policy4/scaling_governor"
-echo "$p6_hz" > "$cpu/cpufreq/policy6/scaling_max_freq"
+echo "$p6_khz" > "$cpu/cpufreq/policy6/scaling_max_freq"
 echo performance > "$cpu/cpufreq/policy6/scaling_governor"
 
 # Verify the result.
