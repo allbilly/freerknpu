@@ -104,8 +104,8 @@ require_rk3588() {
 }
 
 clocks_ensure() {
-    local check=$PWD/scripts/check_clocks_rk3588.sh
-    local pin=$PWD/scripts/prepare_clocks_rk3588.sh
+    local check=$PWD/scripts/clock_check.sh
+    local pin=$PWD/scripts/clock_pin.sh
     step "clocks"
     [ -x "$check" ] || { note "  FAIL $check is not executable"; return 1; }
     [ -x "$pin" ] || { note "  FAIL $pin is not executable"; return 1; }

@@ -110,16 +110,16 @@ benchmark packs weights on every call. The second reports preparation time
 separately. Both check the final output after timing.
 
 ```sh
-scripts/check_clocks_rk3588.sh
-sudo scripts/prepare_clocks_rk3588.sh
+scripts/clock_check.sh
+sudo scripts/clock_pin.sh
 taskset -c 4-7 build/freerknpu-bench rknpu
 taskset -c 4-7 build/freerknpu-bench-prepared rknpu
-sudo scripts/restore_clocks_rk3588.sh
+sudo scripts/clock_restore.sh
 ```
 
-`check_clocks_rk3588.sh` reads the clocks and exits nonzero unless every
-domain is pinned. `prepare_clocks_rk3588.sh` writes the pins and then runs
-the same check. `restore_clocks_rk3588.sh` sets the devfreq governors back
+`clock_check.sh` reads the clocks and exits nonzero unless every
+domain is pinned. `clock_pin.sh` writes the pins and then runs
+the same check. `clock_restore.sh` sets the devfreq governors back
 to their driver defaults, the floors to the OPP minimum, the CPU governor
 to `ondemand`, and enables cpuidle. It resets to defaults, not to a saved
 snapshot. Thermal throttling can still lower the NPU clock.
