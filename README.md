@@ -114,14 +114,12 @@ scripts/prepare_clocks_rk3588.sh --check
 sudo scripts/prepare_clocks_rk3588.sh
 taskset -c 4-7 build/freerknpu-bench rknpu
 taskset -c 4-7 build/freerknpu-bench-prepared rknpu
-sudo scripts/prepare_clocks_rk3588.sh --restore
 ```
 
 `--check` reads the clocks and exits nonzero unless every domain is pinned.
-`apply` saves the pre-pin state, pins the NPU, GPU, DDR, CPU governor and
-cpuidle, then checks the result. Thermal throttling can still lower the NPU
-clock. `--restore` restores the settings saved before the first pin of the
-boot.
+`apply` pins the NPU, GPU, DDR, CPU governor and cpuidle, then checks the
+result. Thermal throttling can still lower the NPU clock. A reboot restores
+the original governor settings.
 
 The vendor path splits work across up to three NPU cores and chains row
 tiles in one submission. On AArch64 with OpenMP, large transfers use up to
