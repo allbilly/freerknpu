@@ -9,7 +9,6 @@ CSV. Requires numpy and matplotlib.
 import argparse
 import csv
 import os
-import statistics
 import sys
 from collections import defaultdict
 
@@ -92,11 +91,6 @@ def achieved_gflops(row):
     return tensor_flops(row) / row["latency_us"] / 1e3
 
 
-def effective_gbps(row):
-    # bytes per microsecond divided by 1e3 is GB/s.
-    return logical_bytes(row) / row["latency_us"] / 1e3
-
-
 def intensity_points(rows):
     cells = defaultdict(list)
     for row in rows:
@@ -120,18 +114,22 @@ def clock_label(clocks):
     return ", ".join(sorted(clocks)) if clocks else "unknown"
 
 
-def observed_ceilings(points):
-    # Prepared mode removes the per-call weight pack. Unprepared points still
-    # appear in the scatter, but the empirical roofline uses prepared mode.
-    prepared = [point for point in points if point["mode"] == "prepared"] or points
-    count = min(5, len(prepared))
-    compute = statistics.median(
-        achieved_gflops(point) for point in sorted(prepared, key=achieved_gflops, reverse=True)[:count]
+def upper_envelope(points):
+    # Prepared mode removes the per-call weight pack. The empirical line is
+    # the upper envelope of the measured prepared points, so its ridge is a
+    # measured point rather than an intersection of fitted ceilings.
+    prepared = sorted(
+        [point for point in points if point["mode"] == "prepared"] or points,
+        key=arithmetic_intensity,
     )
-    bandwidth = statistics.median(
-        effective_gbps(point) for point in sorted(prepared, key=effective_gbps, reverse=True)[:count]
-    )
-    return bandwidth, compute
+    envelope = []
+    best = 0.0
+    for point in prepared:
+        gflops = achieved_gflops(point)
+        if gflops > best:
+            envelope.append(point)
+            best = gflops
+    return envelope
 
 
 def backend_style(backend, driver):
@@ -154,17 +152,12 @@ def y_axis_limits(points, compute):
     return min(ys) / 1.25, max(max(ys), compute) * 1.08
 
 
-def draw_roofline(ax, bandwidth, compute, color, linestyle, x_lo, x_hi, label):
-    # The empirical roofline is min(compute, bandwidth * AI): a bandwidth
-    # segment up to the knee, then the compute plateau.
-    knee = compute / bandwidth
-    if knee <= x_lo:
-        xs, ys = [x_lo, x_hi], [compute, compute]
-    elif knee >= x_hi:
-        xs, ys = [x_lo, x_hi], [bandwidth * x_lo, bandwidth * x_hi]
-    else:
-        xs, ys = [x_lo, knee, x_hi], [bandwidth * x_lo, compute, compute]
-    ax.plot(xs, ys, color=color, linestyle=linestyle, linewidth=2.0, label=label, zorder=2)
+def draw_envelope(ax, envelope, color, linestyle, label):
+    if not envelope:
+        return
+    xs = [arithmetic_intensity(point) for point in envelope]
+    ys = [achieved_gflops(point) for point in envelope]
+    ax.step(xs, ys, where="post", color=color, linestyle=linestyle, linewidth=2.0, label=label, zorder=2)
 
 
 def style_roofline(ax, x_lo, x_hi, y_lo, y_hi, clocks, legend_size):
@@ -182,11 +175,13 @@ def style_roofline(ax, x_lo, x_hi, y_lo, y_hi, clocks, legend_size):
     fig.text(
         0.01,
         0.01,
-        "Arithmetic intensity uses logical tensor bytes. Empirical rooflines are "
-        f"observed, not validated hardware ceilings. Clocks: {clock_label(clocks)}.",
+        "Arithmetic intensity uses logical tensor bytes.\n"
+        "The empirical line is the best-observed step envelope and stops at its ridge; the diamond marks it. "
+        f"Not validated ceilings. Clocks: {clock_label(clocks)}.",
         fontsize=8,
+        va="bottom",
     )
-    fig.tight_layout(rect=(0, 0.04, 1, 1))
+    fig.tight_layout(rect=(0, 0.065, 1, 1))
 
 
 def plot_intensity(rows, output, clocks):
@@ -199,7 +194,8 @@ def plot_intensity(rows, output, clocks):
         color, linestyle = backend_style(backend, driver)
         name = backend_name(backend)
         x_lo, x_hi = x_axis_limits(scatter_points)
-        bandwidth, compute = observed_ceilings(points)
+        envelope = upper_envelope(points)
+        compute = max(achieved_gflops(point) for point in envelope)
         y_lo, y_hi = y_axis_limits(scatter_points, compute)
 
         fig, ax = plt.subplots(figsize=(8, 6))
@@ -218,7 +214,19 @@ def plot_intensity(rows, output, clocks):
                 label=f"{name} {mode}",
                 zorder=3,
             )
-        draw_roofline(ax, bandwidth, compute, color, linestyle, x_lo, x_hi, f"{name} empirical roofline")
+        draw_envelope(ax, envelope, color, linestyle, f"{name} empirical envelope")
+        ridge = max(envelope, key=achieved_gflops)
+        ax.scatter(
+            [arithmetic_intensity(ridge)],
+            [achieved_gflops(ridge)],
+            marker="D",
+            s=64,
+            facecolors="none",
+            edgecolors=color,
+            linewidths=1.5,
+            zorder=4,
+            label=f"{name} measured ridge (M={ridge['m']})",
+        )
         ax.plot(
             [x_lo, x_hi],
             [THEORETICAL_DDR_GBPS * x_lo, THEORETICAL_DDR_GBPS * x_hi],
@@ -244,7 +252,8 @@ def plot_comparison(rows, output, clocks):
 
     groups_points = {key: intensity_points(group) for key, group in groups.items()}
     all_scatter = [point for points in groups_points.values() for point in best_per_m(points)]
-    computes = [observed_ceilings(points)[1] for points in groups_points.values()]
+    envelopes = {key: upper_envelope(points) for key, points in groups_points.items()}
+    computes = [max(achieved_gflops(point) for point in envelope) for envelope in envelopes.values()]
     x_lo, x_hi = x_axis_limits(all_scatter)
     y_lo, y_hi = y_axis_limits(all_scatter, max(computes))
 
@@ -271,8 +280,20 @@ def plot_comparison(rows, output, clocks):
     for (backend, driver), points in sorted(groups_points.items()):
         color, linestyle = backend_style(backend, driver)
         name = backend_name(backend)
-        bandwidth, compute = observed_ceilings(points)
-        draw_roofline(ax, bandwidth, compute, color, linestyle, x_lo, x_hi, f"{name} empirical roofline")
+        envelope = envelopes[(backend, driver)]
+        draw_envelope(ax, envelope, color, linestyle, f"{name} empirical envelope")
+        ridge = max(envelope, key=achieved_gflops)
+        ax.scatter(
+            [arithmetic_intensity(ridge)],
+            [achieved_gflops(ridge)],
+            marker="D",
+            s=64,
+            facecolors="none",
+            edgecolors=color,
+            linewidths=1.5,
+            zorder=4,
+            label=f"{name} measured ridge (M={ridge['m']})",
+        )
     ax.plot(
         [x_lo, x_hi],
         [THEORETICAL_DDR_GBPS * x_lo, THEORETICAL_DDR_GBPS * x_hi],

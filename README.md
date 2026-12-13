@@ -205,20 +205,21 @@ It also writes `roofline_<driver>.png` and, for multiple backends,
 `roofline_compare.png`. FreeRKNPU is green with solid lines; RKNN is red with
 dashed lines; squares are `prepared` and circles are `unprepared`. Intensity
 uses logical tensor bytes: `2*M*K` input, `2*N*K` weights and `4*M*N` output,
-so actual DRAM traffic differs. Each empirical roofline is the piecewise
-minimum of the observed effective bandwidth and compute medians (five fastest
-prepared-mode points) with its knee. The thin dotted grey line is the
-theoretical 33.792 GB/s LPDDR4X whole-interface peak, not NPU-accessible. The
-empirical rooflines are observed, not validated hardware ceilings. No
-validated FP16 compute peak is drawn, and the advertised 6 INT8 TOPS is not
-used. The footnote records the CSV clock state, including `unknown` or
-`unverified`. The scatter shows the fastest shape for each M and mode; the CSV
-keeps every shape.
+so actual DRAM traffic differs. Each empirical line is the step upper envelope
+of the measured prepared points from the full sweep and the focused ridge
+grids; a diamond marks the measured maximum where the envelope reaches its
+ridge, and the line stops there. Values are the best observed across runs. The
+thin dotted grey line is the theoretical 33.792 GB/s LPDDR4X whole-interface
+peak, not NPU-accessible. The empirical envelopes are observed, not validated
+hardware ceilings. No validated FP16 compute peak is drawn, and the advertised
+6 INT8 TOPS is not used. The footnote records the CSV clock state, including
+`unknown` or `unverified`. The scatter shows the fastest shape for each M and
+mode; the CSV keeps every shape.
 
 ![RKNPU and RKNNRT roofline comparison](docs/roofline-compare.png)
 
-*Pinned RK3588 run, prepared and unprepared weights, three repeats. Empirical
-rooflines are observed, not validated hardware peaks.*
+*Pinned RK3588 runs, prepared and unprepared weights, three repeats per shape.
+The empirical envelopes are measured; they are not validated hardware peaks.*
 
 ### RKNN comparison
 
