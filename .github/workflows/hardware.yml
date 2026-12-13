@@ -22,4 +22,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: scripts/ci.sh hardware
+        # The baseline lives in runner.temp, not in the workspace: checkout
+        # cleans ignored files from .ci, and the runner is persistent.
+        env:
+          FREERKNPU_PERF_BASELINE: ${{ runner.temp }}/freerknpu-perf-baseline-${{ inputs.driver }}.tsv
         run: bash scripts/ci.sh hardware "${{ inputs.driver }}" ${{ inputs.save_baseline && '--save-baseline' || '' }}

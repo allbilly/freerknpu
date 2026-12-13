@@ -3,24 +3,25 @@
 #
 # Usage:
 #   scripts/ci.sh local                    format, build and unit-test the working tree
-#   scripts/ci.sh pre-commit               same, but format-check the staged blobs (used by .githooks/pre-commit)
+#   scripts/ci.sh pre-commit               the same, on the staged snapshot (used by .githooks/pre-commit)
 #   scripts/ci.sh matrix                   one GitHub Actions cell; reads CI_COMPILER, CI_SHARED, CI_OPENMP
-#   scripts/ci.sh hardware [rknpu|rocket]  RK3588: clocks, full ctest, benchmarks; [--save-baseline]
+#   scripts/ci.sh hardware [rknpu|rocket]  RK3588: clocks, driver check, benchmarks; [--save-baseline]
 #
 # Environment:
 #   FREERKNPU_JOBS=2                 parallel build jobs
 #   CI_COMPILER=g++                  matrix compiler: g++ or clang++
 #   CI_SHARED=ON                     matrix BUILD_SHARED_LIBS: ON or OFF
 #   CI_OPENMP=ON                     matrix FREERKNPU_OPENMP (only meaningful on aarch64)
-#   FREERKNPU_SKIP_CLOCKS=1          hardware: do not pin clocks; they must already be pinned
-#   FREERKNPU_CI_REQUIRE_ROCKET=1    hardware: a skipped Rocket test fails the run
+#   FREERKNPU_SKIP_CLOCKS=1          hardware: continue even though the clocks are not pinned
+#   FREERKNPU_CI_REQUIRE_ROCKET=1    hardware: an unavailable Rocket driver fails the run
 #   FREERKNPU_PERF_TOLERANCE=10      hardware: allowed regression against the baseline, percent
+#   FREERKNPU_PERF_REPEATS=3         hardware: benchmark repetitions; the fastest time per shape counts
+#   FREERKNPU_PERF_BASELINE=<path>   hardware: baseline file, default .ci/perf-baseline-<driver>.tsv
 #
-# Exit codes: 0 pass, 1 fail, 77 hardware unavailable (not an RK3588 or no usable NPU node).
+# Exit codes: 0 pass, 1 fail, 77 not verified: not an RK3588, or the requested driver did not run.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
-root=$PWD
 jobs=${FREERKNPU_JOBS:-2}
 mode=${1:-local}
 [ $# -gt 0 ] && shift
@@ -29,9 +30,9 @@ note() { printf '%s\n' "$*"; }
 die() { printf 'ci: %s\n' "$*" >&2; exit 1; }
 step() { printf '\n== %s ==\n' "$*"; }
 
-# ---------------------------------------------------------------- formatting
-# Hygiene every commit must satisfy. A formatter is enforced only when the
-# repository carries a config for it, so adding .clang-format turns it on.
+# Formatting
+
+# A formatter is enforced only when the repository carries a config for it.
 hygiene() {
     if [ "${1:-tree}" = staged ]; then
         git diff --cached --check || return 1
@@ -43,9 +44,9 @@ hygiene() {
 shell_syntax() {
     local target=${1:-tree} f
     if [ "$target" = staged ]; then
-        for f in $(git diff --cached --name-only --diff-filter=ACMR -- '*.sh' '.githooks/*'); do
+        while IFS= read -r f; do
             bash -n <(git show ":$f") || { printf '  FAIL %s: shell syntax\n' "$f"; return 1; }
-        done
+        done < <(git diff --cached --name-only --diff-filter=ACMR -- '*.sh' '.githooks/*')
     else
         while IFS= read -r f; do
             bash -n "$f" || { printf '  FAIL %s: shell syntax\n' "$f"; return 1; }
@@ -61,16 +62,29 @@ clang_format_check() {
     done < <(git ls-files -- '*.cpp' '*.h')
 }
 
+# Unstaged edits to a staged file would hide the commit behind the working tree.
+staged_snapshot() {
+    local overlap f
+    overlap=$(comm -12 <(git diff --cached --name-only --diff-filter=ACMR | sort) \
+                       <(git diff --name-only | sort))
+    [ -z "$overlap" ] && return 0
+    while IFS= read -r f; do printf '  FAIL %s: staged and unstaged changes\n' "$f"; done <<< "$overlap"
+    note "  commit or stash the remaining edits before committing"
+    return 1
+}
+
 format_gate() {
     local target=${1:-tree}
     step "format ($target)"
     hygiene "$target" || return 1
     shell_syntax "$target" || return 1
     clang_format_check || return 1
+    if [ "$target" = staged ]; then staged_snapshot || return 1; fi
     note "  format OK"
 }
 
-# ------------------------------------------------------------ build and test
+# Build and test
+
 build_test() { # dir compiler shared openmp
     local dir=$1 compiler=$2 shared=$3 omp=$4 tag
     tag=$(printf '%s' "$compiler-$shared-$omp" | tr '+' 'p')
@@ -103,7 +117,8 @@ build_test() { # dir compiler shared openmp
     note "  consumer OK"
 }
 
-# ---------------------------------------------------------------- hardware
+# Hardware
+
 require_rk3588() {
     local compatible
     compatible=$(tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null) || compatible=
@@ -114,24 +129,23 @@ require_rk3588() {
     return 77
 }
 
-clocks_status() { printf '  %-8s cur=%s max=%s\n' "$1" "$(cat "$2/cur_freq" 2>/dev/null)" "$(cat "$2/max_freq" 2>/dev/null)"; }
-
 clocks_ensure() {
     local script=$PWD/scripts/prepare_clocks_rk3588.sh
     step "clocks"
-    local npu=/sys/class/devfreq/fdab0000.npu dmc=/sys/class/devfreq/dmc gpu=/sys/class/devfreq/fb000000.gpu
-    clocks_status NPU "$npu"; clocks_status DDR "$dmc"; clocks_status GPU "$gpu"
-    if [ "$(cat "$npu/min_freq" 2>/dev/null)" = 1000000000 ] &&
-       [ "$(cat "$dmc/cur_freq" 2>/dev/null)" = 2112000000 ] &&
-       [ "$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_governor 2>/dev/null)" = performance ]; then
-        note "  already pinned"
+    [ -x "$script" ] || { note "  FAIL $script is not executable"; return 1; }
+    "$script" --verify && return 0
+    if [ "${FREERKNPU_SKIP_CLOCKS:-0}" = 1 ]; then
+        note "  WARNING: clocks are not pinned and FREERKNPU_SKIP_CLOCKS=1"
         return 0
     fi
-    [ "${FREERKNPU_SKIP_CLOCKS:-0}" = 1 ] && { note "  not pinned and FREERKNPU_SKIP_CLOCKS=1"; return 0; }
-    [ -x "$script" ] || { note "  $script missing"; return 1; }
-    if [ "$(id -u)" -eq 0 ]; then "$script" || return 1
-    else sudo -n "$script" || { note "  pinning needs root: run sudo $script or set FREERKNPU_SKIP_CLOCKS=1"; return 1; }; fi
+    if [ "$(id -u)" -eq 0 ]; then
+        "$script" || return 1
+    else
+        sudo -n "$script" || { note "  pinning needs root: run sudo $script, or set FREERKNPU_SKIP_CLOCKS=1"; return 1; }
+    fi
 }
+
+clocks_status() { printf '  %-8s cur=%s max=%s\n' "$1" "$(cat "$2/cur_freq" 2>/dev/null)" "$(cat "$2/max_freq" 2>/dev/null)"; }
 
 bench_run() { # binary driver logfile
     local bin=$1 driver=$2 log=$3
@@ -149,29 +163,54 @@ bench_run() { # binary driver logfile
     return $rc
 }
 
-# Header-aware: bench-prepared adds a prepare_ms column before us/call.
+# Rows are "<binary> M N K us", so the prepared and unprepared binaries never
+# share a key. The prepared table carries prepare_ms before us/call.
 perf_rows() {
     awk '
+        /^=== / { kind = $3; next }
         /^op / { prep = ($0 ~ /prepare_ms/); next }
-        NF >= 7 && $NF ~ /^[0-9.]+$/ {
-            if (prep) print $(NF-5), $(NF-4), $(NF-3), $(NF-1)
-            else      print $(NF-4), $(NF-3), $(NF-2), $(NF-1)
+        kind != "" && NF >= 7 && $NF ~ /^[0-9.]+$/ {
+            if (prep) print kind, $(NF-5), $(NF-4), $(NF-3), $(NF-1)
+            else      print kind, $(NF-4), $(NF-3), $(NF-2), $(NF-1)
         }
-    ' "$1" | sort -u
+    ' "$@"
 }
 
-perf_gate() { # log baseline_file
-    local log=$1 baseline=$2 tolerance=${FREERKNPU_PERF_TOLERANCE:-10}
-    [ -f "$baseline" ] || { note "  no perf baseline yet: $baseline (run with --save-baseline to create one)"; return 0; }
+perf_gate() { # rows baseline
+    local rows=$1 baseline=$2 tolerance=${FREERKNPU_PERF_TOLERANCE:-10}
+    [ -s "$rows" ] || { note "  FAIL no benchmark rows"; return 1; }
+    [ -f "$baseline" ] || { note "  no baseline yet: $baseline (run with --save-baseline to create one)"; return 0; }
+    head -1 "$baseline" | grep -q '^# freerknpu-perf 2 ' \
+        || { note "  FAIL baseline format changed: rerun with --save-baseline"; return 1; }
     awk -v tol="$tolerance" '
-        NR == FNR { base[$1" "$2" "$3] = $4; next }
-        { key = $1" "$2" "$3"; if (key in base) {
+        NR == FNR { if ($1 !~ /^#/) base[$1" "$2" "$3" "$4] = $5; next }
+        { key = $1" "$2" "$3" "$4
+          if (key in base) {
               limit = base[key] * (1 + tol / 100)
-              if ($4 + 0 > limit) { printf "  FAIL M=%s N=%s K=%s: %.1f us exceeds %.1f us (baseline %.1f, +%s%%)\n", $1, $2, $3, $4, limit, base[key], tol; bad = 1 }
+              if ($5 + 0 > limit) {
+                  printf "  FAIL %s M=%s N=%s K=%s: %.1f us exceeds %.1f us (baseline %.1f, +%s%%)\n", $1, $2, $3, $4, $5, limit, base[key], tol
+                  bad = 1
+              }
           } }
         END { exit bad }
-    ' "$baseline" <(perf_rows "$log") || return 1
+    ' "$baseline" "$rows" || return 1
     note "  perf within ${tolerance}% of baseline"
+}
+
+# 77 means the driver is unavailable: not verified, never a pass.
+driver_check() { # driver
+    local driver=$1 log=.ci/hardware/test-$1.log rc
+    step "driver check ($driver)"
+    FREERKNPU_TRACE=1 .ci/hardware/test-matmul "$driver" > "$log" 2>&1
+    rc=$?
+    case $rc in
+        0)  note "  $driver: passed" ;;
+        77) note "  $driver: unavailable (exit 77), not verified"
+            if [ "$driver" = rocket ] && [ "${FREERKNPU_CI_REQUIRE_ROCKET:-0}" = 1 ]; then return 1; fi
+            return 77 ;;
+        *)  note "  $driver: failed (exit $rc), see $log"
+            return 1 ;;
+    esac
 }
 
 hardware() {
@@ -183,42 +222,37 @@ hardware() {
 
     clocks_ensure || return 1
     build_test .ci/hardware g++ ON ON || return 1
+    driver_check "$driver" || return $?
 
     step "benchmarks ($driver)"
-    local log=.ci/hardware/bench-$driver.log
+    local log=.ci/hardware/bench-$driver.log rows=.ci/hardware/perf-$driver.tsv
+    local baseline=${FREERKNPU_PERF_BASELINE:-$PWD/.ci/perf-baseline-$driver.tsv}
+    local repeats=${FREERKNPU_PERF_REPEATS:-3} i
     : > "$log"
-    bench_run "$PWD/.ci/hardware/freerknpu-bench" "$driver" "$log" || return 1
-    bench_run "$PWD/.ci/hardware/freerknpu-bench-prepared" "$driver" "$log" || return 1
-    note "  log: $log"
+    for ((i = 0; i < repeats; i++)); do
+        bench_run "$PWD/.ci/hardware/freerknpu-bench" "$driver" "$log" || return 1
+        bench_run "$PWD/.ci/hardware/freerknpu-bench-prepared" "$driver" "$log" || return 1
+    done
+    # The fastest time per shape: small shapes are otherwise dominated by
+    # transient stalls, which would flake the gate.
+    perf_rows "$log" | sort -k1,1 -k2,2n -k3,3n -k4,4n -k5,5n \
+        | awk '!seen[$1" "$2" "$3" "$4]++' > "$rows"
+    note "  repeats: $repeats, log: $log"
+    note "  rows:    $rows"
 
-    local baseline=.ci/perf-baseline-$driver.tsv
+    mkdir -p "$(dirname "$baseline")"
     if [ $save = 1 ]; then
-        { printf '# %s %s\n' "$driver" "$(git rev-parse --short HEAD 2>/dev/null || echo no-commit)"
-          perf_rows "$log"; } > "$baseline"
+        { printf '# freerknpu-perf 2 %s %s\n' "$driver" "$(git rev-parse --short HEAD 2>/dev/null || echo no-commit)"
+          cat "$rows"; } > "$baseline"
         note "  baseline written: $baseline"
     else
-        perf_gate "$log" "$baseline" || return 1
+        perf_gate "$rows" "$baseline" || return 1
     fi
-
-    # Exit 77 means the driver is unavailable, which is "not verified", never a pass.
-    step "driver check ($driver)"
-    local rc=0
-    FREERKNPU_TRACE=1 .ci/hardware/test-matmul "$driver" > ".ci/hardware/test-$driver.log" 2>&1
-    rc=$?
-    case $rc in
-        0) note "  $driver: passed" ;;
-        77) note "  $driver: skipped (exit 77), not verified"
-            if [ "$driver" = rocket ] && [ "${FREERKNPU_CI_REQUIRE_ROCKET:-0}" = 1 ]; then
-                note "  FREERKNPU_CI_REQUIRE_ROCKET=1 and Rocket is unavailable"
-                return 1
-            fi ;;
-        *) note "  $driver: failed (exit $rc), see .ci/hardware/test-$driver.log"
-           return 1 ;;
-    esac
     note "  hardware run complete: $driver"
 }
 
-# ------------------------------------------------------------------- modes
+# Modes
+
 case $mode in
     local)      format_gate tree && build_test .ci/local "${CXX:-g++}" ON ON ;;
     pre-commit) format_gate staged && build_test .ci/local "${CXX:-g++}" ON ON ;;
