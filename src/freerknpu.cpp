@@ -5,6 +5,7 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <initializer_list>
 #include <libdrm/drm.h>
 #include <mutex>
 #include <new>

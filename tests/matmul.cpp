@@ -1,5 +1,6 @@
 #include "freerknpu.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
