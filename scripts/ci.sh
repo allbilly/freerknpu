@@ -107,7 +107,7 @@ clocks_ensure() {
     local script=$PWD/scripts/prepare_clocks_rk3588.sh
     step "clocks"
     [ -x "$script" ] || { note "  FAIL $script is not executable"; return 1; }
-    "$script" --verify && return 0
+    "$script" --check && return 0
     if [ "${FREERKNPU_SKIP_CLOCKS:-0}" = 1 ]; then
         note "  WARNING: clocks are not pinned and FREERKNPU_SKIP_CLOCKS=1"
         return 0
