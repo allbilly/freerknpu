@@ -38,7 +38,7 @@ static bool valid_shape(const shape &s) {
 }
 
 static void usage(const char *prog) {
-    std::fprintf(stderr, "usage: %s [--m LIST] [--n LIST] [--k LIST] [--reps N] [--csv PATH]\n", prog);
+    std::fprintf(stderr, "usage: %s [--output PATH] [--repeats N] [--m LIST] [--n LIST] [--k LIST]\n", prog);
 }
 
 struct rknn_bench {
@@ -125,13 +125,13 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
-        if (!std::strcmp(arg, "--csv")) {
+        if (!std::strcmp(arg, "--output")) {
             if (++i >= argc) {
                 usage(argv[0]);
                 return 2;
             }
             csv_path = argv[i];
-        } else if (!std::strcmp(arg, "--reps")) {
+        } else if (!std::strcmp(arg, "--repeats")) {
             if (++i >= argc) {
                 usage(argv[0]);
                 return 2;

@@ -23,6 +23,8 @@ struct bench_output {
     bool quiet = false;
 };
 
+enum class weight_mode { unprepared, prepared, both };
+
 static const shape unprepared_shapes[] = {
     {512, 576, 576, "attn q/o"},  {512, 192, 576, "attn k/v"}, {512, 1536, 576, "ffn up"},
     {512, 576, 1536, "ffn down"}, {1, 576, 576, "attn q/o"},   {1, 1536, 576, "ffn up"},
@@ -71,9 +73,9 @@ static bool valid_shape(const shape &s) {
 }
 
 static void usage(const char *prog) {
-    std::fprintf(stderr, "usage: %s [driver] [--unprepared|--prepared|--all] [--csv PATH]\n", prog);
-    std::fprintf(stderr, "       %s --sweep [--m LIST] [--n LIST] [--k LIST] [--reps N] [--csv PATH]\n",
-                 prog);
+    std::fprintf(stderr, "usage: %s [--driver NAME] [--weight-mode prepared|unprepared|both]\n", prog);
+    std::fprintf(stderr, "       [--output PATH] [--repeats N]\n");
+    std::fprintf(stderr, "       %s --sweep [--m LIST] [--n LIST] [--k LIST] [options]\n", prog);
 }
 
 static int run_unprepared(freerknpu_device *dev, const shape *shapes, size_t count, const bench_output &out) {
@@ -238,35 +240,47 @@ static int run_prepared(freerknpu_device *dev, const shape *shapes, size_t count
 
 int main(int argc, char **argv) {
     const char *driver = nullptr;
-    const char *csv_path = nullptr;
-    bool do_unprepared = true, do_prepared = false, mode_set = false, sweep = false;
-    int reps = 0;
+    const char *output_path = nullptr;
+    weight_mode mode = weight_mode::unprepared;
+    bool mode_set = false, sweep = false;
+    int repeats = 0;
     std::vector<uint32_t> m_vals = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512};
     std::vector<uint32_t> n_vals = {32, 64, 128, 256, 512, 1024, 2048, 4096};
     std::vector<uint32_t> k_vals = {32, 64, 128, 256, 512, 1024, 2048, 4096};
 
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
-        if (!std::strcmp(arg, "--unprepared")) {
-            do_unprepared = true;
-            do_prepared = false;
-            mode_set = true;
-        } else if (!std::strcmp(arg, "--prepared")) {
-            do_unprepared = false;
-            do_prepared = true;
-            mode_set = true;
-        } else if (!std::strcmp(arg, "--all")) {
-            do_unprepared = do_prepared = true;
-            mode_set = true;
-        } else if (!std::strcmp(arg, "--sweep")) {
-            sweep = true;
-        } else if (!std::strcmp(arg, "--csv")) {
+        if (!std::strcmp(arg, "--driver")) {
             if (++i >= argc) {
                 usage(argv[0]);
                 return 2;
             }
-            csv_path = argv[i];
-        } else if (!std::strcmp(arg, "--reps")) {
+            driver = argv[i];
+        } else if (!std::strcmp(arg, "--weight-mode")) {
+            if (++i >= argc) {
+                usage(argv[0]);
+                return 2;
+            }
+            if (!std::strcmp(argv[i], "unprepared"))
+                mode = weight_mode::unprepared;
+            else if (!std::strcmp(argv[i], "prepared"))
+                mode = weight_mode::prepared;
+            else if (!std::strcmp(argv[i], "both"))
+                mode = weight_mode::both;
+            else {
+                usage(argv[0]);
+                return 2;
+            }
+            mode_set = true;
+        } else if (!std::strcmp(arg, "--sweep")) {
+            sweep = true;
+        } else if (!std::strcmp(arg, "--output")) {
+            if (++i >= argc) {
+                usage(argv[0]);
+                return 2;
+            }
+            output_path = argv[i];
+        } else if (!std::strcmp(arg, "--repeats")) {
             if (++i >= argc) {
                 usage(argv[0]);
                 return 2;
@@ -277,7 +291,7 @@ int main(int argc, char **argv) {
                 usage(argv[0]);
                 return 2;
             }
-            reps = (int)v;
+            repeats = (int)v;
         } else if (!std::strcmp(arg, "--m")) {
             if (++i >= argc || !parse_list(argv[i], m_vals)) {
                 usage(argv[0]);
@@ -293,20 +307,20 @@ int main(int argc, char **argv) {
                 usage(argv[0]);
                 return 2;
             }
-        } else if (arg[0] == '-' || driver) {
+        } else {
             usage(argv[0]);
             return 2;
-        } else {
-            driver = arg;
         }
     }
 
     if (sweep) {
         if (!mode_set)
-            do_unprepared = do_prepared = true;
-        if (!csv_path)
-            csv_path = "freerknpu-sweep.csv";
+            mode = weight_mode::both;
+        if (!output_path)
+            output_path = "freerknpu-sweep.csv";
     }
+    const bool do_unprepared = mode != weight_mode::prepared;
+    const bool do_prepared = mode != weight_mode::unprepared;
 
     std::vector<shape> sweep_shapes;
     if (sweep) {
@@ -320,14 +334,14 @@ int main(int argc, char **argv) {
                     }
                     sweep_shapes.push_back(s);
                 }
-        std::fprintf(stderr, "sweep: %zu shapes, %d reps\n", sweep_shapes.size(), reps ? reps : 3);
+        std::fprintf(stderr, "sweep: %zu shapes, %d repeats\n", sweep_shapes.size(), repeats ? repeats : 3);
     }
 
     FILE *csv = nullptr;
-    if (csv_path) {
-        csv = std::fopen(csv_path, "w");
+    if (output_path) {
+        csv = std::fopen(output_path, "w");
         if (!csv) {
-            std::perror(csv_path);
+            std::perror(output_path);
             return 1;
         }
         std::fprintf(csv, "# freerknpu-sweep 1 backend=freerknpu driver=%s\n", driver ? driver : "auto");
@@ -346,7 +360,7 @@ int main(int argc, char **argv) {
     bench_output out;
     out.csv = csv;
     out.driver = driver ? driver : "auto";
-    out.reps = sweep ? (reps ? reps : 3) : 0;
+    out.reps = sweep ? (repeats ? repeats : 3) : repeats;
     out.quiet = sweep;
     const bool both = do_unprepared && do_prepared;
 

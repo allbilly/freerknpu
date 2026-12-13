@@ -1,41 +1,40 @@
 #!/usr/bin/env bash
 # Run the optional FreeRKNPU M/N/K sweep and record benchmark metadata.
 #
-# Usage: scripts/bench_sweep.sh [options]
-#   --driver rknpu|rocket            driver (default rknpu)
-#   --prepared|--unprepared|--all    modes (sweep default both)
-#   --reps N                         timed runs per shape (default 3)
-#   --m LIST --n LIST --k LIST       comma-separated dimensions
-#   --csv PATH                       output (default freerknpu-sweep.csv)
-#   --binary PATH                    benchmark binary (default build/freerknpu-bench)
-#   --skip-clock-check               run without verifying clocks
-#   --rknn                           also run the optional RKNN comparison
+# Usage: scripts/bench_sweep.sh [options] [-- BENCH_OPTIONS...]
+#   --driver rknpu|rocket     driver (default rknpu)
+#   --binary PATH             benchmark binary (default build/freerknpu-bench)
+#   --output PATH             CSV output (default freerknpu-sweep.csv)
+#   --weight-mode MODE        prepared, unprepared or both (default both)
+#   --repeats N               timed runs per shape (default 3)
+#   --rknn                    also run the optional RKNN comparison
 #
-# The fixed benchmark modes used by scripts/ci_perf.sh remain the regression gate.
-# Exit codes: 0 passed, 1 failed, 77 driver unavailable.
+# Options after -- go to the benchmark executable, for example
+#   -- --m 1,16,128 --n 256,1024 --k 256,1024
+#
+# Clocks must be verified; run sudo scripts/clock_pin.sh first.
+# Exit codes: 0 passed, 1 failed, 2 usage, 77 driver unavailable.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
 
 driver=rknpu
-mode=
-reps=3
-csv=freerknpu-sweep.csv
 binary=build/freerknpu-bench
-skip_clock=0
+output=freerknpu-sweep.csv
+weight_mode=both
+repeats=3
 rknn=0
-extra=()
+pass=()
 
 while [ $# -gt 0 ]; do
     case $1 in
         --driver) driver=${2:?}; shift 2 ;;
-        --prepared|--unprepared|--all) mode=$1; shift ;;
-        --reps) reps=${2:?}; shift 2 ;;
-        --m|--n|--k) extra+=("$1" "${2:?}"); shift 2 ;;
-        --csv) csv=${2:?}; shift 2 ;;
         --binary) binary=${2:?}; shift 2 ;;
-        --skip-clock-check) skip_clock=1; shift ;;
+        --output) output=${2:?}; shift 2 ;;
+        --weight-mode) weight_mode=${2:?}; shift 2 ;;
+        --repeats) repeats=${2:?}; shift 2 ;;
         --rknn) rknn=1; shift ;;
+        --) shift; pass=("$@"); break ;;
         *) printf '[!] unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
@@ -44,13 +43,20 @@ case $driver in
     rknpu|rocket) ;;
     *) printf '[!] driver must be rknpu or rocket\n' >&2; exit 2 ;;
 esac
-[ -x "$binary" ] || { printf '[!] missing %s; build with -DFREERKNPU_BUILD_EXAMPLES=ON\n' "$binary" >&2; exit 1; }
+case $weight_mode in
+    prepared|unprepared|both) ;;
+    *) printf '[!] weight mode must be prepared, unprepared or both\n' >&2; exit 2 ;;
+esac
+[[ $repeats =~ ^[1-9][0-9]*$ ]] || {
+    printf '[!] repeats must be a positive integer\n' >&2
+    exit 2
+}
+[ -x "$binary" ] || {
+    printf '[!] missing %s; build with -DFREERKNPU_BUILD_EXAMPLES=ON\n' "$binary" >&2
+    exit 1
+}
 
-clocks=verified
-if [ "$skip_clock" = 1 ]; then
-    clocks=bypassed
-    printf '[!] Clock verification bypassed.\n'
-elif ! scripts/clock_check.sh; then
+if ! scripts/clock_check.sh; then
     printf '[!] Run sudo scripts/clock_pin.sh before the sweep.\n' >&2
     exit 1
 fi
@@ -59,12 +65,11 @@ build_dir=$(dirname "$binary")
 compiler=unknown
 shared=unknown
 openmp=unknown
-if [ -f "$build_dir/build-info" ]; then
-    compiler=$(sed -n 's/^compiler=//p' "$build_dir/build-info")
-    shared=$(sed -n 's/^shared=//p' "$build_dir/build-info")
-    openmp=$(sed -n 's/^openmp=//p' "$build_dir/build-info")
-elif [ -f "$build_dir/CMakeCache.txt" ]; then
-    compiler=$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$build_dir/CMakeCache.txt")
+cache=$build_dir/CMakeCache.txt
+if [ -f "$cache" ]; then
+    compiler=$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$cache")
+    shared=$(sed -n 's/^BUILD_SHARED_LIBS:[^=]*=//p' "$cache")
+    openmp=$(sed -n 's/^FREERKNPU_OPENMP:[^=]*=//p' "$cache")
 fi
 
 kernel=$(uname -r)
@@ -79,14 +84,13 @@ else
     run=()
 fi
 
-mkdir -p "$(dirname "$csv")" || exit 1
-tmp=$csv.tmp
+mkdir -p "$(dirname "$output")" || exit 1
+tmp=$output.tmp
 rknn_tmp=
 trap 'rm -f -- "$tmp" "$rknn_tmp"' EXIT
 
-args=("$driver" --sweep --csv "$tmp" --reps "$reps")
-[ -n "$mode" ] && args+=("$mode")
-args+=("${extra[@]}")
+args=(--driver "$driver" --sweep --weight-mode "$weight_mode" --output "$tmp" --repeats "$repeats")
+args+=("${pass[@]}")
 "${run[@]}" "$binary" "${args[@]}" || {
     rc=$?
     printf '[!] sweep failed (exit %s)\n' "$rc" >&2
@@ -95,16 +99,16 @@ args+=("${extra[@]}")
 
 {
     printf '# freerknpu-sweep 1\n'
-    printf '# commit=%s kernel=%s driver=%s compiler=%s shared=%s openmp=%s clocks=%s npu_hz=%s cpu_khz=%s affinity=%s reps=%s\n' \
-        "$commit" "$kernel" "$driver" "$compiler" "$shared" "$openmp" "$clocks" \
-        "${npu_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity" "$reps"
+    printf '# commit=%s kernel=%s driver=%s compiler=%s shared=%s openmp=%s clocks=verified npu_hz=%s cpu_khz=%s affinity=%s repeats=%s\n' \
+        "$commit" "$kernel" "$driver" "$compiler" "$shared" "$openmp" \
+        "${npu_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity" "$repeats"
     cat "$tmp"
-} > "$csv" || exit 1
+} > "$output" || exit 1
 rm -f "$tmp"
-printf '[ok] sweep CSV: %s\n' "$csv"
+printf '[ok] sweep CSV: %s\n' "$output"
 
 if [ "$rknn" = 1 ]; then
-    if [ "$mode" = --unprepared ]; then
+    if [ "$weight_mode" = unprepared ]; then
         printf '[?] RKNN comparison is prepared-only; skipped\n'
         exit 0
     fi
@@ -113,10 +117,10 @@ if [ "$rknn" = 1 ]; then
         printf '[!] missing %s; build with -DFREERKNPU_BUILD_RKNN=ON and the RKNN SDK\n' "$rknn_bin" >&2
         exit 1
     }
-    rknn_csv=${csv%.csv}.rknn.csv
+    rknn_csv=${output%.csv}.rknn.csv
     rknn_tmp=$rknn_csv.tmp
-    rknn_args=(--csv "$rknn_tmp" --reps "$reps")
-    rknn_args+=("${extra[@]}")
+    rknn_args=(--output "$rknn_tmp" --repeats "$repeats")
+    rknn_args+=("${pass[@]}")
     "${run[@]}" "$rknn_bin" "${rknn_args[@]}" || {
         rc=$?
         printf '[!] RKNN sweep failed (exit %s)\n' "$rc" >&2
@@ -124,8 +128,8 @@ if [ "$rknn" = 1 ]; then
     }
     {
         printf '# freerknpu-sweep 1\n'
-        printf '# commit=%s kernel=%s backend=rknn driver=rknnrt clocks=%s npu_hz=%s cpu_khz=%s affinity=%s reps=%s\n' \
-            "$commit" "$kernel" "$clocks" "${npu_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity" "$reps"
+        printf '# commit=%s kernel=%s backend=rknn driver=rknnrt clocks=verified npu_hz=%s cpu_khz=%s affinity=%s repeats=%s\n' \
+            "$commit" "$kernel" "${npu_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity" "$repeats"
         cat "$rknn_tmp"
     } > "$rknn_csv" || exit 1
     printf '[ok] RKNN CSV: %s\n' "$rknn_csv"
