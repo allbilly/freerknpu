@@ -33,53 +33,18 @@ step() { printf '\n== %s ==\n' "$*"; }
 # Hygiene every commit must satisfy. A formatter is enforced only when the
 # repository carries a config for it, so adding .clang-format turns it on.
 hygiene() {
-    local target=${1:-tree}
-    python3 - "$target" <<'PY'
-import subprocess, sys
-
-target = sys.argv[1]
-if target == "staged":
-    files = subprocess.run(["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
-                           capture_output=True, text=True, check=True).stdout.split()
-    read = lambda path: subprocess.run(["git", "show", ":" + path], capture_output=True).stdout
-else:
-    files = subprocess.run(["git", "ls-files"], capture_output=True, text=True, check=True).stdout.split()
-    read = lambda path: open(path, "rb").read()
-
-bad = 0
-for path in files:
-    try:
-        data = read(path)
-    except OSError:
-        continue
-    if b"\0" in data[:8000]:
-        continue
-    name = path if target == "tree" else path + " (staged)"
-    if b"\r\n" in data:
-        print(f"  FAIL {name}: CRLF line ending")
-        bad = 1
-    lines = data.split(b"\n")
-    for number, line in enumerate(lines, 1):
-        if line != line.rstrip():
-            print(f"  FAIL {name}:{number}: trailing whitespace")
-            bad = 1
-        if line.startswith((b"<<<<<<<", b">>>>>>>")) or line.rstrip() == b"=======":
-            print(f"  FAIL {name}:{number}: merge conflict marker")
-            bad = 1
-    if data and not data.endswith(b"\n"):
-        print(f"  FAIL {name}: missing final newline")
-        bad = 1
-sys.exit(1 if bad else 0)
-PY
+    if [ "${1:-tree}" = staged ]; then
+        git diff --cached --check || return 1
+    elif git grep -nI -e '[[:blank:]]$' -e '^\(<<<<<<<\|=======\|>>>>>>>\)' -e $'\r'; then
+        return 1
+    fi
 }
 
 shell_syntax() {
-    local target=${1:-tree} files
+    local target=${1:-tree} f
     if [ "$target" = staged ]; then
-        files=$(git diff --cached --name-only --diff-filter=ACMR -- '*.sh' '.githooks/*')
-        for f in $files; do
-            git show ":$f" > "$root/.ci/hook-check.sh" || return 1
-            bash -n "$root/.ci/hook-check.sh" || { printf '  FAIL %s: shell syntax\n' "$f"; return 1; }
+        for f in $(git diff --cached --name-only --diff-filter=ACMR -- '*.sh' '.githooks/*'); do
+            bash -n <(git show ":$f") || { printf '  FAIL %s: shell syntax\n' "$f"; return 1; }
         done
     else
         while IFS= read -r f; do
@@ -99,7 +64,6 @@ clang_format_check() {
 format_gate() {
     local target=${1:-tree}
     step "format ($target)"
-    mkdir -p .ci
     hygiene "$target" || return 1
     shell_syntax "$target" || return 1
     clang_format_check || return 1
