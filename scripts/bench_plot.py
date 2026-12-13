@@ -157,7 +157,7 @@ def draw_envelope(ax, envelope, color, linestyle, label):
         return
     xs = [arithmetic_intensity(point) for point in envelope]
     ys = [achieved_gflops(point) for point in envelope]
-    ax.step(xs, ys, where="post", color=color, linestyle=linestyle, linewidth=2.0, label=label, zorder=2)
+    ax.plot(xs, ys, color=color, linestyle=linestyle, linewidth=2.0, label=label, zorder=2)
 
 
 def style_roofline(ax, x_lo, x_hi, y_lo, y_hi, clocks, legend_size):
@@ -176,7 +176,7 @@ def style_roofline(ax, x_lo, x_hi, y_lo, y_hi, clocks, legend_size):
         0.01,
         0.01,
         "Arithmetic intensity uses logical tensor bytes.\n"
-        "The empirical line is the best-observed step envelope and stops at its ridge; the diamond marks it. "
+        "The empirical line connects best-observed points; segments are interpolated. The diamond marks the ridge. "
         f"Not validated ceilings. Clocks: {clock_label(clocks)}.",
         fontsize=8,
         va="bottom",
