@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -11,13 +14,11 @@ jobs:
       fail-fast: false
       matrix:
         compiler: [g++, clang++]
-        shared: [ON, OFF]
+        shared: ["ON", "OFF"]
     steps:
       - uses: actions/checkout@v4
-      - name: Install DRM headers and compilers
-        run: sudo apt-get update && sudo apt-get install -y libdrm-dev clang
-      # The same script the pre-commit hook runs: format gate, build, tests,
-      # install and the installed-package consumer check.
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libdrm-dev clang clang-format-18
       - name: scripts/ci.sh matrix
         env:
           CI_COMPILER: ${{ matrix.compiler }}

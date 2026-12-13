@@ -1,8 +1,8 @@
 name: hardware
 
-# Full RK3588 run: clock pinning, both drivers' correctness tests and the
-# operator benchmarks. Needs a self-hosted RK3588 runner with access to the
-# NPU device nodes and passwordless sudo for scripts/prepare_clocks_rk3588.sh.
+permissions:
+  contents: read
+
 on:
   workflow_dispatch:
     inputs:
@@ -18,12 +18,15 @@ on:
 
 jobs:
   rk3588:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: [self-hosted, rk3588]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: scripts/ci.sh hardware
-        # The baseline lives in runner.temp, not in the workspace: checkout
-        # cleans ignored files from .ci, and the runner is persistent.
         env:
-          FREERKNPU_PERF_BASELINE: ${{ runner.temp }}/freerknpu-perf-baseline-${{ inputs.driver }}.tsv
-        run: bash scripts/ci.sh hardware "${{ inputs.driver }}" ${{ inputs.save_baseline && '--save-baseline' || '' }}
+          DRIVER: ${{ inputs.driver }}
+        run: |
+          export FREERKNPU_PERF_BASELINE="$HOME/.local/state/freerknpu/$DRIVER.tsv"
+          bash scripts/ci.sh hardware "$DRIVER" ${{ inputs.save_baseline && '--save-baseline' || '' }}
