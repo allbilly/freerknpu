@@ -1,25 +1,16 @@
 #!/usr/bin/env bash
 # Validate FreeRKNPU on RK3588.
 #
-# Usage: scripts/ci_hardware.sh [rknpu|rocket] [--save-baseline] [--bypass-clock-check]
+# Usage: scripts/ci_hardware.sh [--driver rknpu|rocket] [--save-baseline]
 #
-# Environment:
-#   FREERKNPU_SKIP_CLOCKS=1          bypass clock verification failures
-#   FREERKNPU_CI_REQUIRE_ROCKET=1    fail if Rocket is unavailable
-#   FREERKNPU_JOBS=2                 parallel build jobs
-#   FREERKNPU_PERF_TOLERANCE=10      allowed latency increase (%)
-#   FREERKNPU_PERF_REPEATS=3         repetitions; use minimum latency per shape
-#   FREERKNPU_PERF_BASELINE=<path>   baseline file
-#
-# Exit codes: 0 passed, 1 failed, 77 hardware validation unavailable.
+# Exit codes: 0 passed, 1 failed, 77 hardware or driver unavailable.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
 
-driver=
+driver=rknpu
 save=0
-bypass=0
-build_dir=.ci/hardware
+build_dir=.ci/build
 
 step_n=0
 note() { printf '%s\n' "$*"; }
@@ -28,16 +19,16 @@ step() { step_n=$((step_n + 1)); printf '\n[hw %d/2] %s\n' "$step_n" "$*"; }
 
 while [ $# -gt 0 ]; do
     case $1 in
-        rknpu|rocket) driver=$1; shift ;;
+        --driver) driver=${2:?}; shift 2 ;;
         --save-baseline) save=1; shift ;;
-        --bypass-clock-check) bypass=1; shift ;;
-        *) die "expected driver, --save-baseline or --bypass-clock-check" ;;
+        *) die "expected --driver or --save-baseline" ;;
     esac
 done
-[ -n "$driver" ] || driver=rknpu
-if [ "$bypass" = 1 ]; then
-    export FREERKNPU_SKIP_CLOCKS=1
-fi
+
+case $driver in
+    rknpu|rocket) ;;
+    *) die "driver must be rknpu or rocket" ;;
+esac
 
 require_rk3588() {
     local compatible
@@ -50,22 +41,12 @@ require_rk3588() {
 }
 
 clocks_ensure() {
-    local check=scripts/clock_check.sh
-    local pin=scripts/clock_pin.sh
-    local out
     step "clocks"
-    [ -x "$check" ] || { note "  [!] $check is not executable"; return 1; }
-    [ -x "$pin" ] || { note "  [!] $pin is not executable"; return 1; }
-    if out=$("$check"); then
+    if scripts/clock_check.sh; then
         note "  [ok] Clock configuration verified."
         return 0
     fi
-    printf '%s\n' "$out"
-    if [ "${FREERKNPU_SKIP_CLOCKS:-0}" = 1 ]; then
-        note "  [!] Clock verification failed; continuing with the check bypassed."
-        return 0
-    fi
-    note "  [!] Run sudo $pin before the hardware checks."
+    note "  [!] Run sudo scripts/clock_pin.sh before the hardware checks."
     return 1
 }
 
@@ -78,7 +59,6 @@ driver_check() { # driver
     case $rc in
         0)  note "  [ok] $drv: passed" ;;
         77) note "  [?] $drv: unavailable (exit 77), not verified"
-            if [ "$drv" = rocket ] && [ "${FREERKNPU_CI_REQUIRE_ROCKET:-0}" = 1 ]; then return 1; fi
             return 77 ;;
         *)  note "  [!] $drv: failed (exit $rc), see $log"
             return 1 ;;
@@ -86,11 +66,10 @@ driver_check() { # driver
 }
 
 require_rk3588 || exit 77
-mkdir -p "$build_dir" || exit 1
 
 clocks_ensure || exit 1
-scripts/ci_build.sh --dir "$build_dir" --compiler g++ --shared ON --openmp ON \
-    --tests '^api$' --jobs "${FREERKNPU_JOBS:-2}" || exit 1
+scripts/ci_build.sh || exit 1
+
 driver_check "$driver"
 rc=$?
 case $rc in
@@ -99,7 +78,7 @@ case $rc in
     *) exit 1 ;;
 esac
 
-perf_args=(--build-dir "$build_dir" --driver "$driver" --skip-clock-check)
+perf_args=(--build-dir "$build_dir" --driver "$driver")
 [ "$save" = 1 ] && perf_args+=(--save-baseline)
 scripts/ci_perf.sh "${perf_args[@]}" || exit $?
 note "  [ok] Hardware validation complete: $driver"

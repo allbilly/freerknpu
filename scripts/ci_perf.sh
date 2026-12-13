@@ -1,33 +1,27 @@
 #!/usr/bin/env bash
 # Validate FreeRKNPU matmul latency on RK3588.
 #
-# Usage: scripts/ci_perf.sh [options]
-#   --build-dir DIR    directory with built benchmarks (default .ci/hardware)
-#   --driver NAME      rknpu or rocket (default rknpu)
-#   --save-baseline    record the measured latency instead of comparing it
-#   --skip-clock-check caller already verified the clock configuration
-#   --bypass-clock-check run without verifying the clock configuration
+# Usage: scripts/ci_perf.sh --build-dir DIR --driver NAME [--save-baseline]
+#
+# These arguments are internal; ci_hardware.sh supplies them. The policy is
+# fixed: 10% tolerance, 3 repetitions, clocks verified.
 #
 # Environment:
-#   FREERKNPU_SKIP_CLOCKS=1          same as --bypass-clock-check
-#   FREERKNPU_PERF_TOLERANCE=10      allowed latency increase (%)
-#   FREERKNPU_PERF_REPEATS=3         repetitions; use minimum latency per shape
-#   FREERKNPU_PERF_BASELINE=<path>   baseline file
-#                                    default: .ci/perf-baseline-<driver>.tsv
+#   FREERKNPU_PERF_BASELINE=<path>  default .ci/perf-baseline-<driver>.tsv
 #
 # Exit codes: 0 passed, 1 failed, 77 driver unavailable.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
 
-build_dir=.ci/hardware
+build_dir=.ci/build
 driver=rknpu
 save=0
-skip_clock=0
-bypass=0
+tolerance=10
+repeats=3
 
 step_n=0
-step_total=1
+step_total=2
 note() { printf '%s\n' "$*"; }
 die() { printf '[!] %s\n' "$*" >&2; exit 1; }
 step() { step_n=$((step_n + 1)); printf '\n[perf %d/%d] %s\n' "$step_n" "$step_total" "$*"; }
@@ -37,8 +31,6 @@ while [ $# -gt 0 ]; do
         --build-dir) build_dir=${2:?}; shift 2 ;;
         --driver) driver=${2:?}; shift 2 ;;
         --save-baseline) save=1; shift ;;
-        --skip-clock-check) skip_clock=1; shift ;;
-        --bypass-clock-check) bypass=1; shift ;;
         *) die "unknown argument: $1" ;;
     esac
 done
@@ -48,46 +40,27 @@ case $driver in
     *) die "driver must be rknpu or rocket" ;;
 esac
 
-repeats=${FREERKNPU_PERF_REPEATS:-3}
-[[ $repeats =~ ^[1-9][0-9]*$ ]] || die "invalid repeat count: $repeats"
-
 build_dir=$(realpath -m "$build_dir") || exit 1
 bench=$build_dir/freerknpu-bench
 [ -d "$build_dir" ] || die "missing build directory: $build_dir"
 [ -x "$bench" ] || die "missing $bench; run scripts/ci_build.sh first"
 
-build_info=$build_dir/build-info
+cache=$build_dir/CMakeCache.txt
 compiler=unknown
 shared=unknown
 openmp=unknown
-if [ -f "$build_info" ]; then
-    compiler=$(sed -n 's/^compiler=//p' "$build_info")
-    shared=$(sed -n 's/^shared=//p' "$build_info")
-    openmp=$(sed -n 's/^openmp=//p' "$build_info")
+if [ -f "$cache" ]; then
+    compiler=$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$cache")
+    shared=$(sed -n 's/^BUILD_SHARED_LIBS:[^=]*=//p' "$cache")
+    openmp=$(sed -n 's/^FREERKNPU_OPENMP:[^=]*=//p' "$cache")
 fi
 
 log=$build_dir/bench-$driver.log
 rows=$build_dir/perf-$driver.tsv
 baseline=${FREERKNPU_PERF_BASELINE:-$PWD/.ci/perf-baseline-$driver.tsv}
 
-clock_state=checked
-if [ "$skip_clock" = 0 ] && [ "$bypass" = 0 ] && [ "${FREERKNPU_SKIP_CLOCKS:-0}" != 1 ]; then
-    step_total=2
-    step "clocks"
-    scripts/clock_check.sh || exit 1
-elif [ "$skip_clock" = 0 ]; then
-    clock_state=bypassed
-    note "[!] Clock verification bypassed."
-fi
-if [ "$skip_clock" = 1 ] && [ "$bypass" = 0 ] && [ "${FREERKNPU_SKIP_CLOCKS:-0}" != 1 ]; then
-    clock_state=verified-by-caller
-fi
-if [ "$bypass" = 1 ] || [ "${FREERKNPU_SKIP_CLOCKS:-0}" = 1 ]; then
-    clock_state=bypassed
-fi
-if [ "$save" = 1 ] && [ "$clock_state" = bypassed ]; then
-    die "refusing to save a baseline with clock verification bypassed"
-fi
+step "clocks"
+scripts/clock_check.sh || exit 1
 
 clocks_status() { printf '  %-8s cur=%s max=%s\n' "$1" "$(cat "$2/cur_freq" 2>/dev/null)" "$(cat "$2/max_freq" 2>/dev/null)"; }
 
@@ -98,9 +71,9 @@ bench_run() { # binary label driver mode logfile
         clocks_status NPU /sys/class/devfreq/fdab0000.npu
     } >> "$out"
     if command -v taskset > /dev/null; then
-        taskset -c 4-7 "$bin" "$drv" "$mode" >> "$out" 2>&1
+        taskset -c 4-7 "$bin" --driver "$drv" --weight-mode "$mode" >> "$out" 2>&1
     else
-        "$bin" "$drv" "$mode" >> "$out" 2>&1
+        "$bin" --driver "$drv" --weight-mode "$mode" >> "$out" 2>&1
     fi
     local rc=$?
     clocks_status NPU /sys/class/devfreq/fdab0000.npu >> "$out"
@@ -126,8 +99,7 @@ perf_rows() {
 }
 
 perf_gate() { # rows baseline driver
-    local rows_file=$1 baseline_file=$2 drv=$3 tolerance=${FREERKNPU_PERF_TOLERANCE:-10}
-    [[ $tolerance =~ ^[0-9]+([.][0-9]+)?$ ]] || die "invalid tolerance: $tolerance"
+    local rows_file=$1 baseline_file=$2 drv=$3
     [ -f "$baseline_file" ] || { note "  [!] no baseline: $baseline_file (run with --save-baseline to create one)"; return 1; }
     head -1 "$baseline_file" | grep -q "^# freerknpu-perf 2 $drv " \
         || { note "  [!] baseline format changed: rerun with --save-baseline"; return 1; }
@@ -155,12 +127,12 @@ perf_gate() { # rows baseline driver
 step "benchmarks ($driver)"
 : > "$log" || exit 1
 for ((i = 0; i < repeats; i++)); do
-    bench_run "$bench" freerknpu-bench "$driver" --unprepared "$log" || {
+    bench_run "$bench" freerknpu-bench "$driver" unprepared "$log" || {
         rc=$?
         [ "$rc" = 77 ] && note "[?] driver unavailable (exit 77), not verified"
         exit "$rc"
     }
-    bench_run "$bench" freerknpu-bench-prepared "$driver" --prepared "$log" || {
+    bench_run "$bench" freerknpu-bench-prepared "$driver" prepared "$log" || {
         rc=$?
         [ "$rc" = 77 ] && note "[?] driver unavailable (exit 77), not verified"
         exit "$rc"
@@ -184,9 +156,10 @@ if [ "$save" = 1 ]; then
     npu_hz=$(cat /sys/class/devfreq/fdab0000.npu/cur_freq 2>/dev/null || true)
     cpu_khz=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq 2>/dev/null || true)
     if command -v taskset > /dev/null; then affinity=4-7; else affinity=none; fi
-    { printf '# freerknpu-perf 2 %s %s kernel=%s compiler=%s shared=%s openmp=%s clocks=%s npu_hz=%s cpu_khz=%s affinity=%s\n' \
+    { printf '# freerknpu-perf 2 %s %s kernel=%s compiler=%s shared=%s openmp=%s clocks=verified npu_hz=%s cpu_khz=%s affinity=%s\n' \
         "$driver" "$(git rev-parse --short HEAD 2>/dev/null || echo no-commit)" \
-        "$(uname -r)" "$compiler" "$shared" "$openmp" "$clock_state" "${npu_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity"
+        "$(uname -r)" "$compiler" "$shared" "$openmp" \
+        "${npu_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity"
       cat "$rows"; } > "$baseline.new" || exit 1
     mv "$baseline.new" "$baseline" || exit 1
     note "  [ok] baseline written: $baseline"
