@@ -11,6 +11,9 @@ rc=0
 npu_hz=$(tr ' ' '\n' < "$npu/available_frequencies" | sort -n | tail -1)
 gpu_hz=$(tr ' ' '\n' < "$gpu/available_frequencies" | sort -n | tail -1)
 dmc_hz=$(tr ' ' '\n' < "$dmc/available_frequencies" | sort -n | tail -1)
+p0_hz=$(tr ' ' '\n' < "$cpu/cpufreq/policy0/scaling_available_frequencies" | sort -n | tail -1)
+p4_hz=$(tr ' ' '\n' < "$cpu/cpufreq/policy4/scaling_available_frequencies" | sort -n | tail -1)
+p6_hz=$(tr ' ' '\n' < "$cpu/cpufreq/policy6/scaling_available_frequencies" | sort -n | tail -1)
 
 npu_min=$(cat "$npu/min_freq")
 npu_max=$(cat "$npu/max_freq")
@@ -27,17 +30,17 @@ dmc_max=$(cat "$dmc/max_freq")
 p0_cur=$(cat "$cpu/cpufreq/policy0/scaling_cur_freq")
 p0_max=$(cat "$cpu/cpufreq/policy0/scaling_max_freq")
 p0_gov=$(cat "$cpu/cpufreq/policy0/scaling_governor")
-[ "$p0_cur" = "$p0_max" ] && [ "$p0_gov" = performance ] || { echo "FAIL policy0 cur=$p0_cur max=$p0_max gov=$p0_gov"; rc=1; }
+[ "$p0_max" = "$p0_hz" ] && [ "$p0_cur" = "$p0_max" ] && [ "$p0_gov" = performance ] || { echo "FAIL policy0 max=$p0_max want $p0_hz cur=$p0_cur gov=$p0_gov"; rc=1; }
 
 p4_cur=$(cat "$cpu/cpufreq/policy4/scaling_cur_freq")
 p4_max=$(cat "$cpu/cpufreq/policy4/scaling_max_freq")
 p4_gov=$(cat "$cpu/cpufreq/policy4/scaling_governor")
-[ "$p4_cur" = "$p4_max" ] && [ "$p4_gov" = performance ] || { echo "FAIL policy4 cur=$p4_cur max=$p4_max gov=$p4_gov"; rc=1; }
+[ "$p4_max" = "$p4_hz" ] && [ "$p4_cur" = "$p4_max" ] && [ "$p4_gov" = performance ] || { echo "FAIL policy4 max=$p4_max want $p4_hz cur=$p4_cur gov=$p4_gov"; rc=1; }
 
 p6_cur=$(cat "$cpu/cpufreq/policy6/scaling_cur_freq")
 p6_max=$(cat "$cpu/cpufreq/policy6/scaling_max_freq")
 p6_gov=$(cat "$cpu/cpufreq/policy6/scaling_governor")
-[ "$p6_cur" = "$p6_max" ] && [ "$p6_gov" = performance ] || { echo "FAIL policy6 cur=$p6_cur max=$p6_max gov=$p6_gov"; rc=1; }
+[ "$p6_max" = "$p6_hz" ] && [ "$p6_cur" = "$p6_max" ] && [ "$p6_gov" = performance ] || { echo "FAIL policy6 max=$p6_max want $p6_hz cur=$p6_cur gov=$p6_gov"; rc=1; }
 
 [ "$(grep -l '^1$' "$cpu"/cpu{0..7}/cpuidle/state1/disable | wc -l)" = 8 ] || { echo "FAIL cpuidle"; rc=1; }
 
