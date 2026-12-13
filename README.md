@@ -224,15 +224,33 @@ The empirical envelopes are measured; they are not validated hardware peaks.*
 
 ### RKNN comparison
 
-The RKNN comparison is optional. It links Rockchip's proprietary RKNN runtime.
-The core library and its tests do not. Build it with:
+The RKNN comparison is optional. It links Rockchip's proprietary RKNN runtime;
+the core library and its tests do not. It was tested with RKNN Toolkit2 v2.5.0
+(`librknnrt` 2.5.0, build `74ea630ce8`) and the vendor `rknpu` driver 0.9.8 on
+kernel 6.1.99-rockchip-rk3588. The RKNN runtime needs that vendor driver; the
+mainline `rocket` driver is not an RKNN target.
+
+The Python toolkit is not needed, and the SDK is not vendored. Fetch the
+C/C++ runtime outside the repository and build against it directly. The build
+needs `$sdk/include/rknn_matmul_api.h` and `$sdk/aarch64/librknnrt.so`:
 
 ```sh
+git clone --depth 1 --branch v2.5.0 \
+  https://github.com/airockchip/rknn-toolkit2.git "$HOME/rknn-toolkit2-v2.5.0"
+sdk="$HOME/rknn-toolkit2-v2.5.0/rknpu2/runtime/Linux/librknn_api"
 cmake -S . -B build-rknn -DCMAKE_BUILD_TYPE=Release \
   -DFREERKNPU_BUILD_EXAMPLES=ON -DFREERKNPU_BUILD_RKNN=ON \
-  -DFREERKNPU_RKNN_INCLUDE_DIR=/path/to/rknn-sdk/include \
-  -DFREERKNPU_RKNN_LIBRARY=/path/to/rknn-sdk/lib/librknnrt.so
+  -DFREERKNPU_RKNN_INCLUDE_DIR="$sdk/include" \
+  -DFREERKNPU_RKNN_LIBRARY="$sdk/aarch64/librknnrt.so"
 cmake --build build-rknn
+```
+
+Run with the SDK runtime first on the loader path:
+
+```sh
+sdk="$HOME/rknn-toolkit2-v2.5.0/rknpu2/runtime/Linux/librknn_api"
+export LD_LIBRARY_PATH="$sdk/aarch64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+scripts/bench_sweep.sh --rknn --binary build-rknn/freerknpu-bench
 ```
 
 - `bench_sweep.sh --rknn` runs `freerknpu-bench-rknn` from the `--binary`
