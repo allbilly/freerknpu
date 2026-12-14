@@ -31,11 +31,12 @@ Phase 1 correctness:
 - `scripts/ci_build.sh`: 5/5 CTest pass (`api`, `c-api`, `device-discovery`,
   `rocket`; `rknpu` skipped), plus install and consumer.
 - `rocket` repeated 10 times: 10/10 pass, 36.47 s total.
-- Kernel log after the repeats: no `WARNING`, `BUG`, `drm_mm`, or
-  `rocket_postclose` messages.
+- ASan + UBSan: 5/5 pass, Rocket 66.10 s; no reports.
+- llama.cpp integration: 9/9 `MUL_MAT`, F16 inference pass.
+- llama.cpp smoke: 98.95 tok/s prompt, 4.36 tok/s generation.
+- Kernel log after the runs: no `WARNING`, `BUG`, `drm_mm`,
+  `rocket_postclose`, or timeout messages.
 - No performance baseline was generated in Phase 1.
-
-Not rerun in Phase 1: llama.cpp, ASan/UBSan, and the performance gate.
 
 ## Teardown warning
 
@@ -225,8 +226,9 @@ labels it as DT-fixed. A root check remains the way to read the actual rate.
 | ----- | ------ |
 | Release `ci_build.sh` on `6.18.67` | pass; 5/5 CTest |
 | Rocket repeated 10× on `6.18.67` | 10/10 pass |
-| ASan + UBSan on `6.18.67` | not rerun in Phase 1 |
-| llama.cpp integration on `6.18.67` | not rerun in Phase 1 |
+| ASan + UBSan on `6.18.67` | pass; Rocket 66.10 s |
+| llama.cpp integration on `6.18.67` | pass; 9/9 `MUL_MAT`, F16 |
+| llama.cpp smoke on `6.18.67` | 98.95 tok/s prompt, 4.36 tok/s generation |
 | Stock Rocket performance on `6.18.67` | not run; no baseline generated |
 | GitHub Actions Rocket hardware CI | not run; runner routing and dispatch auth pending |
 | Kernel warnings on `6.18.67` | none in Phase 1 |
@@ -235,6 +237,22 @@ The prior v4 Rocket baseline was recorded on `6.18.24`. It is invalid for the
 current kernel because the baseline metadata includes the kernel version;
 `ci_perf.sh` will reject it. Do not treat it as the current persistent
 baseline.
+
+## Submission failure and timeout coverage
+
+The existing Rocket test includes an allocation/mapping-failure path and
+verifies that the device retires to `-EIO` for later calls. It passes on
+`6.18.67`.
+
+Direct submission-ioctl failure and a real `PREP_BO`/scheduler timeout were not
+injected in Phase 1. Deliberately hanging the physical NPU is not acceptable
+for routine validation. The source paths are present:
+
+- `submit_failed` defers BO handle cleanup to fd teardown.
+- `device->failed` prevents subsequent multiplication after a submit failure.
+- `PREP_BO` uses the bounded timeout path.
+
+Deterministic fault injection for these paths remains P2 work.
 
 ## 200 MHz fixed-DT fallback
 
@@ -277,7 +295,7 @@ dispatch.
 | Step | Owner | Status |
 | ---- | ----- | ------ |
 | Infrastructure fixes | Both | complete through `88d3bcd` |
-| Stock Rocket local correctness on `6.18.67` | Rocket | PASS; Rocket 10/10 |
+| Stock Rocket local correctness on `6.18.67` | Rocket | PASS; 10/10 Rocket, sanitizer and llama.cpp pass |
 | Stock Rocket performance on `6.18.67` | Rocket | not run; old 6.18.24 baseline invalid |
 | GitHub Actions Rocket hardware CI | Rocket | not run; runner routing and dispatch auth pending |
 | Update shared validation document | Both | 6.18.24 results removed; 6.18.67 Phase 1 recorded |

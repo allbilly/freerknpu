@@ -92,7 +92,7 @@ or set affinity.
 | Board                 | Kernel                       | Driver            | Status                                      |
 | --------------------- | ---------------------------- | ----------------- | ------------------------------------------- |
 | Orange Pi 5 (RK3588S) | `6.1.99-rockchip-rk3588`     | vendor `rknpu`    | API and matmul pass                         |
-| Orange Pi 5 (RK3588S) | `6.18.67-current-rockchip64` | mainline `rocket` | API/matmul pass; teardown fix present; llama pending |
+| Orange Pi 5 (RK3588S) | `6.18.67-current-rockchip64` | mainline `rocket` | API/matmul/llama pass; teardown fix present |
 
 Stock Rocket is functional. The original `6.18.24` validation exposed the
 upstream teardown warning; `6.18.67` carries the `drm_mm` lifetime fix and
