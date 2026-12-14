@@ -93,6 +93,7 @@ jobs:
             .ci/perf-step.log
             .ci/diagnostics
           if-no-files-found: warn
+          include-hidden-files: true
       - name: Sanitized correctness
         if: always()
         env:
@@ -133,3 +134,4 @@ jobs:
             .ci/sanitize-step.log
             .ci/diagnostics
           if-no-files-found: warn
+          include-hidden-files: true
