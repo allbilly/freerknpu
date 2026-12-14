@@ -282,13 +282,16 @@ labels it as DT-fixed. A root check remains the way to read the actual rate.
 | llama.cpp smoke throughput | 108.30 tok/s prompt, 4.77 tok/s generation |
 | Stock Rocket hardware validation | pass |
 | Performance gate against candidate baseline | pass |
+| Persistent v4 Rocket baseline | recorded for the `orangepi` account; runner account pending |
 | Kernel warnings in these runs | none |
 
 A local v4 candidate baseline was written to `.ci/perf-baseline-rocket.tsv`
 with `clocks=verified`, `npu_cfg_hz=200000000`, `npu_cur_hz=200000000`, and the
-pinned CPU/GPU state. Both NPU fields are the fixed-DT fallback in an
-unprivileged run, not measured rates. It is not the accepted persistent
-baseline; the hardware workflow writes that only after sanitizer success.
+pinned CPU/GPU state. It is also persisted at
+`~/.local/state/freerknpu/rocket.tsv` in the `orangepi` account on this board.
+Both NPU fields are the fixed-DT fallback in an unprivileged run, not measured
+rates. The workflow will overwrite this state only after a successful sanitizer
+run; confirm that the self-hosted runner uses this same `HOME`.
 
 ## 200 MHz fixed-DT fallback
 
@@ -331,14 +334,14 @@ dispatch.
 | Step | Owner | Status |
 | ---- | ----- | ------ |
 | Infrastructure fixes | Both | complete through `c390f04` |
-| Stock Rocket hardware CI | Rocket | PASS locally at `c390f04`; persistent baseline pending |
+| Stock Rocket hardware CI | Rocket | PASS at `c390f04`; v4 baseline persisted for `orangepi` |
 | Update shared validation document | Both | complete |
-| Commit documentation | Both | local update pending |
-| Push to `main` | Both | complete through `c390f04`; local validation update pending |
+| Commit documentation | Both | local `aa24541`; this update pending |
+| Push to `main` | Both | complete through `c390f04`; local validation update pending credentials |
 | Pull updated `main` | RKNPU | complete |
 | Vendor hardware CI | RKNPU | PASS (`2699d01`) |
 | Record vendor validation results | RKNPU | complete |
-| Freeze infrastructure | Both | frozen; runner routing and Rocket persistent baseline pending |
+| Freeze infrastructure | Both | frozen; runner routing pending |
 
 Hardware runner routing remains **unverified and unchanged**: this board has no
 visible runner registration, so the workflow still uses
@@ -350,9 +353,9 @@ on its runner.
 
 1. ~~Run `sudo scripts/clock_pin.sh` and read the actual NPU rate.~~ Verified:
    NPU 0.200 GHz, CPU 1.8/2.4 GHz, GPU 1.0 GHz.
-2. Run the consolidated hardware workflow for the accepted baseline. A local
-   candidate baseline was recorded, but the persistent baseline must now come
-   from the workflow after sanitizer success.
+2. The v4 Rocket baseline is persisted for the `orangepi` account; verify a
+   hardware workflow dispatch restores it and that the self-hosted runner uses
+   the same account and `HOME`.
 3. Run the CTest timeout/submission-failure coverage explicitly.
 4. If the patched comparison is pursued, run the 2^3 ablation above only after
    safe all-core runtime-resume and exact-rate verification are in place.
