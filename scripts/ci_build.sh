@@ -18,6 +18,7 @@ cd "$(dirname "$0")/.." || exit 1
 dir=$(realpath -m .ci/build) || exit 1
 prefix=$dir/install
 consumer=$dir/consumer
+consumer_c=$dir/consumer-c
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}
 
 step_n=0
@@ -45,7 +46,7 @@ step "test"
 (cd "$dir" && ctest --no-tests=error --output-on-failure --timeout 300 2>&1 | tee "$dir/test.log") || exit 1
 
 step "install and consumer"
-rm -rf -- "$prefix" "$consumer" || exit 1
+rm -rf -- "$prefix" "$consumer" "$consumer_c" || exit 1
 cmake --install "$dir" --prefix "$prefix" > "$dir/install.log" 2>&1 || { tail -20 "$dir/install.log"; exit 1; }
 if [ -f "$dir/install_manifest.txt" ]; then
     grep -E '\.(so|a)$' "$dir/install_manifest.txt" | sed 's/^/  library: /'
@@ -64,3 +65,12 @@ cmake --build "$consumer" -j"$jobs" >> "$dir/consumer.log" 2>&1 \
     || { tail -20 "$dir/consumer.log"; exit 1; }
 LD_LIBRARY_PATH="$prefix/lib" "$consumer/consumer" || exit 1
 note "  [ok] consumer"
+# A C-only project must be able to consume the installed package, including
+# the static library, through the same generated CMake config.
+cmake -S tests/consumer-c -B "$consumer_c" \
+    -Dfreerknpu_DIR="$prefix/lib/cmake/freerknpu" > "$dir/consumer-c.log" 2>&1 \
+    || { tail -20 "$dir/consumer-c.log"; exit 1; }
+cmake --build "$consumer_c" -j"$jobs" >> "$dir/consumer-c.log" 2>&1 \
+    || { tail -20 "$dir/consumer-c.log"; exit 1; }
+LD_LIBRARY_PATH="$prefix/lib" "$consumer_c/consumer-c" || exit 1
+note "  [ok] C consumer"
