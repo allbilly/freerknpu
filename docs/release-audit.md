@@ -1,7 +1,7 @@
 # v0.1.0 release audit
 
-Review base: clean `main` at `d7372eeb0bfa636461bbefef2c1675bdad0dbf48`,
-matching `origin/main` on 2026-12-14. Dispositions refer to that base.
+Review base: `4653c49`, the release-packaging tree reviewed on 2026-12-14.
+Dispositions refer to that base.
 CONFIRMED includes validation gaps; it does not imply a hardware defect.
 See [board and runner evidence](rocket-stock-validation.md) for the handoff.
 
@@ -52,7 +52,7 @@ See [board and runner evidence](rocket-stock-validation.md) for the handoff.
 
 ## Local vendor RKNPU validation
 
-Validation base: `6a202b8` on an Orange Pi 5, vendor kernel
+Validation base: `5d4346c` on an Orange Pi 5, vendor kernel
 `6.1.99-rockchip-rk3588`, vendor `rknpu`, clocks pinned. The runtime layout
 test suppresses only the libgomp team allocation reported by LeakSanitizer;
 the real `rknpu` test remains unsuppressed.
@@ -75,7 +75,9 @@ workflow execution, or persistent baseline transfer; those remain external.
 ## Downstream adapter review
 
 Reviewed `ggml/src/ggml-freerknpu/ggml-freerknpu.cpp` at pinned
-`6acb841bcb22cbacb5b5b4eecca30c427c9c2780` (313 lines):
+`6acb841bcb22cbacb5b5b4eecca30c427c9c2780` (313 lines). This section is
+context for the separate MIT adapter repository; no item here blocks the
+FreeRKNPU v0.1.0 release.
 
 - Op selection matches the runtime: F16 weights, F32 activations and output,
   no `src[2]`/`src[3]`, default precision, contiguous 2D tensors, `M=1..512`,
@@ -105,7 +107,8 @@ human sign-off, remain.
 
 ## Source provenance audit
 
-Audit base: current tree at `e79a800`; this is not a clean-room claim.
+Audit base: the tree at `e79a800`; later documentation-only commits do not
+change the audited sources. This is not a clean-room claim.
 Human and legal sign-off remain required.
 
 | ID | FreeRKNPU file:lines | Reference and evidence | Classification | Severity | Required action |

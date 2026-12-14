@@ -40,7 +40,7 @@ Phase 1 correctness:
 
 ## Release packaging validation
 
-At `7af7258`:
+At `fec9dab`:
 
 - CMake package version `0.1.0` with `ExactVersion` compatibility.
 - Shared library `SOVERSION 0`, producing:
@@ -57,15 +57,15 @@ applicable notices are now included in the install tree.
 
 ## GitHub Actions operational evidence
 
-Checked on 2026-12-14 at public `main` `d7372eeb0bfa636461bbefef2c1675bdad0dbf48`:
+Checked on 2026-12-14 at public `main` `b8cfb8e`:
 
 - [Hardware](https://github.com/allbilly/freerknpu/actions/workflows/hardware.yml)
   has **0 recorded workflow runs**.
-- [Host build 49241704181](https://github.com/allbilly/freerknpu/actions/runs/49241704181):
+- [Host build 49258992737](https://github.com/allbilly/freerknpu/actions/runs/49258992737):
   - GCC/Clang shared/static matrix: pass
   - sanitizers: pass
   - llama build: pass
-  - overall: success
+  - overall: success, 6/6 jobs
 - GitHub's runner-list API returns `401 Requires authentication`, so runner
   labels and accounts could not be inspected.
 - This board has no visible `Runner.Listener`, `.runner` registration,
@@ -242,7 +242,7 @@ The hardware workflow now:
 The unprivileged Rocket clock check uses the fixed DT NPU rate and clearly
 labels it as DT-fixed. A root check remains the way to read the actual rate.
 
-## Infrastructure fixes in 1bbb686
+## Infrastructure fixes in 7d832a7
 
 - Hardware validation starts from a clean Release `.ci/build`; the sanitizer
   step uses a clean `.ci/build` of its own, so cached Debug/sanitizer settings
@@ -258,7 +258,7 @@ labels it as DT-fixed. A root check remains the way to read the actual rate.
 
 ## Consolidated release audit (2026-12-14)
 
-Local candidate built from `d7372ee` plus the [audit batch](release-audit.md)
+Local candidate built from `4653c49` plus the [audit batch](release-audit.md)
 on the same stock `6.18.67-current-rockchip64` board:
 
 - GCC Release shared/OpenMP ON: four host tests and Rocket passed (3.83 s
@@ -347,15 +347,10 @@ Limitations:
 
 ## Vendor RKNPU validation
 
-| Check | Result |
-| ----- | ------ |
-| Commit | `2699d01` |
-| Board and kernel | Orange Pi 5, `6.1.99-rockchip-rk3588` |
-| Release build and CTest | 4 passed (`api`, `c-api`, `device-discovery`, `rknpu`); `rocket` skipped |
-| llama.cpp integration | 9/9 `MUL_MAT`; F16 inference pass |
-| Performance gate | pass against the v4 baseline |
-| ASan + UBSan | `rknpu` 53.89 s; no reports |
-| Baseline | v4; configured and actual NPU 1 GHz |
+The release-candidate vendor run is recorded in the
+[release audit](release-audit.md#local-vendor-rknpu-validation) at `5d4346c`:
+OpenMP ON and OFF each pass 6/6 CTest, 9/9 `MUL_MAT` and F16 inference, and
+ASan+UBSan is clean at 1 GHz.
 
 The v4 vendor baseline was recorded locally on the vendor board. Persistence
 under the GitHub runner's account is unverified.
@@ -364,21 +359,21 @@ under the GitHub runner's account is unverified.
 
 | Step | Owner | Status |
 | ---- | ----- | ------ |
-| Infrastructure fixes | Both | complete through `7af7258` |
+| Infrastructure fixes | Both | complete through `7d832a7` |
 | Release packaging | Both | version, SOVERSION, licenses and versioned consumer pass |
 | Stock Rocket local correctness on `6.18.67` | Rocket | PASS; 10/10 Rocket, sanitizer and llama.cpp pass |
 | Stock Rocket performance on `6.18.67` | Rocket | PASS; new v4 baseline persisted for `orangepi` |
 | GitHub Actions Rocket hardware CI | Rocket | 0 runs; runner routing and dispatch auth pending |
 | Update shared validation document | Both | release packaging and 6.18.67 validation recorded |
-| Public packaging and documentation | Both | confirmed through `d7372ee` |
-| Vendor local validation | RKNPU | PASS (`2699d01`); repeat on release candidate |
+| Public packaging and documentation | Both | confirmed through `4653c49` |
+| Vendor local validation | RKNPU | PASS at `5d4346c`; see the release audit |
 | Record vendor validation results | RKNPU | complete |
 | Freeze infrastructure | Both | frozen; runner routing and GitHub dispatch pending |
 
 Hardware runner routing remains **unverified and unchanged**: this board has no
 visible runner registration, so the workflow still uses
 `runs-on: [self-hosted, rk3588]`. Vendor RKNPU regression validation passed at
-`2699d01`; the stock Rocket GitHub Actions run still needs a dispatch after
+`5d4346c`; the stock Rocket GitHub Actions run still needs a dispatch after
 runner routing is confirmed.
 
 ### Rocket handoff verification
