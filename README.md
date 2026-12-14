@@ -124,9 +124,10 @@ scripts/ci_hardware.sh --driver rknpu --save-baseline   # first run only
 
 - `clock_pin.sh` pins CPU and any available GPU/DDR devfreq, then runs
   `clock_check.sh`. On stock mainline Rocket there is no NPU clock control, so
-  it leaves the NPU rate unchanged and verifies the actual rate from debugfs.
-  On a patched module it holds the three NPU cores runtime-active and checks
-  `rocket_npu_clk_hz` as well.
+  it leaves the NPU rate unchanged. An unprivileged check verifies the fixed
+  device-tree NPU rate; a root debugfs read additionally reports the actual
+  rate. On a patched module it holds the three NPU cores runtime-active and
+  checks `rocket_npu_clk_hz` as well.
 - `scripts/ci_hardware.sh` builds, runs the CTest suite, repeats both modes
   three times, and compares the fastest time per shape with the baseline.
 - `clock_restore.sh` restores the board's driver defaults. Thermal throttling
