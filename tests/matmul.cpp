@@ -186,41 +186,63 @@ static bool realistic_accuracy(freerknpu_device *dev, Shape shape, std::mt19937 
         w[i] = random_half(rng);
         cpu_w[i] = half_to_float(w[i]);
     }
+    auto check = [&](const char *tag) {
+        double ref_sq = 0, err_sq = 0, max_abs = 0;
+        uint32_t nonfinite = 0;
+        for (uint32_t i = 0; i < m; ++i) {
+            for (uint32_t j = 0; j < n; ++j) {
+                double expected = 0;
+                for (uint32_t p = 0; p < k; ++p)
+                    expected += double(cpu_a[i * k + p]) * double(cpu_w[j * k + p]);
+                const float got = out[i * n + j];
+                if (!std::isfinite(got)) {
+                    ++nonfinite;
+                    continue;
+                }
+                const double err = double(got) - expected;
+                ref_sq += expected * expected;
+                err_sq += err * err;
+                max_abs = std::max(max_abs, std::fabs(err));
+            }
+        }
+        const double rel_l2 = ref_sq > 0 ? std::sqrt(err_sq / ref_sq) : 0;
+        std::printf("realistic %s M=%u N=%u K=%u rel_l2=%.3e max_abs=%.3e nonfinite=%u\n", tag, m, n, k,
+                    rel_l2, max_abs, nonfinite);
+        // Vendor driver measures rel_l2 ~8e-8 and max_abs ~6e-6; keep room for
+        // different FP32 accumulation orders.
+        if (nonfinite || rel_l2 > 1e-5 || max_abs > 1e-4) {
+            std::fprintf(
+                stderr,
+                "realistic %s accuracy failed: M=%u N=%u K=%u rel_l2=%.3e max_abs=%.3e nonfinite=%u\n", tag,
+                m, n, k, rel_l2, max_abs, nonfinite);
+            return false;
+        }
+        return true;
+    };
+
     int rc = freerknpu_matmul(dev, m, n, k, a.data(), w.data(), out.data());
     if (rc) {
         std::fprintf(stderr, "realistic M=%u N=%u K=%u returned %d\n", m, n, k, rc);
         return false;
     }
-    double ref_sq = 0, err_sq = 0, max_abs = 0;
-    uint32_t nonfinite = 0;
-    for (uint32_t i = 0; i < m; ++i) {
-        for (uint32_t j = 0; j < n; ++j) {
-            double expected = 0;
-            for (uint32_t p = 0; p < k; ++p)
-                expected += double(cpu_a[i * k + p]) * double(cpu_w[j * k + p]);
-            const float got = out[i * n + j];
-            if (!std::isfinite(got)) {
-                ++nonfinite;
-                continue;
-            }
-            const double err = double(got) - expected;
-            ref_sq += expected * expected;
-            err_sq += err * err;
-            max_abs = std::max(max_abs, std::fabs(err));
-        }
-    }
-    const double rel_l2 = ref_sq > 0 ? std::sqrt(err_sq / ref_sq) : 0;
-    std::printf("realistic M=%u N=%u K=%u rel_l2=%.3e max_abs=%.3e nonfinite=%u\n", m, n, k, rel_l2, max_abs,
-                nonfinite);
-    // Vendor driver measures rel_l2 ~8e-8 and max_abs ~6e-6; keep room for
-    // different FP32 accumulation orders.
-    if (nonfinite || rel_l2 > 1e-5 || max_abs > 1e-4) {
-        std::fprintf(stderr,
-                     "realistic accuracy failed: M=%u N=%u K=%u rel_l2=%.3e max_abs=%.3e nonfinite=%u\n", m,
-                     n, k, rel_l2, max_abs, nonfinite);
+    if (!check("matmul"))
+        return false;
+
+    freerknpu_weight *weight = nullptr;
+    rc = freerknpu_weight_prepare(dev, n, k, w.data(), &weight);
+    if (rc) {
+        std::fprintf(stderr, "realistic prepare M=%u N=%u K=%u returned %d\n", m, n, k, rc);
         return false;
     }
-    return true;
+    std::fill(out.begin(), out.end(), NAN);
+    rc = freerknpu_matmul_prepared(dev, m, a.data(), weight, out.data());
+    const bool ok = !rc && check("prepared");
+    freerknpu_weight_free(dev, weight);
+    if (rc) {
+        std::fprintf(stderr, "realistic prepared M=%u N=%u K=%u returned %d\n", m, n, k, rc);
+        return false;
+    }
+    return ok;
 }
 
 static bool precision(freerknpu_device *dev) {
