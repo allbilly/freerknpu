@@ -274,19 +274,21 @@ labels it as DT-fixed. A root check remains the way to read the actual rate.
 
 | Check | Result |
 | ----- | ------ |
-| Release `ci_build.sh` | pass |
-| CTest | 4/4 pass (`rknpu` skipped) |
-| ASan + UBSan | pass; Rocket test 64.65 s |
+| Release `ci_build.sh` | pass at `c390f04` |
+| CTest | 5/5 pass (`api`, `c-api`, `device-discovery`, `rocket`; `rknpu` skipped) |
+| ASan + UBSan | pass; Rocket test 64.96 s |
 | llama.cpp integration | pass; 9/9 `MUL_MAT` |
 | F16 model smoke | pass; all layers on FreeRKNPU |
+| llama.cpp smoke throughput | 108.30 tok/s prompt, 4.77 tok/s generation |
 | Stock Rocket hardware validation | pass |
 | Performance gate against candidate baseline | pass |
 | Kernel warnings in these runs | none |
 
-A local candidate baseline was written to `.ci/perf-baseline-rocket.tsv` with
-`npu_hz=200000000`, `clocks=verified`, and the pinned CPU/GPU state. It is not
-the accepted persistent baseline; the hardware workflow writes that only after
-sanitizer success.
+A local v4 candidate baseline was written to `.ci/perf-baseline-rocket.tsv`
+with `clocks=verified`, `npu_cfg_hz=200000000`, `npu_cur_hz=200000000`, and the
+pinned CPU/GPU state. Both NPU fields are the fixed-DT fallback in an
+unprivileged run, not measured rates. It is not the accepted persistent
+baseline; the hardware workflow writes that only after sanitizer success.
 
 ## 200 MHz fixed-DT fallback
 
@@ -302,6 +304,8 @@ and reports `0.200 GHz (fixed, DT)`.
 Limitations:
 
 - This is the configured fixed rate, not a measured SCMI/PVTPLL rate.
+- `npu_cfg_hz` and `npu_cur_hz` can both be the DT fallback in an unprivileged
+  stock-Rocket baseline. Do not read `npu_cur_hz` as a measurement there.
 - It is only used for stock Rocket, where the driver has no rate-change path.
 - Patched Rocket still requires root/debugfs and is not covered by this fallback.
 - A root check remains the authoritative verification and reads 0.200 GHz.
@@ -326,11 +330,11 @@ dispatch.
 
 | Step | Owner | Status |
 | ---- | ----- | ------ |
-| Infrastructure fixes | Both | complete through `2699d01` |
-| Stock Rocket hardware CI | Rocket | PASS locally; persistent baseline pending |
+| Infrastructure fixes | Both | complete through `c390f04` |
+| Stock Rocket hardware CI | Rocket | PASS locally at `c390f04`; persistent baseline pending |
 | Update shared validation document | Both | complete |
-| Commit documentation | Both | complete |
-| Push to `main` | Both | complete through `2699d01`; validation update pending |
+| Commit documentation | Both | local update pending |
+| Push to `main` | Both | complete through `c390f04`; local validation update pending |
 | Pull updated `main` | RKNPU | complete |
 | Vendor hardware CI | RKNPU | PASS (`2699d01`) |
 | Record vendor validation results | RKNPU | complete |
