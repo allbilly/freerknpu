@@ -2,7 +2,42 @@
 
 Date: 2026-12-14
 
-## Environment
+## Phase 1: 6.18.67 kernel upgrade
+
+| Item | Value |
+| ---- | ----- |
+| Board | Orange Pi 5 (RK3588S) |
+| Kernel | `6.18.67-current-rockchip64` |
+| Kernel build | `#1 SMP PREEMPT Sun Dec 6 00:09:31 UTC 2026` |
+| Kernel package | `linux-image-current-rockchip64 26.11.6` |
+| Package integrity | `dpkg -V linux-image-current-rockchip64` clean |
+| Accel node | `/dev/accel/accel0`, all three NPU cores bound to `rocket` |
+| Module file | `/lib/modules/6.18.67-current-rockchip64/kernel/drivers/accel/rocket/rocket.ko` |
+| Module SHA-256 | `fe24db918f11287ddfe30d7016e33452a7efb7b8245caaa3561253a0c83b33f3` |
+| Module parameters | none |
+| NPU DT assigned rate | `200000000` |
+
+The kernel changelog includes:
+
+- `c3fe8795ecd8` — `accel/rocket: Fix drm_mm UAF on close vs in-flight job`
+- `https://cdn.kernel.org/pub/linux/kernel/v6.x/ChangeLog-6.18.67`
+
+The installed module confirms the fix is present: it exports `rocket_vm_get`
+and `rocket_vm_put`, and `rocket_postclose` uses the VM lifetime rather than
+tearing down the per-file `drm_mm`.
+
+Phase 1 correctness:
+
+- `scripts/ci_build.sh`: 5/5 CTest pass (`api`, `c-api`, `device-discovery`,
+  `rocket`; `rknpu` skipped), plus install and consumer.
+- `rocket` repeated 10 times: 10/10 pass, 36.47 s total.
+- Kernel log after the repeats: no `WARNING`, `BUG`, `drm_mm`, or
+  `rocket_postclose` messages.
+- No performance baseline was generated in Phase 1.
+
+Not rerun in Phase 1: llama.cpp, ASan/UBSan, and the performance gate.
+
+## Original 6.18.24 environment
 
 | Item | Value |
 | ---- | ----- |
@@ -32,7 +67,7 @@ A76 6-7  [########################]  2.400 GHz
 [ok] Clock configuration verified.
 ```
 
-## Correctness
+## Correctness (6.18.24)
 
 - `ctest --test-dir .ci/build -R '^rocket$'`: pass.
 - `ctest --test-dir .ci/build -R '^rocket$' --repeat until-fail:10`: 10/10 pass.
@@ -115,11 +150,13 @@ while those BOs still have allocated nodes. The later BO destructor
 Upstream fix:
 
 - `c3fe8795ecd8` — `accel/rocket: Fix drm_mm UAF on close vs in-flight job`
-- Included in Linux 7.3.8; not present in this 6.18.24 kernel.
+- Included in Linux 7.3.8 and in `6.18.67`; not present in `6.18.24`.
 - CVE-2026-143475.
 
-The warning is therefore not fixed or suppressed in userspace. The validation
-record keeps it as a kernel defect.
+`6.18.67` carries the fix (`rocket_vm_get`/`rocket_vm_put`), and Phase 1 did
+not reproduce the warning in 10 repeated Rocket tests.
+
+The warning was not a userspace defect and is not suppressed by FreeRKNPU.
 
 ### Reproduction notes
 
@@ -371,8 +408,8 @@ runner routing is confirmed.
 3. Run the CTest timeout/submission-failure coverage explicitly.
 4. If the patched comparison is pursued, run the 2^3 ablation above only after
    safe all-core runtime-resume and exact-rate verification are in place.
-5. Upgrade the kernel when a 6.18.y release contains `c3fe8795ecd8`; then rerun
-   the teardown test and confirm the warning is gone.
+5. ~~Upgrade the kernel when a 6.18.y release contains `c3fe8795ecd8`.~~
+   Verified on `6.18.67-current-rockchip64`: fix present, warning not reproduced.
 6. Verify the self-hosted runner labels before changing `runs-on`. This board
    has no visible runner registration, so the workflow still uses
    `[self-hosted, rk3588]` and routing remains unconfirmed.

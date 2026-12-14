@@ -92,14 +92,15 @@ or set affinity.
 | Board                 | Kernel                       | Driver            | Status                                      |
 | --------------------- | ---------------------------- | ----------------- | ------------------------------------------- |
 | Orange Pi 5 (RK3588S) | `6.1.99-rockchip-rk3588`     | vendor `rknpu`    | API and matmul pass                         |
-| Orange Pi 5 (RK3588S) | `6.18.24-current-rockchip64` | mainline `rocket` | API/matmul/llama pass; teardown warning     |
+| Orange Pi 5 (RK3588S) | `6.18.67-current-rockchip64` | mainline `rocket` | API/matmul pass; teardown fix present; llama pending |
 
-Stock Rocket is functional, but it currently exposes a known upstream teardown
-warning. See [Stock Rocket validation](docs/rocket-stock-validation.md).
-Stock Rocket is the official mainline target. Rocket hardware CI needs a 6.18
-runner; the stock module has no NPU clock control. An unprivileged clock check
-uses the fixed device-tree NPU rate; a root debugfs read provides the actual
-rate.
+Stock Rocket is functional. The original `6.18.24` validation exposed the
+upstream teardown warning; `6.18.67` carries the `drm_mm` lifetime fix and
+Phase 1 did not reproduce it. See
+[Stock Rocket validation](docs/rocket-stock-validation.md). Stock Rocket is the
+official mainline target. Rocket hardware CI needs a 6.18 runner; the stock
+module has no NPU clock control. An unprivileged clock check uses the fixed
+device-tree NPU rate; a root debugfs read provides the actual rate.
 
 The patched `rocket_npu_clk_hz` module is an experimental performance
 investigation, not part of the FreeRKNPU CI contract. The local 600 MHz / 1 GHz
@@ -390,9 +391,11 @@ failure.
 - [x] Reproduce the Rocket teardown warning and identify its root cause:
   upstream `drm_mm` UAF on close vs in-flight job, fixed by `c3fe8795ecd8`
   (not in `6.18.24`).
+- [x] Verify the teardown fix on `6.18.67-current-rockchip64`: fix present,
+  warning not reproduced in 10 repeated Rocket tests.
 - [ ] Audit the Rocket submission failure and teardown path before enabling
-  it. The userspace GEM/mmap/PREP/FINI audit is complete; the kernel fix is
-  pending.
+  it. The userspace GEM/mmap/PREP/FINI audit is complete; the teardown fix is
+  present, but submission-failure coverage is pending.
 - [ ] Validate userspace cache maintenance and the 64-byte line assumption,
   with a fallback when they do not apply.
 - [x] Validate realistic FP16 accuracy for prepared and unprepared weights
