@@ -75,7 +75,7 @@ workflow execution, or persistent baseline transfer; those remain external.
 ## Downstream adapter review
 
 Reviewed `ggml/src/ggml-freerknpu/ggml-freerknpu.cpp` at pinned
-`31dc77be0d26ae828dabe9ccfd29f1c2b68fbb74` (246 lines). This section is
+`c637546b4b73fd956129d9406b19bd8d93144223` (246 lines). This section is
 context for the separate MIT adapter repository; no item here blocks the
 FreeRKNPU v0.1.0 release.
 
@@ -99,7 +99,7 @@ FreeRKNPU v0.1.0 release.
   `-EIO`. That is safe but has no automatic reopen.
 
 No adapter defect was confirmed for the supported operation. The fork at
-`31dc77b` removes the cache, keeps `N` wide, resolves the static package
+`c637546` removes the cache, keeps `N` wide, resolves the static package
 dependency and requires freerknpu 0.1.0. Human sign-off remains.
 
 ## Source provenance audit
