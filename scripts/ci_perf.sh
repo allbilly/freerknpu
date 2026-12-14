@@ -45,11 +45,13 @@ bench=$build_dir/freerknpu-bench
 cache=$build_dir/CMakeCache.txt
 compiler=unknown
 shared=unknown
-openmp=unknown
 if [ -f "$cache" ]; then
     compiler=$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$cache")
     shared=$(sed -n 's/^BUILD_SHARED_LIBS:[^=]*=//p' "$cache")
-    openmp=$(sed -n 's/^FREERKNPU_OPENMP:[^=]*=//p' "$cache")
+fi
+openmp=OFF
+if ldd "$bench" 2>/dev/null | grep -qE 'libgomp|libomp' || nm "$bench" 2>/dev/null | grep -q 'GOMP_'; then
+    openmp=ON
 fi
 
 log=$build_dir/bench-$driver.log
@@ -95,13 +97,39 @@ perf_rows() {
     ' "$@"
 }
 
+baseline_field() { # header name
+    printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"
+}
+
+check_metadata() { # name baseline current
+    local name=$1 baseline_value=$2 current_value=$3
+    if [ -z "$baseline_value" ]; then
+        note "  [!] baseline has no $name; rerun with --save-baseline"
+        return 1
+    fi
+    if [ "$baseline_value" != "$current_value" ]; then
+        note "  [!] baseline $name=$baseline_value, current $current_value; rerun with --save-baseline"
+        return 1
+    fi
+}
+
 perf_gate() { # rows baseline driver
     local rows_file=$1 baseline_file=$2 drv=$3
     [ -f "$baseline_file" ] || { note "  [!] no baseline: $baseline_file (run with --save-baseline to create one)"; return 1; }
-    head -1 "$baseline_file" | grep -q "^# freerknpu-perf 2 $drv " \
+    local header
+    header=$(head -1 "$baseline_file")
+    printf '%s\n' "$header" | grep -q "^# freerknpu-perf 2 $drv " \
         || { note "  [!] baseline format changed: rerun with --save-baseline"; return 1; }
-    head -1 "$baseline_file" | grep -q 'clocks=bypassed' \
-        && { note "  [!] baseline was recorded with clock verification bypassed"; return 1; }
+    [ "$(baseline_field "$header" clocks)" = verified ] \
+        || { note "  [!] baseline clocks are not verified: rerun with --save-baseline"; return 1; }
+    check_metadata kernel "$(baseline_field "$header" kernel)" "$(uname -r)" || return 1
+    check_metadata compiler "$(baseline_field "$header" compiler)" "$compiler" || return 1
+    check_metadata shared "$(baseline_field "$header" shared)" "$shared" || return 1
+    check_metadata openmp "$(baseline_field "$header" openmp)" "$openmp" || return 1
+    # The NPU can drop to 800 MHz under thermal load; the measured cost is
+    # under 1%, so the latency tolerance covers it. Keep npu_hz for diagnostics.
+    check_metadata cpu_khz "$(baseline_field "$header" cpu_khz)" "$cpu_khz" || return 1
+    check_metadata affinity "$(baseline_field "$header" affinity)" "$affinity" || return 1
     awk -v tol="$tolerance" '
         NR == FNR { if ($1 !~ /^#/) base[$1" "$2" "$3" "$4] = $5; next }
         { key = $1" "$2" "$3" "$4
@@ -148,11 +176,12 @@ printf '  %-24s %4s %5s %5s %9s %8s\n' "mode" "M" "N" "K" "us" "GFLOPS"
 awk '$1 !~ /^#/ && NF >= 5 { printf "  %-24s %4s %5s %5s %9s %8.1f\n", $1, $2, $3, $4, $5, 2 * $2 * $3 * $4 / $5 / 1e3 }' "$rows"
 note ""
 
+npu_hz=$(cat /sys/class/devfreq/fdab0000.npu/cur_freq 2>/dev/null || true)
+cpu_khz=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq 2>/dev/null || true)
+if command -v taskset > /dev/null; then affinity=4-7; else affinity=none; fi
+
 if [ "$save" = 1 ]; then
     mkdir -p "$(dirname "$baseline")" || exit 1
-    npu_hz=$(cat /sys/class/devfreq/fdab0000.npu/cur_freq 2>/dev/null || true)
-    cpu_khz=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq 2>/dev/null || true)
-    if command -v taskset > /dev/null; then affinity=4-7; else affinity=none; fi
     commit=$(git rev-parse --short HEAD 2>/dev/null || echo no-commit)
     if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
         commit=$commit-dirty
