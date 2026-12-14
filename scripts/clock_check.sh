@@ -43,7 +43,13 @@ rc=0
 mainline=0
 rocket_control=none
 npu_cur=
+npu_source=actual
 dmc_cur=
+dt_npu_rate=${sys:-}/proc/device-tree/npu@fdab0000/assigned-clock-rates
+
+npu_dt_hz() {
+    od -An -tu4 --endian=big "$dt_npu_rate" 2>/dev/null | tr -d ' \n'
+}
 
 npu_actual_hz() {
     local summary=$debugfs/clk/clk_summary rate=
@@ -93,8 +99,23 @@ fi
 if [ "$mainline" = 1 ]; then
     npu_actual=$(npu_actual_hz)
     if [[ ! $npu_actual =~ ^[1-9][0-9]*$ ]]; then
-        echo "[!] actual NPU clock unavailable; run as root with debugfs mounted ($debugfs/clk)"
-        rc=1
+        if [ "$rocket_control" = none ]; then
+            # Stock Rocket has no NPU clock control, so the rate cannot move
+            # from the device-tree assignment. Reading it back needs root;
+            # accept the fixed DT rate for unprivileged CI and label it as such.
+            dt_hz=$(npu_dt_hz)
+            if [[ $dt_hz =~ ^[1-9][0-9]*$ ]]; then
+                echo "  [i] debugfs NPU rate unreadable unprivileged; stock Rocket fixed by DT at ${dt_hz} Hz"
+                npu_actual=$dt_hz
+                npu_source=dt
+            else
+                echo "[!] actual NPU clock unavailable and no DT assigned rate; run as root with debugfs mounted ($debugfs/clk)"
+                rc=1
+            fi
+        else
+            echo "[!] actual NPU clock unavailable; patched Rocket requires root/debugfs ($debugfs/clk)"
+            rc=1
+        fi
     fi
     if [ "$rocket_control" = param ]; then
         npu_hz=$(cat "$rocket_param" 2>/dev/null)
@@ -177,7 +198,8 @@ p6_gov=$(cat "$cpu/cpufreq/policy6/scaling_governor")
 
 [ "$(grep -l '^1$' "$cpu"/cpu{0..7}/cpuidle/state1/disable | wc -l)" = 8 ] || { echo "[!] cpuidle"; rc=1; }
 
-awk -v npu="$npu_cur" -v npu_mainline="$mainline" -v gpu="$gpu_cur" -v dmc="$dmc_cur" \
+awk -v npu="$npu_cur" -v npu_mainline="$mainline" -v npu_source="$npu_source" \
+    -v gpu="$gpu_cur" -v dmc="$dmc_cur" \
     -v p0="$p0_cur" -v p4="$p4_cur" -v p6="$p6_cur" '
 function bar(v, scale,    n, s) {
     n = int(v / scale + 0.5)
@@ -191,7 +213,8 @@ BEGIN {
     if (npu == "")
         printf "  %-8s %s %s\n", "NPU", bar(0, 1e8), "     n/a"
     else
-        printf "  %-8s %s %s%s\n", "NPU", bar(npu, 1e8), ghz(npu), npu_mainline ? " (actual)" : ""
+        printf "  %-8s %s %s%s\n", "NPU", bar(npu, 1e8), ghz(npu), \
+            npu_mainline ? (npu_source == "dt" ? " (fixed, DT)" : " (actual)") : ""
     printf "  %-8s %s %s\n", "GPU", bar(gpu, 1e8), ghz(gpu)
     printf "  %-8s %s %s\n", "DMC", bar(dmc, 1e8), ghz(dmc)
     printf "  %-8s %s %6.3f GHz\n", "A55 0-3", bar(p0, 1e5), p0 / 1e6
@@ -201,6 +224,8 @@ BEGIN {
 if [ "$mainline" = 1 ]; then
     if [ "$rocket_control" = param ]; then
         echo "  [i] mainline rocket: actual NPU clock=${npu_actual:-unavailable}, requested=$(cat "$rocket_param" 2>/dev/null)"
+    elif [ "$npu_source" = dt ]; then
+        echo "  [i] stock rocket: no NPU clock control; fixed DT rate ${npu_actual} Hz, debugfs actual needs root"
     else
         echo "  [i] stock rocket: no NPU clock control; actual rate read from debugfs"
     fi

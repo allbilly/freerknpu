@@ -97,8 +97,9 @@ or set affinity.
 Stock Rocket is functional, but it currently exposes a known upstream teardown
 warning. See [Stock Rocket validation](docs/rocket-stock-validation.md).
 Stock Rocket is the official mainline target. Rocket hardware CI needs a 6.18
-runner; the stock module has no NPU clock control, so the actual NPU rate is
-read from debugfs by a root clock check.
+runner; the stock module has no NPU clock control. An unprivileged clock check
+uses the fixed device-tree NPU rate; a root debugfs read provides the actual
+rate.
 
 The patched `rocket_npu_clk_hz` module is an experimental performance
 investigation, not part of the FreeRKNPU CI contract. The local 600 MHz / 1 GHz
@@ -132,13 +133,16 @@ scripts/ci_hardware.sh --driver rknpu --save-baseline   # first run only
   can still lower the NPU clock.
 - The sweep and performance gate stop when the clock check fails. Correctness
   and llama.cpp integration do not require pinned clocks.
-- The manual GitHub workflow runs build and correctness, then llama.cpp, then
-  the clock-checked performance gate, then sanitized correctness. It does not
+- The manual GitHub workflow starts from a clean release build, runs build and
+  correctness, then llama.cpp, then the clock-checked performance gate, then
+  sanitized correctness. Correctness or llama.cpp failure skips the performance
+  gate; a new baseline is accepted only after sanitizer success. It does not
   run repository code through sudo.
 - Mainline Rocket has no NPU devfreq. Stock Rocket is supported and keeps its
-  device-tree rate; reading that actual rate requires root and debugfs. The
-  patched `rocket_npu_clk_hz` module remains experimental performance work, not
-  a stock-validation or CI requirement. See
+  device-tree rate; an unprivileged check verifies CPU/GPU and records the
+  fixed DT NPU rate, while a root check reads the actual rate. The patched
+  `rocket_npu_clk_hz` module remains experimental performance work, not a
+  stock-validation or CI requirement. See
   [Stock Rocket validation](docs/rocket-stock-validation.md) for the
   power-domain and voltage caveats.
 

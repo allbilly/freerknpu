@@ -45,9 +45,19 @@ bench=$build_dir/freerknpu-bench
 cache=$build_dir/CMakeCache.txt
 compiler=unknown
 shared=unknown
+build_type=
+cxx_flags=
 if [ -f "$cache" ]; then
     compiler=$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$cache")
     shared=$(sed -n 's/^BUILD_SHARED_LIBS:[^=]*=//p' "$cache")
+    build_type=$(sed -n 's/^CMAKE_BUILD_TYPE:[^=]*=//p' "$cache")
+    cxx_flags=$(sed -n 's/^CMAKE_CXX_FLAGS:[^=]*=//p' "$cache")
+fi
+if [ -n "$build_type" ] && [ "$build_type" != Release ]; then
+    die "refusing performance run from $build_type build; reconfigure a Release build"
+fi
+if printf '%s\n' "$cxx_flags" | grep -q -- '-fsanitize'; then
+    die "refusing performance run from a sanitizer build; use a separate Release build"
 fi
 openmp=OFF
 if ldd "$bench" 2>/dev/null | grep -qE 'libgomp|libomp' || nm "$bench" 2>/dev/null | grep -q 'GOMP_'; then
@@ -61,10 +71,14 @@ baseline="$PWD/.ci/perf-baseline-$driver.tsv"
 step "clocks"
 scripts/clock_check.sh || exit 1
 
+dt_npu_hz() {
+    od -An -tu4 --endian=big /proc/device-tree/npu@fdab0000/assigned-clock-rates 2>/dev/null | tr -d ' \n'
+}
+
 npu_clock_status() {
     local devfreq=/sys/class/devfreq/fdab0000.npu
     local param=/sys/module/rocket/parameters/rocket_npu_clk_hz
-    local summary=/sys/kernel/debug/clk/clk_summary rate=
+    local summary=/sys/kernel/debug/clk/clk_summary rate= dt=
     if [ -r "$devfreq/cur_freq" ]; then
         printf '  %-8s cur=%s max=%s\n' NPU "$(cat "$devfreq/cur_freq")" "$(cat "$devfreq/max_freq" 2>/dev/null)"
     elif [ -r "$summary" ]; then
@@ -81,7 +95,8 @@ npu_clock_status() {
     elif [ -r "$param" ]; then
         printf '  %-8s requested=%s (rocket_npu_clk_hz)\n' NPU "$(cat "$param")"
     else
-        printf '  %-8s unavailable\n' NPU
+        dt=$(dt_npu_hz)
+        printf '  %-8s fixed-dt=%s (actual needs root)\n' NPU "${dt:-unavailable}"
     fi
 }
 
@@ -209,7 +224,8 @@ npu_hz=$(cat /sys/class/devfreq/fdab0000.npu/cur_freq 2>/dev/null ||
                  }
              }
          ' /sys/kernel/debug/clk/clk_summary 2>/dev/null ||
-         cat /sys/module/rocket/parameters/rocket_npu_clk_hz 2>/dev/null || true)
+         cat /sys/module/rocket/parameters/rocket_npu_clk_hz 2>/dev/null ||
+         dt_npu_hz || true)
 cpu_khz=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq 2>/dev/null || true)
 board=$(tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -m1 '^rockchip,rk3588' || true)
 [ -n "$board" ] || board=unknown

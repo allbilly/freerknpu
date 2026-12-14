@@ -149,8 +149,9 @@ the upstream kernel race above.
 `~/prepare_clocks_rk3588.sh` now identifies Rocket through the bound platform
 driver, not through `rocket_npu_clk_hz`:
 
-- stock Rocket: no NPU control; leave the rate unchanged and read the actual
-  rate from debugfs;
+- stock Rocket: no NPU control; leave the rate unchanged. An unprivileged
+  check uses the fixed device-tree rate and labels it as DT-fixed; a root check
+  reads the actual rate from debugfs;
 - patched Rocket: hold the three NPU cores active and check both the requested
   parameter and the actual rate;
 - vendor rknpu: pin through the NPU devfreq node;
@@ -242,15 +243,31 @@ upstream DVFS series or an equivalent safe implementation.
 
 1 GHz is excluded until voltage-failure handling and suspend ordering are fixed.
 
+## Hardware CI ordering
+
+The hardware workflow now:
+
+1. removes `.ci/build` and does a clean Release correctness build;
+2. runs llama.cpp only after correctness passes;
+3. runs the performance gate only if correctness and llama.cpp succeed;
+4. runs sanitized correctness independently even after earlier failures;
+5. accepts a persistent baseline only after sanitized correctness succeeds.
+
+The unprivileged Rocket clock check uses the fixed DT NPU rate and clearly
+labels it as DT-fixed. A root check remains the way to read the actual rate.
+
 ## Remaining work
 
 1. ~~Run `sudo scripts/clock_pin.sh` and read the actual NPU rate.~~ Verified:
    NPU 0.200 GHz, CPU 1.8/2.4 GHz, GPU 1.0 GHz.
-2. Record a hardware CI baseline; the current pinned benchmark snapshot is
-   recorded above, but `ci_hardware.sh` still needs a privileged clock check
-   when run as an unprivileged user.
+2. Run the consolidated hardware workflow for the accepted baseline. A local
+   candidate baseline was recorded, but the persistent baseline must now come
+   from the workflow after sanitizer success.
 3. Run the CTest timeout/submission-failure coverage explicitly.
 4. If the patched comparison is pursued, run the 2^3 ablation above only after
    safe all-core runtime-resume and exact-rate verification are in place.
 5. Upgrade the kernel when a 6.18.y release contains `c3fe8795ecd8`; then rerun
    the teardown test and confirm the warning is gone.
+6. Verify the self-hosted runner labels before changing `runs-on`. This board
+   has no visible runner registration, so the workflow still uses
+   `[self-hosted, rk3588]` and routing remains unconfirmed.

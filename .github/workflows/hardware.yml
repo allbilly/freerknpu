@@ -30,7 +30,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Build and correctness
-        run: bash scripts/ci_build.sh
+        run: |
+          rm -rf .ci/build
+          bash scripts/ci_build.sh
       # Same key and path for both drivers, so rknpu and rocket reuse one file.
       - name: Cache F16 llama.cpp model
         uses: actions/cache@v4
@@ -61,17 +63,11 @@ jobs:
             cp "$state" ".ci/perf-baseline-${{ inputs.driver }}.tsv"
           fi
       - name: Performance gate
-        if: always()
         run: |
           mkdir -p .ci
           set -o pipefail
           bash scripts/ci_perf.sh --build-dir .ci/build --driver "${{ inputs.driver }}" \
             ${{ inputs.save_baseline && '--save-baseline' || '' }} 2>&1 | tee .ci/perf-step.log
-      - name: Save perf baseline
-        if: ${{ success() && inputs.save_baseline }}
-        run: |
-          mkdir -p "$HOME/.local/state/freerknpu"
-          cp ".ci/perf-baseline-${{ inputs.driver }}.tsv" "$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
       - name: Collect diagnostics
         if: always()
         run: |
@@ -104,6 +100,7 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           set -euo pipefail
+          rm -rf .ci/build
           mkdir -p .ci
           {
             cmake -S . -B .ci/build -DCMAKE_BUILD_TYPE=Debug \
@@ -113,6 +110,11 @@ jobs:
               -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" || exit 1
             bash scripts/ci_build.sh
           } 2>&1 | tee .ci/sanitize-step.log
+      - name: Save perf baseline
+        if: ${{ success() && inputs.save_baseline }}
+        run: |
+          mkdir -p "$HOME/.local/state/freerknpu"
+          cp ".ci/perf-baseline-${{ inputs.driver }}.tsv" "$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
       - name: Collect sanitizer diagnostics
         if: always()
         run: |
