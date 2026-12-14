@@ -1,7 +1,7 @@
 name: hardware
 
-# Self-hosted RK3588 runner with NPU access. Pins the clocks when needed,
-# which needs passwordless sudo for scripts/clock_pin.sh.
+# Self-hosted RK3588 runner with NPU access. Clocks must be pinned on the
+# runner before dispatch; this workflow never runs repository code as root.
 
 permissions:
   contents: read
@@ -28,8 +28,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Pin clocks if needed
-        run: scripts/clock_check.sh || sudo -n scripts/clock_pin.sh
+      - name: Verify clocks
+        run: |
+          if ! scripts/clock_check.sh; then
+            echo "::error::Clocks are not pinned. Run 'sudo scripts/clock_pin.sh' on the runner before dispatching."
+            exit 1
+          fi
       - name: Restore perf baseline
         run: |
           mkdir -p .ci

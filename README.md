@@ -117,8 +117,9 @@ scripts/ci_hardware.sh --driver rknpu --save-baseline   # first run only
 - `clock_restore.sh` restores the board's driver defaults. Thermal throttling
   can still lower the NPU clock.
 - The hardware and sweep scripts stop when the clock check fails.
-- The manual GitHub workflow runs `clock_pin.sh`, so its runner needs
-  passwordless sudo.
+- The manual GitHub workflow verifies the clocks and stops if they are not
+  pinned. Pin them on the runner before dispatch; the workflow does not run
+  repository code through sudo.
 
 Orange Pi 5 (RK3588S), vendor `rknpu`, `6.1.99-rockchip-rk3588`, clocks pinned, one run,
 fastest of three. `--weight-mode prepared`, so preparation is outside the timed call:
