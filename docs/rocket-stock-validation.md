@@ -38,6 +38,23 @@ Phase 1 correctness:
   `rocket_postclose`, or timeout messages.
 - No performance baseline was generated in Phase 1.
 
+## Release packaging validation
+
+At `7af7258`:
+
+- CMake package version `0.1.0` with `ExactVersion` compatibility.
+- Shared library `SOVERSION 0`, producing:
+  `libfreerknpu.so`, `libfreerknpu.so.0`, `libfreerknpu.so.0.1.0`.
+- Shared and static builds, CTest, install, and the versioned external
+  consumer (`find_package(freerknpu 0.1.0 CONFIG REQUIRED)`) pass.
+- Installed licenses:
+  `LICENSE` and `LICENSES/rk3588-matmul-bench-ISC.txt`.
+- Pinned llama.cpp gate now requires at least the expected 9 `MUL_MAT` cases;
+  the current run passes 9/9.
+
+The source/provenance and license audit is still a human release task, but the
+applicable notices are now included in the install tree.
+
 ## GitHub Actions operational evidence
 
 Checked at HEAD `2214a7c`:
@@ -322,13 +339,14 @@ dispatch.
 
 | Step | Owner | Status |
 | ---- | ----- | ------ |
-| Infrastructure fixes | Both | complete through `2214a7c` |
+| Infrastructure fixes | Both | complete through `7af7258` |
+| Release packaging | Both | version, SOVERSION, licenses and versioned consumer pass |
 | Stock Rocket local correctness on `6.18.67` | Rocket | PASS; 10/10 Rocket, sanitizer and llama.cpp pass |
 | Stock Rocket performance on `6.18.67` | Rocket | PASS; new v4 baseline persisted for `orangepi` |
 | GitHub Actions Rocket hardware CI | Rocket | 0 runs; runner routing and dispatch auth pending |
-| Update shared validation document | Both | 6.18.24 results removed; 6.18.67 validation recorded |
-| Commit documentation | Both | local `2214a7c`; this GitHub evidence update pending |
-| Push to `main` | Both | complete through `2214a7c`; local evidence update pending credentials |
+| Update shared validation document | Both | release packaging and 6.18.67 validation recorded |
+| Commit documentation | Both | local `7af7258`; this packaging update pending |
+| Push to `main` | Both | complete through `4b0e2ec`; local packaging update pending credentials |
 | Pull updated `main` | RKNPU | complete |
 | Vendor hardware CI | RKNPU | PASS (`2699d01`) |
 | Record vendor validation results | RKNPU | complete |
