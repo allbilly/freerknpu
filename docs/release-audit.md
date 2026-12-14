@@ -27,7 +27,7 @@ See [board and runner evidence](rocket-stock-validation.md) for the handoff.
 | G04 | CONFIRMED | Optional RKNN sweep requires operator-supplied SDK and runtime versions; SDK unavailable locally. |
 | G08–G10 | CONFIRMED | Log median and spread, reject repeat overflow and conflicting sweep options. Minimum remains the gate. |
 | H01 | DEFERRED | File-level lineage and the clock-script license question are checked below. Human sign-off remains required. |
-| J02 | DEFERRED | Source review of the 313-line adapter is below. Two stale claims to fix in the fork; human sign-off remains required. |
+| J02 | DEFERRED | Source review of the 313-line adapter is below. The two stale claims are corrected in the local fork working tree; committing and pinning them, plus human sign-off, remain required. |
 | I01, I02, I04–I06 | CONFIRMED | Updated validation notes, README, contributor guide, clock comments, checkout assignment and C formatting. |
 | I03, J01 | DEFERRED | No v0.1.0 tag until release validation and human review. |
 | I07 | DEFERRED | Repository description and topics empty; no admin access. |
@@ -97,11 +97,11 @@ Reviewed `ggml/src/ggml-freerknpu/ggml-freerknpu.cpp` at pinned
 - Any nonzero runtime result fails the graph, including the retired-device
   `-EIO`. That is safe but has no automatic reopen.
 
-No adapter defect was confirmed for the supported operation. Two stale claims
-in the fork docs should be corrected before the RFC: `FREERKNPU_TRACE` is
-documented but no longer exists in the runtime, and the Rocket path is listed
-as untested although 9/9 `MUL_MAT` and F16 inference now pass on
-`6.18.67-current-rockchip64`.
+No adapter defect was confirmed for the supported operation. The local fork
+working tree removes the stale `FREERKNPU_TRACE` claim, records the stock
+Rocket pass on `6.18.67-current-rockchip64`, and documents the immutable-weight
+cache assumption. Committing and pinning those documentation changes, plus
+human sign-off, remain.
 
 ## License and provenance evidence
 
