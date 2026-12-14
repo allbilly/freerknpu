@@ -176,7 +176,7 @@ def style_roofline(ax, x_lo, x_hi, y_lo, y_hi, clocks, legend_size):
         0.01,
         0.01,
         "Arithmetic intensity uses logical tensor bytes.\n"
-        "The empirical line connects best-observed points; segments are interpolated. The diamond marks the ridge.\n"
+        "The empirical line connects the fastest prepared point per M; segments are interpolated. The diamond marks the ridge.\n"
         "RKNN timing is the runtime call only; FreeRKNPU includes packing and output.\n"
         f"Not validated ceilings. Clocks: {clock_label(clocks)}.",
         fontsize=8,
@@ -195,7 +195,7 @@ def plot_intensity(rows, output, clocks):
         color, linestyle = backend_style(backend, driver)
         name = backend_name(backend)
         x_lo, x_hi = x_axis_limits(scatter_points)
-        envelope = upper_envelope(points)
+        envelope = upper_envelope(scatter_points)
         compute = max(achieved_gflops(point) for point in envelope)
         y_lo, y_hi = y_axis_limits(scatter_points, compute)
 
@@ -253,7 +253,7 @@ def plot_comparison(rows, output, clocks):
 
     groups_points = {key: intensity_points(group) for key, group in groups.items()}
     all_scatter = [point for points in groups_points.values() for point in best_per_m(points)]
-    envelopes = {key: upper_envelope(points) for key, points in groups_points.items()}
+    envelopes = {key: upper_envelope(best_per_m(points)) for key, points in groups_points.items()}
     computes = [max(achieved_gflops(point) for point in envelope) for envelope in envelopes.values()]
     x_lo, x_hi = x_axis_limits(all_scatter)
     y_lo, y_hi = y_axis_limits(all_scatter, max(computes))

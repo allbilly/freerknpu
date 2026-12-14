@@ -206,8 +206,8 @@ It also writes `roofline_<driver>.png` and, for multiple backends,
 `roofline_compare.png`. FreeRKNPU is green with solid lines; RKNN is red with
 dashed lines; squares are `prepared` and circles are `unprepared`. Intensity
 uses logical tensor bytes: `2*M*K` input, `2*N*K` weights and `4*M*N` output,
-so actual DRAM traffic differs. Each empirical line connects the best-observed
-prepared envelope points from the full sweep and the focused ridge grids;
+so actual DRAM traffic differs. Each empirical line connects the fastest
+prepared point for each M from the full sweep and the focused ridge grids;
 segments between samples are linear interpolation, not measured plateaus. A
 diamond marks the measured maximum where the envelope reaches its ridge, and
 the line stops there. Values are the best observed across runs. The thin
