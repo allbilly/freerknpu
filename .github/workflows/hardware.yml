@@ -33,6 +33,13 @@ jobs:
         run: |
           rm -rf .ci/build
           bash scripts/ci_build.sh
+      - name: Verify selected driver correctness
+        run: |
+          if ! grep -qE "Test #[0-9]+: ${{ inputs.driver }} .*Passed" .ci/build/test.log; then
+            echo "::error::selected driver ${{ inputs.driver }} did not pass CTest"
+            grep -E "Test #.*: ${{ inputs.driver }}" .ci/build/test.log || true
+            exit 1
+          fi
       # Same key and path for both drivers, so rknpu and rocket reuse one file.
       - name: Cache F16 llama.cpp model
         uses: actions/cache@v4
