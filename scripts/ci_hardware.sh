@@ -3,7 +3,8 @@
 #
 # Usage: scripts/ci_hardware.sh [--driver auto|rknpu|rocket] [--save-baseline]
 #
-# Without --driver, auto tries each driver in order: rknpu, then rocket.
+# Without --driver, auto selects the first driver whose CTest case passed:
+# rknpu, then rocket.
 #
 # Exit codes: 0 passed, 1 failed, 77 hardware or driver unavailable.
 set -uo pipefail

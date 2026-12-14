@@ -34,15 +34,19 @@ build/test-matmul rknpu
 # Exit 0: the device passed.
 # Exit 77: the driver was unavailable.
 
-# Benchmark
+# Benchmark: selects the driver whose test passed
 sudo scripts/clock_pin.sh
-scripts/ci_hardware.sh --driver rknpu
-# Use --save-baseline only for the first run or an intentional baseline update.
+scripts/ci_hardware.sh
+# --save-baseline: first run or an intentional baseline update only.
 ```
 
 Orange Pi 5 (RK3588S), vendor `rknpu`, kernel `6.1.99-rockchip-rk3588`, clocks
 pinned with `scripts/clock_pin.sh`. `--weight-mode prepared` keeps preparation
 outside the timed call. Each row is the fastest of three runs.
+
+Without `--driver`, the benchmark selects the driver whose correctness test
+passed. Pass `--driver rknpu` or `--driver rocket` to pin one, for example to
+compare a specific driver's baseline.
 
 | Shape      | M   | N    | K    | us/call | GFLOPS |
 | ---------- | --- | ---- | ---- | ------- | ------ |
