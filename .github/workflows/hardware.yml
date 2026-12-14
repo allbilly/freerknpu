@@ -68,7 +68,7 @@ jobs:
             | sha256sum -c -
       - name: scripts/ci_llamacpp.sh
         run: |
-          bash scripts/ci_llamacpp.sh --driver "${{ inputs.driver }}" \
+          bash scripts/ci_llamacpp.sh --skip-build --driver "${{ inputs.driver }}" \
             --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-f16.gguf"
       - name: Sanitized correctness
         env:

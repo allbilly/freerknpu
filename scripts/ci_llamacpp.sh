@@ -2,11 +2,12 @@
 # Build a pinned allbilly/llama.cpp fork against the current FreeRKNPU install
 # and run the downstream FreeRKNPU smoke tests.
 #
-# Usage: scripts/ci_llamacpp.sh [--driver rknpu|rocket] [--model PATH] [--llama-dir PATH] [--build-only]
+# Usage: scripts/ci_llamacpp.sh [--driver rknpu|rocket] [--model PATH] [--llama-dir PATH] [--build-only] [--skip-build]
 #   --driver rknpu|rocket  driver for test-backend-ops and the model run
 #   --model PATH           F16 GGUF for the inference smoke (required unless --build-only)
 #   --llama-dir PATH       existing llama.cpp checkout at the pinned commit
 #   --build-only           compile the fork and test-backend-ops; run no hardware test
+#   --skip-build           use the existing FreeRKNPU install; skip its build and tests
 #
 # The llama.cpp commit is pinned below. The backend supports F16 weights only;
 # Q8_0 models do not offload to the NPU.
@@ -28,6 +29,7 @@ driver=rknpu
 model=
 llama_dir=
 build_only=0
+skip_build=0
 
 note() { printf '%s\n' "$*"; }
 die() { printf '[!] %s\n' "$*" >&2; exit 1; }
@@ -39,7 +41,8 @@ while [ $# -gt 0 ]; do
         --model) model=${2:?}; shift 2 ;;
         --llama-dir) llama_dir=${2:?}; shift 2 ;;
         --build-only) build_only=1; shift ;;
-        *) die "expected --driver, --model, --llama-dir or --build-only" ;;
+        --skip-build) skip_build=1; shift ;;
+        *) die "expected --driver, --model, --llama-dir, --build-only or --skip-build" ;;
     esac
 done
 
@@ -51,23 +54,32 @@ if [ "$build_only" = 0 ]; then
     [ -n "$model" ] || die "pass --model PATH for an F16 GGUF, or --build-only"
     [ -f "$model" ] || die "missing model: $model"
 fi
+if [ "$skip_build" = 1 ] && [ "$build_only" = 1 ]; then
+    die "--skip-build cannot be combined with --build-only"
+fi
 
 mkdir -p .ci || exit 1
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}
 
 step "FreeRKNPU build"
-scripts/ci_build.sh || exit 1
+if [ "$skip_build" = 1 ]; then
+    [ -e "$prefix/lib/libfreerknpu.so" ] || [ -e "$prefix/lib/libfreerknpu.a" ] \
+        || die "missing FreeRKNPU install: $prefix (run scripts/ci_build.sh first)"
+    note "  [ok] using existing install"
+else
+    scripts/ci_build.sh || exit 1
 
-if [ "$build_only" = 0 ]; then
-    step "driver check ($driver)"
-    driver_log=.ci/llama-driver-$driver.log
-    .ci/build/test-matmul "$driver" > "$driver_log" 2>&1
-    rc=$?
-    case $rc in
-        0) note "  [ok] $driver: passed" ;;
-        77) note "  [?] $driver: unavailable (exit 77), not verified"; exit 77 ;;
-        *) note "  [!] $driver: failed (exit $rc), see $driver_log"; exit 1 ;;
-    esac
+    if [ "$build_only" = 0 ]; then
+        step "driver check ($driver)"
+        driver_log=.ci/llama-driver-$driver.log
+        .ci/build/test-matmul "$driver" > "$driver_log" 2>&1
+        rc=$?
+        case $rc in
+            0) note "  [ok] $driver: passed" ;;
+            77) note "  [?] $driver: unavailable (exit 77), not verified"; exit 77 ;;
+            *) note "  [!] $driver: failed (exit $rc), see $driver_log"; exit 1 ;;
+        esac
+    fi
 fi
 
 step "llama.cpp $llama_commit"
