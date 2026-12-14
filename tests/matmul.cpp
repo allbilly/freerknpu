@@ -140,6 +140,89 @@ static bool accuracy(freerknpu_device *dev, Shape shape, std::mt19937 &rng) {
     return check("prepared");
 }
 
+static float half_to_float(uint16_t h) {
+    const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1f;
+    uint32_t mant = h & 0x3ff;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant != 0) {
+            int shift = 0;
+            while (!(mant & 0x400)) {
+                mant <<= 1;
+                ++shift;
+            }
+            mant &= 0x3ff;
+            bits = sign | uint32_t(112 - shift) << 23 | (mant << 13);
+        } else {
+            bits = sign;
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112) << 23) | (mant << 13);
+    }
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static uint16_t random_half(std::mt19937 &rng) {
+    const uint16_t sign = (rng() & 1) ? 0x8000 : 0;
+    const uint16_t exp = uint16_t(5 + rng() % 11);
+    const uint16_t mant = uint16_t(rng() & 0x3ff);
+    return sign | (exp << 10) | mant;
+}
+
+static bool realistic_accuracy(freerknpu_device *dev, Shape shape, std::mt19937 &rng) {
+    const uint32_t m = shape.m, n = shape.n, k = shape.k;
+    std::vector<uint16_t> a(m * k), w(n * k);
+    std::vector<float> cpu_a(a.size()), cpu_w(w.size()), out(m * n, NAN);
+    for (size_t i = 0; i < a.size(); ++i) {
+        a[i] = random_half(rng);
+        cpu_a[i] = half_to_float(a[i]);
+    }
+    for (size_t i = 0; i < w.size(); ++i) {
+        w[i] = random_half(rng);
+        cpu_w[i] = half_to_float(w[i]);
+    }
+    int rc = freerknpu_matmul(dev, m, n, k, a.data(), w.data(), out.data());
+    if (rc) {
+        std::fprintf(stderr, "realistic M=%u N=%u K=%u returned %d\n", m, n, k, rc);
+        return false;
+    }
+    double ref_sq = 0, err_sq = 0, max_abs = 0;
+    uint32_t nonfinite = 0;
+    for (uint32_t i = 0; i < m; ++i) {
+        for (uint32_t j = 0; j < n; ++j) {
+            double expected = 0;
+            for (uint32_t p = 0; p < k; ++p)
+                expected += double(cpu_a[i * k + p]) * double(cpu_w[j * k + p]);
+            const float got = out[i * n + j];
+            if (!std::isfinite(got)) {
+                ++nonfinite;
+                continue;
+            }
+            const double err = double(got) - expected;
+            ref_sq += expected * expected;
+            err_sq += err * err;
+            max_abs = std::max(max_abs, std::fabs(err));
+        }
+    }
+    const double rel_l2 = ref_sq > 0 ? std::sqrt(err_sq / ref_sq) : 0;
+    std::printf("realistic M=%u N=%u K=%u rel_l2=%.3e max_abs=%.3e nonfinite=%u\n", m, n, k, rel_l2, max_abs,
+                nonfinite);
+    // Vendor driver measures rel_l2 ~8e-8 and max_abs ~6e-6; keep room for
+    // different FP32 accumulation orders.
+    if (nonfinite || rel_l2 > 1e-5 || max_abs > 1e-4) {
+        std::fprintf(stderr,
+                     "realistic accuracy failed: M=%u N=%u K=%u rel_l2=%.3e max_abs=%.3e nonfinite=%u\n", m,
+                     n, k, rel_l2, max_abs, nonfinite);
+        return false;
+    }
+    return true;
+}
+
 static bool precision(freerknpu_device *dev) {
     uint16_t a[64]{}, w[32 * 64]{};
     float out[32]{};
@@ -246,6 +329,12 @@ int main(int argc, char **argv) {
         if (!ok)
             break;
         ok = accuracy(dev, shape, rng);
+    }
+    const Shape realistic[] = {{1, 1536, 576}, {113, 1536, 576}, {512, 576, 576}};
+    for (Shape shape : realistic) {
+        if (!ok)
+            break;
+        ok = realistic_accuracy(dev, shape, rng);
     }
     if (ok) {
         freerknpu_device *other = nullptr;

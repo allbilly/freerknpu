@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(freerknpu VERSION 0.1.0 LANGUAGES CXX)
+project(freerknpu VERSION 0.1.0 LANGUAGES C CXX)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 include(CTest)
@@ -37,6 +37,10 @@ if(BUILD_TESTING)
     target_compile_features(test-api PRIVATE cxx_std_17)
     target_link_libraries(test-api PRIVATE freerknpu)
     add_test(NAME api COMMAND test-api)
+
+    add_executable(test-c-api tests/c_api.c)
+    target_link_libraries(test-c-api PRIVATE freerknpu)
+    add_test(NAME c-api COMMAND test-c-api)
 
     add_executable(test-matmul tests/matmul.cpp)
     target_compile_features(test-matmul PRIVATE cxx_std_17)
