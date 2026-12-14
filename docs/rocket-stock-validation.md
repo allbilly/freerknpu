@@ -256,6 +256,75 @@ The hardware workflow now:
 The unprivileged Rocket clock check uses the fixed DT NPU rate and clearly
 labels it as DT-fixed. A root check remains the way to read the actual rate.
 
+## Infrastructure fixes in 1bbb686
+
+- Hardware validation starts from a clean Release `.ci/build`; the sanitizer
+  step uses a clean `.ci/build` of its own, so cached Debug/sanitizer settings
+  cannot leak into a later benchmark.
+- `ci_perf.sh` refuses non-Release or sanitizer build directories before
+  collecting performance data.
+- The performance gate runs only after release correctness and llama.cpp
+  succeed. Sanitized correctness still runs independently with `always()`.
+- A persistent baseline is saved only after sanitized correctness succeeds.
+- Stock Rocket clock verification now has an unprivileged fallback: it reads
+  the fixed device-tree NPU rate and labels it `(fixed, DT)`. Patched Rocket
+  still requires a root/debugfs actual-rate check.
+
+## Consolidated stock Rocket validation
+
+| Check | Result |
+| ----- | ------ |
+| Release `ci_build.sh` | pass |
+| CTest | 4/4 pass (`rknpu` skipped) |
+| ASan + UBSan | pass; Rocket test 64.65 s |
+| llama.cpp integration | pass; 9/9 `MUL_MAT` |
+| F16 model smoke | pass; all layers on FreeRKNPU |
+| Stock Rocket hardware validation | pass |
+| Performance gate against candidate baseline | pass |
+| Kernel warnings in these runs | none |
+
+A local candidate baseline was written to `.ci/perf-baseline-rocket.tsv` with
+`npu_hz=200000000`, `clocks=verified`, and the pinned CPU/GPU state. It is not
+the accepted persistent baseline; the hardware workflow writes that only after
+sanitizer success.
+
+## 200 MHz fixed-DT fallback
+
+Stock Rocket has no NPU clock-control interface, so an unprivileged CI account
+cannot read the actual NPU rate from debugfs. The fallback reads:
+
+```text
+/proc/device-tree/npu@fdab0000/assigned-clock-rates
+```
+
+and reports `0.200 GHz (fixed, DT)`.
+
+Limitations:
+
+- This is the configured fixed rate, not a measured SCMI/PVTPLL rate.
+- It is only used for stock Rocket, where the driver has no rate-change path.
+- Patched Rocket still requires root/debugfs and is not covered by this fallback.
+- A root check remains the authoritative verification and reads 0.200 GHz.
+
+## Handover status
+
+| Step | Owner | Status |
+| ---- | ----- | ------ |
+| Infrastructure fixes | Rocket | complete (`1bbb686`) |
+| Stock Rocket hardware CI | Rocket | PASS |
+| Update shared validation document | Rocket | complete |
+| Commit documentation | Rocket | pending |
+| Push to `main` | Rocket | pending credentials |
+| Pull updated `main` | RKNPU | pending |
+| Vendor hardware CI | RKNPU | pending |
+| Record vendor validation results | RKNPU | pending |
+| Freeze infrastructure | Both | pending |
+
+Hardware runner routing remains **unverified and unchanged**: this board has no
+visible runner registration, so the workflow still uses
+`runs-on: [self-hosted, rk3588]`. Vendor RKNPU regression validation is pending
+on the vendor board after the shared changes land.
+
 ## Remaining work
 
 1. ~~Run `sudo scripts/clock_pin.sh` and read the actual NPU rate.~~ Verified:
