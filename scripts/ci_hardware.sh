@@ -14,7 +14,6 @@ build_dir=.ci/build
 
 note() { printf '%s\n' "$*"; }
 die() { printf '[!] %s\n' "$*" >&2; exit 1; }
-step() { printf '\n[hw] %s\n' "$*"; }
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -39,19 +38,10 @@ require_rk3588() {
     return 77
 }
 
-clocks_ensure() {
-    step "clocks"
-    if scripts/clock_check.sh; then
-        note "  [ok] Clock configuration verified."
-        return 0
-    fi
-    note "  [!] Run sudo scripts/clock_pin.sh before the hardware checks."
-    return 1
-}
-
 require_rk3588 || exit 77
 
-clocks_ensure || exit 1
+# Correctness does not need pinned clocks. ci_perf.sh checks them before the
+# performance gate.
 # ci_build.sh runs the api, c-api, rknpu and rocket CTest cases.
 scripts/ci_build.sh || exit 1
 
