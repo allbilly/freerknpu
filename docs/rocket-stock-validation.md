@@ -37,98 +37,9 @@ Phase 1 correctness:
 
 Not rerun in Phase 1: llama.cpp, ASan/UBSan, and the performance gate.
 
-## Original 6.18.24 environment
-
-| Item | Value |
-| ---- | ----- |
-| Board | Orange Pi 5 (RK3588S) |
-| Kernel | `6.18.24-current-rockchip64` |
-| Kernel build | `#2 SMP PREEMPT Wed Apr 22 11:22:34 UTC 2026` |
-| Accel node | `/dev/accel/accel0` |
-| Driver | upstream `rocket`, stock module |
-| Module file | `/lib/modules/6.18.24-current-rockchip64/kernel/drivers/accel/rocket/rocket.ko` |
-| Module SHA-256 | `1ded2317e825c1413dd6937ff6619ba57acd8f5051c25b11f1181190b4722677` |
-| Module parameters | none |
-| NPU DT assigned rate | `200000000` (`/proc/device-tree/npu@fdab0000/assigned-clock-rates`) |
-| NPU actual rate | `200000000` (0.200 GHz), verified by `sudo scripts/clock_check.sh` |
-
-No patched `rocket.ko` was loaded. The module used is the system-installed
-stock module, not `~/rocket-6.18.24/rocket.ko` or any `rocket-parallel-*` build.
-
-Root clock check:
-
-```text
-NPU      [##                      ]  0.200 GHz (actual)
-GPU      [##########              ]  1.000 GHz
-DMC      [                        ]      n/a
-A55 0-3  [##################      ]  1.800 GHz
-A76 4-5  [########################]  2.400 GHz
-A76 6-7  [########################]  2.400 GHz
-[ok] Clock configuration verified.
-```
-
-## Correctness (6.18.24)
-
-- `ctest --test-dir .ci/build -R '^rocket$'`: pass.
-- `ctest --test-dir .ci/build -R '^rocket$' --repeat until-fail:10`: 10/10 pass.
-- Full `scripts/ci_build.sh`: `api`, `c-api`, `rocket` pass; `rknpu` skips;
-  install and external consumer pass.
-- Prepared and unprepared `freerknpu-bench --driver rocket --weight-mode both`:
-  both pass their output checks.
-
-## llama.cpp integration
-
-Command:
-
-```sh
-scripts/ci_llamacpp.sh --driver rocket \
-  --model ~/.cache/freerknpu/models/SmolLM2-135M-Instruct-f16.gguf
-```
-
-Result: pass.
-
-- `test-backend-ops`: 9 `MUL_MAT` cases OK; `Backend FreeRKNPU: OK`.
-- F16 SmolLM2-135M-Instruct used FreeRKNPU for all layers.
-- Prompt eval: 31 tokens in 320.03 ms (96.87 tok/s).
-- Generation: 8 tokens in 1664.90 ms (4.20 tok/s).
-
-These are stock 200 MHz-class numbers, not a pinned performance baseline.
-
-## Stock benchmark snapshot
-
-`taskset -c 4-7 .ci/build/freerknpu-bench --driver rocket --weight-mode both`,
-one run, unpinned clocks:
-
-| Mode | Shape | M | N | K | us/call | GFLOPS |
-| ---- | ----- | -: | -: | -: | ------: | -----: |
-| unprepared | attn q/o | 512 | 576 | 576 | 5938.1 | 57.21 |
-| unprepared | ffn up | 512 | 1536 | 576 | 8202.5 | 110.45 |
-| unprepared | ffn down | 512 | 576 | 1536 | 10215.0 | 88.69 |
-| prepared | attn q/o | 512 | 576 | 576 | 3962.0 | 85.75 |
-| prepared | ffn up | 512 | 1536 | 576 | 7784.8 | 116.38 |
-| prepared | ffn down | 512 | 576 | 1536 | 9948.3 | 91.07 |
-| prepared | vendor ref | 128 | 4096 | 1024 | 7926.2 | 135.47 |
-
-Run-to-run variation is expected because CPU/GPU clocks were not pinned.
-
-After `sudo scripts/clock_pin.sh`, CPU (performance, 2.4 GHz big cores) and GPU
-(1 GHz) were pinned; the stock NPU was left unchanged. Fastest of three runs:
-
-| Mode | Shape | M | N | K | us/call | GFLOPS |
-| ---- | ----- | -: | -: | -: | ------: | -----: |
-| unprepared | attn q/o | 512 | 576 | 576 | 2469.0 | 137.6 |
-| unprepared | ffn up | 512 | 1536 | 576 | 6067.6 | 149.3 |
-| unprepared | ffn down | 512 | 576 | 1536 | 8718.9 | 103.9 |
-| prepared | attn q/o | 512 | 576 | 576 | 2387.6 | 142.3 |
-| prepared | ffn up | 512 | 1536 | 576 | 5775.3 | 156.9 |
-| prepared | ffn down | 512 | 576 | 1536 | 8464.1 | 107.0 |
-| prepared | vendor ref | 128 | 4096 | 1024 | 6267.0 | 171.3 |
-
-No kernel warnings were logged during these pinned runs.
-
 ## Teardown warning
 
-Observed during the test suite:
+Observed on `6.18.24` during the test suite:
 
 ```text
 WARNING: CPU: 7 PID: 6898 at drivers/gpu/drm/drm_mm.c:964 drm_mm_takedown+0x30/0x48
@@ -160,10 +71,11 @@ The warning was not a userspace defect and is not suppressed by FreeRKNPU.
 
 ### Reproduction notes
 
-The warning appeared twice while the test suite and benchmark were running
-concurrently. Serial runs of the full test, individual scenarios, and clean
-benchmarks did not reproduce it on demand; this matches a close-versus-free-job
-race. No submission timeout, crash, or reboot was observed.
+On `6.18.24`, the warning appeared twice while the test suite and benchmark
+were running concurrently. Serial runs of the full test, individual scenarios,
+and clean benchmarks did not reproduce it on demand; this matches a
+close-versus-free-job race. No submission timeout, crash, or reboot was
+observed.
 
 ## Userspace resource audit
 
@@ -311,25 +223,18 @@ labels it as DT-fixed. A root check remains the way to read the actual rate.
 
 | Check | Result |
 | ----- | ------ |
-| Release `ci_build.sh` | pass at `c390f04` |
-| CTest | 5/5 pass (`api`, `c-api`, `device-discovery`, `rocket`; `rknpu` skipped) |
-| ASan + UBSan | pass; Rocket test 64.96 s |
-| llama.cpp integration | pass; 9/9 `MUL_MAT` |
-| F16 model smoke | pass; all layers on FreeRKNPU |
-| llama.cpp smoke throughput | 108.30 tok/s prompt, 4.77 tok/s generation |
-| Stock Rocket local hardware validation | pass at `c390f04` |
+| Release `ci_build.sh` on `6.18.67` | pass; 5/5 CTest |
+| Rocket repeated 10× on `6.18.67` | 10/10 pass |
+| ASan + UBSan on `6.18.67` | not rerun in Phase 1 |
+| llama.cpp integration on `6.18.67` | not rerun in Phase 1 |
+| Stock Rocket performance on `6.18.67` | not run; no baseline generated |
 | GitHub Actions Rocket hardware CI | not run; runner routing and dispatch auth pending |
-| Performance gate against candidate baseline | pass |
-| Persistent v4 Rocket baseline | recorded for the `orangepi` account; runner account pending |
-| Kernel warnings in these runs | none |
+| Kernel warnings on `6.18.67` | none in Phase 1 |
 
-A local v4 candidate baseline was written to `.ci/perf-baseline-rocket.tsv`
-with `clocks=verified`, `npu_cfg_hz=200000000`, `npu_cur_hz=200000000`, and the
-pinned CPU/GPU state. It is also persisted at
-`~/.local/state/freerknpu/rocket.tsv` in the `orangepi` account on this board.
-Both NPU fields are the fixed-DT fallback in an unprivileged run, not measured
-rates. The workflow will overwrite this state only after a successful sanitizer
-run; confirm that the self-hosted runner uses this same `HOME`.
+The prior v4 Rocket baseline was recorded on `6.18.24`. It is invalid for the
+current kernel because the baseline metadata includes the kernel version;
+`ci_perf.sh` will reject it. Do not treat it as the current persistent
+baseline.
 
 ## 200 MHz fixed-DT fallback
 
@@ -371,16 +276,17 @@ dispatch.
 
 | Step | Owner | Status |
 | ---- | ----- | ------ |
-| Infrastructure fixes | Both | complete through `c390f04` |
-| Stock Rocket local hardware validation | Rocket | PASS at `c390f04`; v4 baseline restore verified locally |
+| Infrastructure fixes | Both | complete through `88d3bcd` |
+| Stock Rocket local correctness on `6.18.67` | Rocket | PASS; Rocket 10/10 |
+| Stock Rocket performance on `6.18.67` | Rocket | not run; old 6.18.24 baseline invalid |
 | GitHub Actions Rocket hardware CI | Rocket | not run; runner routing and dispatch auth pending |
-| Update shared validation document | Both | complete |
-| Commit documentation | Both | local `476490f`; this terminology update pending |
-| Push to `main` | Both | complete through `ea404ed`; local terminology update pending credentials |
+| Update shared validation document | Both | 6.18.24 results removed; 6.18.67 Phase 1 recorded |
+| Commit documentation | Both | local `49c6cc1`; this cleanup pending |
+| Push to `main` | Both | complete through `88d3bcd`; local cleanup pending credentials |
 | Pull updated `main` | RKNPU | complete |
 | Vendor hardware CI | RKNPU | PASS (`2699d01`) |
 | Record vendor validation results | RKNPU | complete |
-| Freeze infrastructure | Both | frozen; runner routing and runner-account verification pending |
+| Freeze infrastructure | Both | frozen; runner routing and new Rocket baseline pending |
 
 Hardware runner routing remains **unverified and unchanged**: this board has no
 visible runner registration, so the workflow still uses
@@ -390,9 +296,9 @@ runner routing is confirmed.
 
 ### Rocket handoff verification
 
-- The persisted v4 baseline at
-  `~/.local/state/freerknpu/rocket.tsv` was restored into
-  `.ci/perf-baseline-rocket.tsv` and passed the performance gate locally.
+- The old v4 baseline was recorded on `6.18.24` and is invalid for `6.18.67`
+  because the kernel version is part of the baseline metadata.
+- No new performance baseline was generated in Phase 1.
 - The self-hosted runner process and labels are not visible from this board, so
   the runner account and `HOME` remain unconfirmed.
 - Workflow dispatch could not be run because this board has no GitHub CLI,
@@ -400,11 +306,11 @@ runner routing is confirmed.
 
 ## Remaining work
 
-1. ~~Run `sudo scripts/clock_pin.sh` and read the actual NPU rate.~~ Verified:
-   NPU 0.200 GHz, CPU 1.8/2.4 GHz, GPU 1.0 GHz.
-2. After confirming runner routing, account and `HOME`, run two GitHub Actions
-   dispatches for `rocket`: `save_baseline=true`, then `save_baseline=false`.
-   Verify baseline acceptance and restoration through the gate.
+1. Stock Rocket reports the fixed DT NPU rate of 0.200 GHz. A root actual-rate
+   read on `6.18.67` was not part of Phase 1.
+2. After Phase 3, run the two GitHub Actions dispatches for `rocket`:
+   `save_baseline=true`, then `save_baseline=false`. Verify the new 6.18.67
+   baseline and restoration through the gate.
 3. Run the CTest timeout/submission-failure coverage explicitly.
 4. If the patched comparison is pursued, run the 2^3 ablation above only after
    safe all-core runtime-resume and exact-rate verification are in place.

@@ -319,18 +319,6 @@ does not implement it, so the NPU pplx run is not a pure-NPU measurement. The
 NPU pplx run took 20m22s and the CPU run 9m14s, so full-model pplx is not yet
 faster on the NPU.
 
-On stock mainline Rocket (`6.18.24-current-rockchip64`, NPU fixed at 200 MHz),
-the same `llama-bench` command gives:
-
-| Test | Stock Rocket |
-| ---- | -----------: |
-| `llama-bench` pp512 | 214.71 ± 0.43 t/s |
-| `llama-bench` tg128 | 7.95 ± 0.46 t/s |
-
-That is a cross-kernel comparison with the vendor RKNPU rows, not a same-kernel
-baseline. Stock Rocket reaches about 74% of vendor prompt throughput and 16% of
-vendor generation throughput.
-
 ## Development and CI
 
 The commands above are the public build interface. For development and CI,
