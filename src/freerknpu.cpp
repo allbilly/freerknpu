@@ -1,5 +1,6 @@
 #include "freerknpu.h"
 #include "device_discovery.h"
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
@@ -42,8 +43,9 @@ static constexpr uint32_t submit_timeout_ms = 6000;
 
 // A task may cover at most 64K elements; larger shapes split into two passes.
 static constexpr uint32_t task_element_limit = 65536;
-// The command format addresses at most 112 rows per task. This is unrelated
-// to the command word count.
+// One command pass addresses at most 112 rows; a task over the element limit
+// splits its rows into two passes, and the tiled path may use 224 rows.
+// The row limit is unrelated to the command word count.
 static constexpr uint32_t max_task_rows = 112;
 // A CBUF bank holds 16K FP16 elements; the hardware addresses 12 banks.
 static constexpr uint32_t cna_bank_elements = 16384;
@@ -196,6 +198,11 @@ constexpr uint32_t dpu_reserved_4090 = 0x4090;
 constexpr uint32_t dpu_surface_add = 0x40c0;
 constexpr uint32_t dpu_lut_access_cfg = 0x4100;
 } // namespace npu
+
+// An exclusive vendor session holds the card lock for its lifetime, so a
+// shared submit in the same process would block on flock until the exclusive
+// session closed. Count exclusive sessions so a shared submit fails fast.
+static std::atomic<uint32_t> exclusive_sessions{0};
 
 static int drm_ioctl(int fd, unsigned long request, void *data) {
     return ioctl(fd, request, data) < 0 ? -errno : 0;
@@ -350,7 +357,7 @@ struct freerknpu_weight {
 
 struct freerknpu_device {
     int fd;
-    bool use_rocket, lock_per_submit, failed = false, submit_failed = false;
+    bool use_rocket, lock_per_submit, exclusive = false, failed = false, submit_failed = false;
     std::mutex lock{};
     buffer input_buf{}, weight_buf{}, output_buf{}, command_buf{}, task_buf{};
     uint32_t cached_key[6] = {};
@@ -689,6 +696,10 @@ static int multiply(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k
         std::lock_guard<std::mutex> guard(device->lock);
         if (device->failed)
             return -EIO;
+        // A shared device cannot submit while this process holds an exclusive
+        // session; the card lock would never be released for it.
+        if (device->lock_per_submit && exclusive_sessions.load(std::memory_order_acquire))
+            return -EBUSY;
         if (int rc = w ? device->pack_weights(device->weight_buf, n, k, w) : 0) {
             device->failed = rc < 0;
             return rc == nonfinite_input ? -ERANGE : rc;
@@ -779,11 +790,20 @@ int freerknpu_open(freerknpu_device **out, const char *drv) {
         close(fd);
         return rc;
     }
-    *out = new (std::nothrow) freerknpu_device{fd, use_rocket, !use_rocket && !exclusive};
-    if (!*out) {
+    if (exclusive)
+        exclusive_sessions.fetch_add(1, std::memory_order_release);
+    auto *device = new (std::nothrow) freerknpu_device{};
+    if (!device) {
+        if (exclusive)
+            exclusive_sessions.fetch_sub(1, std::memory_order_release);
         close(fd);
         return -ENOMEM;
     }
+    device->fd = fd;
+    device->use_rocket = use_rocket;
+    device->lock_per_submit = !use_rocket && !exclusive;
+    device->exclusive = exclusive;
+    *out = device;
     return 0;
 }
 
@@ -802,6 +822,8 @@ void freerknpu_close(freerknpu_device *device) {
                         &device->input_buf}) {
         device->release(*buf);
     }
+    if (device->exclusive)
+        exclusive_sessions.fetch_sub(1, std::memory_order_release);
     close(device->fd);
     delete device;
 }

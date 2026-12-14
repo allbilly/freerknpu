@@ -14,6 +14,8 @@ struct freerknpu_weight;
 // submission and synchronization failures retire it: subsequent valid calls
 // to prepare or multiply return -EIO. After a driver error, finish outstanding
 // calls, close, reopen and prepare weights again. Close frees all live weights.
+// While one device in the process holds an exclusive session, either matmul on
+// a shared vendor device returns -EBUSY without retiring it.
 // driver: "auto", "rknpu", "rknpu-exclusive" or "rocket". NULL uses FREERKNPU_DRIVER,
 // then "auto". "auto" tries rknpu first and falls back to rocket. "rknpu-exclusive"
 // holds the card lock until close.

@@ -332,11 +332,30 @@ static bool exclusive_session(std::mt19937 &rng) {
     bool ok = accuracy(dev, {1, 1536, 576}, rng) &&
               freerknpu_open(&other, "rknpu-exclusive") == -EWOULDBLOCK && !other;
     freerknpu_close(other);
+    // A shared device in the same process must not block on the card lock.
+    uint16_t a[32]{}, w[32 * 32]{};
+    float out[32]{};
+    freerknpu_device *shared = nullptr;
+    if (ok) {
+        freerknpu_weight *weight = nullptr;
+        ok = freerknpu_open(&shared, "rknpu") == 0 &&
+             freerknpu_weight_prepare(shared, 32, 32, w, &weight) == 0 &&
+             freerknpu_matmul_prepared(shared, 1, a, weight, out) == -EBUSY &&
+             freerknpu_matmul(shared, 1, 32, 32, a, w, out) == -EBUSY;
+        freerknpu_weight_free(shared, weight);
+        freerknpu_close(shared);
+    }
+    ok = ok && accuracy(dev, {1, 1536, 576}, rng);
     freerknpu_close(dev);
     if (!ok || freerknpu_open(&dev, "rknpu-exclusive"))
         return false;
     freerknpu_close(dev);
-    return true;
+    // The refusal must clear once the exclusive session closes.
+    if (freerknpu_open(&dev, "rknpu"))
+        return false;
+    ok = accuracy(dev, {1, 32, 32}, rng);
+    freerknpu_close(dev);
+    return ok;
 }
 
 static bool shared_device(freerknpu_device *dev, std::mt19937 &rng) {
