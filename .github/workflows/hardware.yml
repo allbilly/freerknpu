@@ -26,11 +26,12 @@ jobs:
     runs-on: [self-hosted, rk3588]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - name: Build and correctness
         run: |
+          printf 'runner=%s account=%s HOME=%s kernel=%s\n' "$RUNNER_NAME" "$(id -un)" "$HOME" "$(uname -r)"
           rm -rf .ci/build
           bash scripts/ci_build.sh
       - name: Verify selected driver correctness
@@ -42,7 +43,7 @@ jobs:
           fi
       # Same key and path for both drivers, so rknpu and rocket reuse one file.
       - name: Cache F16 llama.cpp model
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/freerknpu/models
           key: smollm2-135m-instruct-f16-f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57
@@ -68,6 +69,7 @@ jobs:
           state="$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
           if [ -f "$state" ]; then
             cp "$state" ".ci/perf-baseline-${{ inputs.driver }}.tsv"
+            sha256sum ".ci/perf-baseline-${{ inputs.driver }}.tsv"
           fi
       - name: Performance gate
         run: |
@@ -88,7 +90,7 @@ jobs:
           } > .ci/diagnostics/system.txt 2>&1
       - name: Upload release artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: hardware-${{ inputs.driver }}-release
           path: |
@@ -128,6 +130,7 @@ jobs:
         run: |
           mkdir -p "$HOME/.local/state/freerknpu"
           cp ".ci/perf-baseline-${{ inputs.driver }}.tsv" "$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
+          sha256sum "$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
       - name: Collect sanitizer diagnostics
         if: always()
         run: |
@@ -138,7 +141,7 @@ jobs:
           } > .ci/diagnostics/sanitize.txt 2>&1
       - name: Upload sanitizer artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: hardware-${{ inputs.driver }}-sanitize
           path: |

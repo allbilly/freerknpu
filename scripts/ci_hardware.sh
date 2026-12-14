@@ -44,6 +44,10 @@ require_rk3588 || exit 77
 # performance gate.
 # ci_build.sh runs the api, c-api, rknpu and rocket CTest cases.
 scripts/ci_build.sh || exit 1
+grep -qE "Test #[0-9]+: $driver .*Passed" "$build_dir/test.log" || {
+    note "[?] $driver did not pass CTest; hardware not verified"
+    exit 77
+}
 
 perf_args=(--build-dir "$build_dir" --driver "$driver")
 [ "$save" = 1 ] && perf_args+=(--save-baseline)

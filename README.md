@@ -4,8 +4,8 @@ FreeRKNPU runs FP16 matrix multiplication on the Rockchip RK3588 NPU from C or
 C++. It supports the vendor `rknpu` driver and the mainline `rocket` driver,
 needs no proprietary RKNN runtime or Mesa userspace, and has no CPU fallback.
 
-The C API may change. The vendor `rknpu` path is tested. Rocket is
-experimental and targets the Linux 6.18 UAPI.
+Execution requires AArch64 Linux on RK3588 or RK3588S and device access.
+Stock Rocket targets the Linux 6.18 UAPI. The C API may change.
 
 ## Quick start
 
@@ -132,6 +132,8 @@ scripts/ci_hardware.sh --driver rknpu --save-baseline   # first run only
   checks `rocket_npu_clk_hz` as well.
 - `scripts/ci_hardware.sh` builds, runs the CTest suite, repeats both modes
   three times, and compares the fastest time per shape with the baseline.
+  A skipped selected driver returns 77. The benchmark log also records the
+  median and max-minus-min spread; neither changes the regression threshold.
 - `clock_restore.sh` restores the board's driver defaults. Thermal throttling
   can still lower the NPU clock.
 - The sweep and performance gate stop when the clock check fails. Correctness
@@ -169,8 +171,9 @@ run `taskset -c 4-7 build/freerknpu-bench --driver rknpu` with
 weights on every call. The second prepares them once and reports preparation
 separately. `--weight-mode both` runs both; the default is `unprepared`. Both
 modes check the final output after timing. On AArch64 with OpenMP, large
-transfers use up to four CPU threads and userspace cache maintenance. Set
-`-DFREERKNPU_OPENMP=OFF` for kernel cache synchronization.
+transfers use up to four CPU threads. Vendor userspace cache maintenance
+requires a reported 64-byte L1 data line. Other or unknown sizes and
+`-DFREERKNPU_OPENMP=OFF` use vendor `MEM_SYNC`. Rocket always uses PREP/FINI.
 
 ### Sweep
 
@@ -202,9 +205,14 @@ not measured.
 `bench_sweep.sh` runs `clock_check.sh` first and stops if the check fails,
 then writes the build and machine metadata into the CSV.
 
-The CSV opens with a `# freerknpu-sweep 1` line, followed by a metadata line of
+The CSV opens with a `# freerknpu-sweep 1` line, followed by metadata lines of
 `key=value` fields: `commit=`, `kernel=`, `driver=`, `compiler=`, `shared=`,
-`openmp=`, `clocks=`, `npu_hz=`, `cpu_khz=`, `affinity=` and `repeats=`. The
+`openmp=`, `clocks=`, `npu_hz=`, `cpu_khz=`, `affinity=` and `repeats=`.
+The sweep and new v4 baselines also report the board model, on-disk module
+SHA-256 when available, compiler version, build type, CMake C++ flags
+(spaces encoded as `%20`), DDR rate, configured NPU and DT rates. An unreadable
+current NPU rate is `unknown`; DT is not a measurement. `openmp` reflects
+linked OpenMP support, not the driver's cache policy. The
 sweep binary repeats the `# freerknpu-sweep 1` marker with its backend and
 driver, and the wrapper applies `taskset -c 4-7` when it records
 `affinity=4-7`. Comment lines are metadata; parsers skip every line starting
@@ -287,6 +295,8 @@ Run with the SDK runtime first on the loader path:
 ```sh
 sdk="$HOME/rknn-toolkit2-v2.5.0/rknpu2/runtime/Linux/librknn_api"
 export LD_LIBRARY_PATH="$sdk/aarch64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Supply the actual SDK and runtime releases; these labels are operator-reported.
+export RKNN_SDK_VERSION=2.5.0 RKNN_RUNTIME_VERSION=2.5.0
 scripts/bench_sweep.sh --rknn --binary build-rknn/freerknpu-bench
 ```
 
@@ -351,10 +361,8 @@ model:
 
 Without `--llama-dir` it clones the pinned fork. Use `--build-only` to
 compile the fork without hardware. The backend supports F16 weights only;
-BF16, F32 and quantized models fall back to CPU. The script requires at least
-one passing `MUL_MAT` case on FreeRKNPU, so token generation through CPU
-fallback is not accepted. The pinned downstream commit currently reports nine
-supported cases; the script rejects any reduction below that count.
+BF16, F32 and quantized models fall back to CPU. The script requires a clean
+checkout and at least nine passing `MUL_MAT` cases on FreeRKNPU at the pin.
 
 Hardware CI downloads `SmolLM2-135M-Instruct-f16.gguf` from
 `bartowski/SmolLM2-135M-Instruct-GGUF`, verifies its pinned SHA-256, and caches
@@ -371,9 +379,9 @@ failure.
 
 ## TODO
 
-- [ ] Verify Rocket on Linux 6.18 hardware, including the 6 s submission
-  timeout and the failed-submission path. Record the kernel version and
-  patches.
+- [x] Verify stock Rocket on Linux 6.18.67 and test the six-second PREP
+  deadline and failure recovery with injected ioctl errors.
+- [ ] Verify both GitHub hardware runners and baseline persistence.
 - [x] Establish stock Rocket as the official mainline correctness and CI
   target; keep patched Rocket DVFS separate.
 - [ ] Track the upstream RK3588 Rocket DVFS series separately when it lands;
@@ -383,11 +391,7 @@ failure.
   (not in `6.18.24`).
 - [x] Verify the teardown fix on `6.18.67-current-rockchip64`: fix present,
   warning not reproduced in 10 repeated Rocket tests.
-- [ ] Audit the Rocket submission failure and teardown path before enabling
-  it. The userspace GEM/mmap/PREP/FINI audit is complete; the teardown fix is
-  present, but submission-failure coverage is pending.
-- [ ] Validate userspace cache maintenance and the 64-byte line assumption,
-  with a fallback when they do not apply.
+- [ ] Compare vendor hardware results with OpenMP enabled and disabled.
 - [x] Validate realistic FP16 accuracy for prepared and unprepared weights
   against an FP64 CPU reference.
 - [x] Verify full WikiText-2 perplexity against a CPU reference.
@@ -395,13 +399,13 @@ failure.
 - [ ] Test long-running inference stability.
 - [x] Add AddressSanitizer and UndefinedBehaviorSanitizer builds.
 - [x] Compile the public header from a C translation unit.
-- [ ] Record a Rocket baseline.
+- [x] Record a local Rocket v4 baseline on 6.18.67.
 - [x] Verify the optional RKNN comparison against RKNN Toolkit2 v2.5.0.
-- [ ] Record the RKNN SDK and runtime version with each benchmark result.
-- [ ] Record exact compiler and driver module versions in the performance baseline.
-- [ ] Add hardware-independent packing and command-generation tests.
+- [x] Record operator-supplied RKNN SDK and runtime versions in comparison CSVs.
+- [x] Record compiler version and available module hash in new performance baselines.
+- [x] Add hardware-independent packing and command-generation tests.
 - [x] Add CMake package versioning and SOVERSION.
-- [ ] Add a short CONTRIBUTING guide.
+- [x] Add a short [contribution guide](CONTRIBUTING.md).
 - [ ] Review the source provenance and every line before release.
 - [ ] Publish a versioned release.
 

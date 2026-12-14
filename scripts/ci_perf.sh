@@ -205,7 +205,13 @@ done
 # Use the minimum latency per shape to reduce the impact of
 # transient stalls on the performance regression gate.
 perf_rows "$log" | sort -k1,1 -k2,2n -k3,3n -k4,4n -k5,5n \
-    | awk '!seen[$1" "$2" "$3" "$4]++' > "$rows" || exit 1
+    | awk -v logfile="$log" '
+        NR % 3 == 1 { key = $1" "$2" "$3" "$4; low = $5; print; next }
+        ($1" "$2" "$3" "$4) != key { exit 1 }
+        NR % 3 == 2 { median = $5; next }
+        { printf "# %s median_us=%s spread_us=%.2f\n", key, median, $5-low >> logfile }
+        END { if (NR % 3) exit 1 }
+    ' > "$rows" || die "expected three results per benchmark shape"
 [ -s "$rows" ] || die "no benchmark rows"
 expected_unprepared=$(sed -n 's/^\[bench\] mode=unprepared shapes=//p' "$log" | head -1)
 expected_prepared=$(sed -n 's/^\[bench\] mode=prepared shapes=//p' "$log" | head -1)
@@ -234,9 +240,7 @@ npu_cur_hz=$(cat /sys/class/devfreq/fdab0000.npu/cur_freq 2>/dev/null ||
                          print $5; exit
                      }
                  }
-             ' /sys/kernel/debug/clk/clk_summary 2>/dev/null ||
-             cat /sys/module/rocket/parameters/rocket_npu_clk_hz 2>/dev/null ||
-             dt_npu_hz || true)
+             ' /sys/kernel/debug/clk/clk_summary 2>/dev/null || true)
 npu_cfg_hz=$(cat /sys/class/devfreq/fdab0000.npu/max_freq 2>/dev/null ||
              cat /sys/module/rocket/parameters/rocket_npu_clk_hz 2>/dev/null ||
              dt_npu_hz || true)
@@ -244,6 +248,16 @@ cpu_khz=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq 2>/dev/nu
 board=$(tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -m1 '^rockchip,rk3588' || true)
 [ -n "$board" ] || board=unknown
 if command -v taskset > /dev/null; then affinity=4-7; else affinity=none; fi
+model=$(tr -d '\0' < /proc/device-tree/model | tr ' ' '_')
+module=$(modinfo -n "$driver" 2>/dev/null)
+module_sha=$(sha256sum "$module" 2>/dev/null | cut -d' ' -f1)
+ddr=$(cat /sys/class/devfreq/dmc/cur_freq 2>/dev/null)
+npu_dt=$(dt_npu_hz)
+metadata="model=$model module_sha256=${module_sha:-unknown} ddr_hz=${ddr:-unknown} npu_dt_hz=${npu_dt:-unknown}"
+if [ -f "$build_dir/bench-build.txt" ]; then
+    metadata="$metadata $(cat "$build_dir/bench-build.txt")"
+fi
+note "  $metadata" | tee -a "$log"
 
 if [ "$save" = 1 ]; then
     mkdir -p "$(dirname "$baseline")" || exit 1
@@ -251,10 +265,10 @@ if [ "$save" = 1 ]; then
     if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
         commit=$commit-dirty
     fi
-    { printf '# freerknpu-perf 4 %s %s kernel=%s board=%s compiler=%s shared=%s openmp=%s clocks=verified npu_cfg_hz=%s npu_cur_hz=%s cpu_khz=%s affinity=%s\n' \
+    { printf '# freerknpu-perf 4 %s %s kernel=%s board=%s compiler=%s shared=%s openmp=%s clocks=verified npu_cfg_hz=%s npu_cur_hz=%s cpu_khz=%s affinity=%s %s\n' \
         "$driver" "$commit" \
         "$(uname -r)" "$board" "$compiler" "$shared" "$openmp" \
-        "${npu_cfg_hz:-unknown}" "${npu_cur_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity"
+        "${npu_cfg_hz:-unknown}" "${npu_cur_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity" "$metadata"
       cat "$rows"; } > "$baseline.new" || exit 1
     mv "$baseline.new" "$baseline" || exit 1
     note "  [ok] baseline written: $baseline"

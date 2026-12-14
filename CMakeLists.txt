@@ -13,6 +13,7 @@ add_library(freerknpu src/freerknpu.cpp)
 add_library(freerknpu::freerknpu ALIAS freerknpu)
 set_target_properties(freerknpu PROPERTIES
     POSITION_INDEPENDENT_CODE ON
+    VISIBILITY_INLINES_HIDDEN ON
     VERSION ${PROJECT_VERSION}
     SOVERSION 0)
 target_compile_features(freerknpu PRIVATE cxx_std_17)
@@ -59,6 +60,19 @@ if(BUILD_TESTING)
     target_compile_features(test-device-discovery PRIVATE cxx_std_17)
     add_test(NAME device-discovery COMMAND test-device-discovery)
 
+    # Compile the runtime privately to exercise its layouts and ioctl paths
+    # with file-backed buffers, without exporting test hooks in the library.
+    add_executable(test-runtime tests/runtime.cpp)
+    target_compile_features(test-runtime PRIVATE cxx_std_17)
+    target_include_directories(test-runtime PRIVATE include)
+    target_link_libraries(test-runtime PRIVATE Threads::Threads)
+    if(FREERKNPU_NEEDS_OPENMP)
+        target_link_libraries(test-runtime PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    target_link_options(test-runtime PRIVATE -Wl,--wrap=ioctl,--wrap=open,--wrap=fopen,--wrap=readlink)
+    target_link_options(test-runtime PRIVATE -Wl,--wrap=__readlink_chk)
+    add_test(NAME runtime COMMAND test-runtime)
+
     add_executable(test-matmul tests/matmul.cpp)
     target_compile_features(test-matmul PRIVATE cxx_std_17)
     target_link_libraries(test-matmul PRIVATE freerknpu Threads::Threads)
@@ -69,6 +83,11 @@ if(BUILD_TESTING)
 endif()
 
 if(FREERKNPU_BUILD_EXAMPLES)
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" config)
+    string(STRIP "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${config}}" bench_flags)
+    string(REPLACE " " "%20" bench_flags "${bench_flags}")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bench-build.txt"
+        "compiler_version=${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION} build=${CMAKE_BUILD_TYPE} cxx_flags=${bench_flags}\n")
     add_executable(freerknpu-bench examples/bench.cpp)
     target_compile_features(freerknpu-bench PRIVATE cxx_std_17)
     target_link_libraries(freerknpu-bench PRIVATE freerknpu)

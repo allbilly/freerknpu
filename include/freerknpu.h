@@ -9,6 +9,11 @@ struct freerknpu_device;
 struct freerknpu_weight;
 
 // Functions returning int report 0 on success or a negative errno on failure.
+// Discard the entire output of either matmul on failure. Invalid arguments
+// (-EINVAL) and nonfinite inputs (-ERANGE) do not retire the device. Buffer,
+// submission and synchronization failures retire it: subsequent valid calls
+// to prepare or multiply return -EIO. After a driver error, finish outstanding
+// calls, close, reopen and prepare weights again. Close frees all live weights.
 // driver: "auto", "rknpu", "rknpu-exclusive" or "rocket". NULL uses FREERKNPU_DRIVER,
 // then "auto". "auto" tries rknpu first and falls back to rocket. "rknpu-exclusive"
 // holds the card lock until close.

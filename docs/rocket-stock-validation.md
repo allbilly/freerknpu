@@ -28,10 +28,10 @@ tearing down the per-file `drm_mm`.
 
 Phase 1 correctness:
 
-- `scripts/ci_build.sh`: 5/5 CTest pass (`api`, `c-api`, `device-discovery`,
+- `scripts/ci_build.sh`: 4 CTest passes (`api`, `c-api`, `device-discovery`,
   `rocket`; `rknpu` skipped), plus install and consumer.
 - `rocket` repeated 10 times: 10/10 pass, 36.47 s total.
-- ASan + UBSan: 5/5 pass, Rocket 66.10 s; no reports.
+- ASan + UBSan: Rocket 66.10 s; no reports.
 - llama.cpp integration: 9/9 `MUL_MAT`, F16 inference pass.
 - llama.cpp smoke: 98.95 tok/s prompt, 4.36 tok/s generation.
 - Kernel log after the runs: no `WARNING`, `BUG`, `drm_mm`,
@@ -57,15 +57,15 @@ applicable notices are now included in the install tree.
 
 ## GitHub Actions operational evidence
 
-Checked at HEAD `2214a7c`:
+Checked on 2026-12-14 at public `main` `d7372eeb0bfa636461bbefef2c1675bdad0dbf48`:
 
-- `hardware.yml` has **0 recorded workflow runs**.
-- The latest `build.yml` run is `49239758860`:
+- [Hardware](https://github.com/allbilly/freerknpu/actions/workflows/hardware.yml)
+  has **0 recorded workflow runs**.
+- [Host build 49241704181](https://github.com/allbilly/freerknpu/actions/runs/49241704181):
   - GCC/Clang shared/static matrix: pass
   - sanitizers: pass
   - llama build: pass
   - overall: success
-- The previous `build.yml` run at `1ba16d0` completed successfully.
 - GitHub's runner-list API returns `401 Requires authentication`, so runner
   labels and accounts could not be inspected.
 - This board has no visible `Runner.Listener`, `.runner` registration,
@@ -256,11 +256,32 @@ labels it as DT-fixed. A root check remains the way to read the actual rate.
   the fixed device-tree NPU rate and labels it `(fixed, DT)`. Patched Rocket
   still requires a root/debugfs actual-rate check.
 
-## Consolidated stock Rocket validation
+## Consolidated release audit (2026-12-14)
+
+Local candidate built from `d7372ee` plus the [audit batch](release-audit.md)
+on the same stock `6.18.67-current-rockchip64` board:
+
+- GCC Release shared/OpenMP ON: four host tests and Rocket passed (3.83 s
+  for Rocket); vendor unavailable, skipped. Static/OpenMP OFF Rocket passed
+  (3.78 s). Both use Rocket PREP/FINI; this does not validate vendor MEM_SYNC.
+- GCC ASan+UBSan: four host tests and Rocket passed (70.40 s for Rocket).
+- Clean llama.cpp `6acb841bcb22cbacb5b5b4eecca30c427c9c2780`:
+  9 `MUL_MAT` cases and checksum-verified SmolLM2 F16 offload passed.
+- The first performance report hit an awk variable-name collision. After
+  renaming it, the standalone `ci_perf.sh --driver rocket` rerun passed all
+  20 shape/mode rows against the existing v4 baseline at 10% tolerance.
+  A two-shape sweep passed in both modes. Isolated log replay exercised
+  v4 save and comparison; the original local baseline hash did not change.
+- Manual buffer reuse: 100,000 calls on one device, cycling M=1/17/113/512,
+  N=32, K=64, alternating ±1 inputs and 0.5 weights, switching prepared and
+  direct every eight calls. All outputs matched ±32 exactly; fd count was
+  six at start and end. This 15.77 s stress check is not a long-duration soak.
+
+## Initial stock Rocket validation
 
 | Check | Result |
 | ----- | ------ |
-| Release `ci_build.sh` on `6.18.67` | pass; 5/5 CTest |
+| Release `ci_build.sh` on `6.18.67` | 4 passed; vendor skipped |
 | Rocket repeated 10× on `6.18.67` | 10/10 pass |
 | ASan + UBSan on `6.18.67` | pass; Rocket 66.10 s |
 | llama.cpp integration on `6.18.67` | pass; 9/9 `MUL_MAT`, F16 |
@@ -297,7 +318,11 @@ for routine validation. The source paths are present:
 - `device->failed` prevents subsequent multiplication after a submit failure.
 - `PREP_BO` uses the bounded timeout path.
 
-Deterministic fault injection for these paths remains P2 work.
+The hardware-independent `runtime` CTest now injects submission errors for
+both drivers, a post-submit Rocket PREP timeout and a vendor MEM_SYNC timeout
+in the kernel-sync build. It checks the six-second PREP deadline, retirement,
+absence of explicit GEM destruction after failure, and descriptor closure.
+This exercises userspace recovery, not a real scheduler hang or kernel cleanup.
 
 ## 200 MHz fixed-DT fallback
 
@@ -313,8 +338,9 @@ and reports `0.200 GHz (fixed, DT)`.
 Limitations:
 
 - This is the configured fixed rate, not a measured SCMI/PVTPLL rate.
-- `npu_cfg_hz` and `npu_cur_hz` can both be the DT fallback in an unprivileged
-  stock-Rocket baseline. Do not read `npu_cur_hz` as a measurement there.
+- Both fields in the original v4 baseline are DT-derived. New v4 records
+  keep `npu_cfg_hz` and `npu_dt_hz` separate from `npu_cur_hz`, which is
+  `unknown` if there is no current-rate reading.
 - It is only used for stock Rocket, where the driver has no rate-change path.
 - Patched Rocket still requires root/debugfs and is not covered by this fallback.
 - A root check remains the authoritative verification and reads 0.200 GHz.
@@ -325,15 +351,14 @@ Limitations:
 | ----- | ------ |
 | Commit | `2699d01` |
 | Board and kernel | Orange Pi 5, `6.1.99-rockchip-rk3588` |
-| Release build and CTest | 5/5 pass (`api`, `c-api`, `device-discovery`, `rknpu`; `rocket` skipped) |
+| Release build and CTest | 4 passed (`api`, `c-api`, `device-discovery`, `rknpu`); `rocket` skipped |
 | llama.cpp integration | 9/9 `MUL_MAT`; F16 inference pass |
 | Performance gate | pass against the v4 baseline |
-| ASan + UBSan | 5/5 pass; `rknpu` 53.89 s; no reports |
+| ASan + UBSan | `rknpu` 53.89 s; no reports |
 | Baseline | v4; configured and actual NPU 1 GHz |
 
-The v4 vendor baseline is at `.ci/perf-baseline-rknpu.tsv` and in the local
-runner state. A runner still holding a v3 baseline needs one `save_baseline`
-dispatch.
+The v4 vendor baseline was recorded locally on the vendor board. Persistence
+under the GitHub runner's account is unverified.
 
 ## Handover status
 
@@ -345,10 +370,8 @@ dispatch.
 | Stock Rocket performance on `6.18.67` | Rocket | PASS; new v4 baseline persisted for `orangepi` |
 | GitHub Actions Rocket hardware CI | Rocket | 0 runs; runner routing and dispatch auth pending |
 | Update shared validation document | Both | release packaging and 6.18.67 validation recorded |
-| Commit documentation | Both | local `7af7258`; this packaging update pending |
-| Push to `main` | Both | complete through `4b0e2ec`; local packaging update pending credentials |
-| Pull updated `main` | RKNPU | complete |
-| Vendor hardware CI | RKNPU | PASS (`2699d01`) |
+| Public packaging and documentation | Both | confirmed through `d7372ee` |
+| Vendor local validation | RKNPU | PASS (`2699d01`); repeat on release candidate |
 | Record vendor validation results | RKNPU | complete |
 | Freeze infrastructure | Both | frozen; runner routing and GitHub dispatch pending |
 
@@ -372,16 +395,12 @@ runner routing is confirmed.
 
 ## Remaining work
 
-1. ~~Read the actual NPU rate on `6.18.67`.~~ Verified: 0.200 GHz.
-2. After confirming runner routing, account and `HOME`, run the two GitHub
+1. Verify both runner registrations, labels, kernels, unprivileged accounts,
+   workflow access and `HOME` before changing routing or dispatching.
+2. Run the two GitHub
    Actions dispatches for `rocket`: `save_baseline=true`, then
    `save_baseline=false`. Verify the new 6.18.67 baseline and restoration
    through the gate.
-3. Run the CTest timeout/submission-failure coverage explicitly.
-4. If the patched comparison is pursued, run the 2^3 ablation above only after
-   safe all-core runtime-resume and exact-rate verification are in place.
-5. ~~Upgrade the kernel when a 6.18.y release contains `c3fe8795ecd8`.~~
-   Verified on `6.18.67-current-rockchip64`: fix present, warning not reproduced.
-6. Verify the self-hosted runner labels before changing `runs-on`. This board
-   has no visible runner registration, so the workflow still uses
-   `[self-hosted, rk3588]` and routing remains unconfirmed.
+3. Compare vendor correctness with OpenMP ON and OFF and run the vendor
+   workflow against its v4 baseline. Record all run URLs, SHAs, selected
+   driver results and saved/restored checksums here.

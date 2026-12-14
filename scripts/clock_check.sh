@@ -16,8 +16,8 @@
 # Return a nonzero exit status on detected configuration mismatches.
 #
 # Reading the actual mainline NPU rate needs root and a mounted debugfs. The
-# CI preflight must report that limitation explicitly instead of assuming the
-# device-tree rate.
+# unprivileged stock Rocket preflight accepts a labeled fixed DT rate instead.
+# Patched Rocket requires an actual reading.
 #
 # Thermal and hardware limits may still reduce actual frequencies.
 #

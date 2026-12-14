@@ -28,6 +28,8 @@ static constexpr uint32_t max_m = 512;
 static constexpr uint32_t dimension_alignment = 32;
 static constexpr uint32_t cache_line_bytes = 64;
 static constexpr uint32_t max_device_nodes = 64;
+// Internal only: negative values are driver errors, including -ERANGE.
+static constexpr int nonfinite_input = 1;
 
 // Four A76 cores handle the transfers; the NPU benchmark is pinned to 4-7.
 static constexpr uint32_t transfer_threads = 4;
@@ -220,7 +222,9 @@ static void copy_fp16x8(void *dst, const void *src, u16x8 &max_abs_bits) {
 #if defined(__aarch64__) && defined(_OPENMP)
 #define FAST_OMP(...) _Pragma(#__VA_ARGS__)
 #define CACHE_SYNC() asm volatile("dsb sy" ::: "memory")
-static constexpr bool fast_cache_enabled = true;
+// Each packed weight block gets one maintenance instruction. Unknown or
+// different line sizes must use MEM_SYNC for every vendor transfer.
+static const bool fast_cache_enabled = sysconf(_SC_LEVEL1_DCACHE_LINESIZE) == cache_line_bytes;
 
 // dc cvac cleans to the point of coherency; dc civac invalidates from it.
 static void cache_line_sync(void *p, bool to_device) {
@@ -446,7 +450,7 @@ struct freerknpu_device {
             prep.timeout_ns = now_ns + int64_t(submit_timeout_ms) * 1000000LL;
             return drm_ioctl(fd, _IOW('d', 0x42, rocket_prep), &prep);
         }
-        if constexpr (fast_cache_enabled) {
+        if (fast_cache_enabled) {
             if (&buf == &output_buf && to_device) {
                 if (buf.active <= buf.clean)
                     return 0;
@@ -504,7 +508,7 @@ struct freerknpu_device {
                 CACHE_SYNC();
         }
         if (bad)
-            return -ERANGE;
+            return nonfinite_input;
         if (use_rocket)
             return 0;
         if (!fast_cache_enabled)
@@ -545,7 +549,7 @@ struct freerknpu_device {
             bad |= has_nonfinite_fp16(max_abs_bits);
         }
         if (bad)
-            return -ERANGE;
+            return nonfinite_input;
         if (int rc = sync(input_buf, true))
             return rc;
         if (int rc = sync(output_buf, true))
@@ -659,9 +663,8 @@ struct freerknpu_device {
                 uint32_t row = (idx / strips) * tile, rows = min_u32(tile, m - row),
                          strip = (idx % strips) * 16;
                 auto *s = out + row * n;
-                if constexpr (fast_cache_enabled)
-                    if (!use_rocket)
-                        cache_range_sync(s + strip * rows, cache_line_bytes * rows, false);
+                if (fast_cache_enabled && !use_rocket)
+                    cache_range_sync(s + strip * rows, cache_line_bytes * rows, false);
                 for (uint32_t i = 0; i < rows; ++i)
                     for (uint32_t p = strip; p < strip + 16; p += 4)
                         memcpy(dst + (row + i) * n + p, s + p * rows + i * 4, 16);
@@ -680,16 +683,16 @@ static int multiply(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k
         if (device->failed)
             return -EIO;
         if (int rc = w ? device->pack_weights(device->weight_buf, n, k, w) : 0) {
-            device->failed |= rc != -ERANGE;
-            return rc;
+            device->failed = rc < 0;
+            return rc == nonfinite_input ? -ERANGE : rc;
         }
         if (device->lock_per_submit && flock(device->fd, LOCK_EX))
             return -errno;
         int rc = device->run(m, n, k, a, packed ? *packed : device->weight_buf, c);
         if (device->lock_per_submit && flock(device->fd, LOCK_UN) && !rc)
             rc = -errno;
-        device->failed |= rc != 0 && rc != -ERANGE;
-        return rc;
+        device->failed = rc < 0;
+        return rc == nonfinite_input ? -ERANGE : rc;
     } catch (...) {
         // std::mutex::lock can throw; keep it inside the C ABI.
         return -EIO;
@@ -824,10 +827,10 @@ int freerknpu_weight_prepare(freerknpu_device *device, uint32_t n, uint32_t k, c
         if (!weight)
             return -ENOMEM;
         if (int rc = device->pack_weights(weight->packed, n, k, w)) {
-            device->failed |= rc != -ERANGE;
+            device->failed = rc < 0;
             device->release(weight->packed);
             delete weight;
-            return rc;
+            return rc == nonfinite_input ? -ERANGE : rc;
         }
         *out = device->weights = weight;
         return 0;

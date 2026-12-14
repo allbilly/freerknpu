@@ -33,7 +33,7 @@ git grep -nI -e '[[:blank:]]$' -e '^\(<<<<<<<\|=======\|>>>>>>>\)' -e $'\r'
 existing '*.sh' '.githooks/*' | xargs -0 -r -n1 bash -n -- || exit 1
 formatter=$(command -v clang-format-18 || command -v clang-format)
 if [ -n "$formatter" ]; then
-    existing '*.cpp' '*.h' | xargs -0 -r "$formatter" --dry-run --Werror -- || exit 1
+    existing '*.c' '*.cpp' '*.h' | xargs -0 -r "$formatter" --dry-run --Werror -- || exit 1
 else
     note "  [?] clang-format not installed, skipped"
 fi

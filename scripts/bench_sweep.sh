@@ -39,6 +39,17 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+for arg in "${pass[@]}"; do
+    case $arg in
+        --m|--n|--k) ;;
+        --*) printf '[!] unsupported pass-through option: %s\n' "$arg" >&2; exit 2 ;;
+    esac
+done
+if [ "$rknn" = 1 ] && [ "$weight_mode" != unprepared ]; then
+    : "${RKNN_SDK_VERSION:?set the SDK release used to build the comparison}"
+    : "${RKNN_RUNTIME_VERSION:?set the loaded librknnrt release}"
+fi
+
 case $driver in
     rknpu|rocket) ;;
     *) printf '[!] driver must be rknpu or rocket\n' >&2; exit 2 ;;
@@ -69,7 +80,10 @@ cache=$build_dir/CMakeCache.txt
 if [ -f "$cache" ]; then
     compiler=$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$cache")
     shared=$(sed -n 's/^BUILD_SHARED_LIBS:[^=]*=//p' "$cache")
-    openmp=$(sed -n 's/^FREERKNPU_OPENMP:[^=]*=//p' "$cache")
+    openmp=OFF
+    if ldd "$binary" 2>/dev/null | grep -qE 'libgomp|libomp' || nm "$binary" 2>/dev/null | grep -q 'GOMP_'; then
+        openmp=ON
+    fi
 fi
 
 kernel=$(uname -r)
@@ -78,6 +92,17 @@ if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
     commit=$commit-dirty
 fi
 npu_hz=$(cat /sys/class/devfreq/fdab0000.npu/cur_freq 2>/dev/null || true)
+npu_dt=$(od -An -tu4 --endian=big /proc/device-tree/npu@fdab0000/assigned-clock-rates 2>/dev/null | tr -d ' \n')
+npu_cfg=$(cat /sys/class/devfreq/fdab0000.npu/max_freq 2>/dev/null ||
+          cat /sys/module/rocket/parameters/rocket_npu_clk_hz 2>/dev/null || echo "${npu_dt:-unknown}")
+model=$(tr -d '\0' < /proc/device-tree/model | tr ' ' '_')
+module=$(modinfo -n "$driver" 2>/dev/null)
+module_sha=$(sha256sum "$module" 2>/dev/null | cut -d' ' -f1)
+ddr=$(cat /sys/class/devfreq/dmc/cur_freq 2>/dev/null)
+metadata="model=$model module_sha256=${module_sha:-unknown} ddr_hz=${ddr:-unknown} npu_cfg_hz=$npu_cfg npu_dt_hz=${npu_dt:-unknown}"
+if [ -f "$build_dir/bench-build.txt" ]; then
+    metadata="$metadata $(cat "$build_dir/bench-build.txt")"
+fi
 cpu_khz=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq 2>/dev/null || true)
 if command -v taskset > /dev/null; then
     affinity=4-7
@@ -102,6 +127,7 @@ args+=("${pass[@]}")
 
 {
     printf '# freerknpu-sweep 1\n'
+    printf '# %s\n' "$metadata"
     printf '# commit=%s kernel=%s driver=%s compiler=%s shared=%s openmp=%s clocks=verified npu_hz=%s cpu_khz=%s affinity=%s repeats=%s\n' \
         "$commit" "$kernel" "$driver" "$compiler" "$shared" "$openmp" \
         "${npu_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity" "$repeats"
@@ -131,6 +157,7 @@ if [ "$rknn" = 1 ]; then
     }
     {
         printf '# freerknpu-sweep 1\n'
+        printf '# %s sdk_version=%s runtime_version=%s\n' "$metadata" "$RKNN_SDK_VERSION" "$RKNN_RUNTIME_VERSION"
         printf '# commit=%s kernel=%s backend=rknn driver=rknnrt clocks=verified npu_hz=%s cpu_khz=%s affinity=%s repeats=%s\n' \
             "$commit" "$kernel" "${npu_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity" "$repeats"
         cat "$rknn_tmp"

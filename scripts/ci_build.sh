@@ -45,6 +45,7 @@ step "test"
 (cd "$dir" && ctest --no-tests=error --output-on-failure --timeout 300 2>&1 | tee "$dir/test.log") || exit 1
 
 step "install and consumer"
+rm -rf -- "$prefix" "$consumer" || exit 1
 cmake --install "$dir" --prefix "$prefix" > "$dir/install.log" 2>&1 || { tail -20 "$dir/install.log"; exit 1; }
 if [ -f "$dir/install_manifest.txt" ]; then
     grep -E '\.(so|a)$' "$dir/install_manifest.txt" | sed 's/^/  library: /'

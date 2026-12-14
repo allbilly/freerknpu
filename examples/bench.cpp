@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -288,8 +289,9 @@ int main(int argc, char **argv) {
                 return 2;
             }
             char *end = nullptr;
+            errno = 0;
             long v = std::strtol(argv[i], &end, 10);
-            if (end == argv[i] || *end || v <= 0) {
+            if (errno || end == argv[i] || *end || v <= 0 || v > INT_MAX) {
                 usage(argv[0]);
                 return 2;
             }

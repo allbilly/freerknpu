@@ -22,7 +22,6 @@ llama_repo=https://github.com/allbilly/llama.cpp
 llama_branch=freerknpu
 llama_commit=6acb841bcb22cbacb5b5b4eecca30c427c9c2780
 expected_mul_mat=9
-llama_dir=$PWD/.ci/llama.cpp
 llama_build=$PWD/.ci/llama-build
 prefix=$PWD/.ci/build/install
 
@@ -102,6 +101,8 @@ else
     fi
     git -C "$llama_dir" checkout -q --detach "$llama_commit" || die "cannot check out $llama_commit"
 fi
+changes=$(git -C "$llama_dir" status --porcelain --untracked-files=normal) || die "cannot check llama.cpp tree"
+[ -z "$changes" ] || die "dirty llama.cpp checkout: $llama_dir"
 if [ -f "$llama_build/CMakeCache.txt" ] && \
     ! grep -qF "CMAKE_HOME_DIRECTORY:INTERNAL=$llama_dir" "$llama_build/CMakeCache.txt"; then
     # Switching between --llama-dir and the default clone invalidates the cache.
