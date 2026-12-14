@@ -280,7 +280,8 @@ labels it as DT-fixed. A root check remains the way to read the actual rate.
 | llama.cpp integration | pass; 9/9 `MUL_MAT` |
 | F16 model smoke | pass; all layers on FreeRKNPU |
 | llama.cpp smoke throughput | 108.30 tok/s prompt, 4.77 tok/s generation |
-| Stock Rocket hardware validation | pass |
+| Stock Rocket local hardware validation | pass at `c390f04` |
+| GitHub Actions Rocket hardware CI | not run; runner routing and dispatch auth pending |
 | Performance gate against candidate baseline | pass |
 | Persistent v4 Rocket baseline | recorded for the `orangepi` account; runner account pending |
 | Kernel warnings in these runs | none |
@@ -334,10 +335,11 @@ dispatch.
 | Step | Owner | Status |
 | ---- | ----- | ------ |
 | Infrastructure fixes | Both | complete through `c390f04` |
-| Stock Rocket hardware CI | Rocket | PASS at `c390f04`; v4 baseline restore verified |
+| Stock Rocket local hardware validation | Rocket | PASS at `c390f04`; v4 baseline restore verified locally |
+| GitHub Actions Rocket hardware CI | Rocket | not run; runner routing and dispatch auth pending |
 | Update shared validation document | Both | complete |
-| Commit documentation | Both | local `ea404ed`; this handoff update pending |
-| Push to `main` | Both | complete through `ea404ed`; local handoff update pending credentials |
+| Commit documentation | Both | local `476490f`; this terminology update pending |
+| Push to `main` | Both | complete through `ea404ed`; local terminology update pending credentials |
 | Pull updated `main` | RKNPU | complete |
 | Vendor hardware CI | RKNPU | PASS (`2699d01`) |
 | Record vendor validation results | RKNPU | complete |
@@ -346,8 +348,8 @@ dispatch.
 Hardware runner routing remains **unverified and unchanged**: this board has no
 visible runner registration, so the workflow still uses
 `runs-on: [self-hosted, rk3588]`. Vendor RKNPU regression validation passed at
-`2699d01`; the stock Rocket persistent baseline still needs a workflow dispatch
-on its runner.
+`2699d01`; the stock Rocket GitHub Actions run still needs a dispatch after
+runner routing is confirmed.
 
 ### Rocket handoff verification
 
@@ -363,9 +365,9 @@ on its runner.
 
 1. ~~Run `sudo scripts/clock_pin.sh` and read the actual NPU rate.~~ Verified:
    NPU 0.200 GHz, CPU 1.8/2.4 GHz, GPU 1.0 GHz.
-2. The v4 Rocket baseline is persisted for the `orangepi` account; verify a
-   hardware workflow dispatch restores it and that the self-hosted runner uses
-   the same account and `HOME`.
+2. After confirming runner routing, account and `HOME`, run two GitHub Actions
+   dispatches for `rocket`: `save_baseline=true`, then `save_baseline=false`.
+   Verify baseline acceptance and restoration through the gate.
 3. Run the CTest timeout/submission-failure coverage explicitly.
 4. If the patched comparison is pursued, run the 2^3 ablation above only after
    safe all-core runtime-resume and exact-rate verification are in place.
