@@ -7,10 +7,10 @@ sources, license requirements and AI assistance; review submitted code yourself.
 ## Build and checks
 
 `./scripts/ci_build.sh` configures, builds with `-Wall -Wextra -Werror`, runs
-the tests, installs into `.ci/build` and checks a CMake consumer. Configure
-`.ci/build` first to change `FREERKNPU_OPENMP` or the compiler. The `runtime`
-test uses temporary files and simulated driver calls; an unavailable physical
-driver is a skip, not evidence of hardware correctness.
+the tests, installs into `.ci/build/install` and checks a CMake consumer.
+Configure `.ci/build` first to change `FREERKNPU_OPENMP` or the compiler. The
+`runtime` test uses temporary files and simulated driver calls; an unavailable
+physical driver is a skip, not evidence of hardware correctness.
 
 Run `./scripts/ci_format.sh` (clang-format 18) for whitespace, conflict markers,
 shell syntax and C++ formatting. `git config core.hooksPath .githooks` runs both

@@ -36,8 +36,13 @@ build/test-matmul rknpu
 
 # Benchmark
 sudo scripts/clock_pin.sh
-scripts/ci_hardware.sh --save-baseline
+scripts/ci_hardware.sh --driver rknpu
+# Use --save-baseline only for the first run or an intentional baseline update.
 ```
+
+Orange Pi 5 (RK3588S), vendor `rknpu`, kernel `6.1.99-rockchip-rk3588`, clocks
+pinned with `scripts/clock_pin.sh`. `--weight-mode prepared` keeps preparation
+outside the timed call. Each row is the fastest of three runs.
 
 | Shape      | M   | N    | K    | us/call | GFLOPS |
 | ---------- | --- | ---- | ---- | ------- | ------ |
@@ -56,7 +61,7 @@ Inference llama.cpp:
 llama-bench -m SmolLM2-135M-Instruct-f16.gguf -p 512 -n 128 -r 3 -t 4 \
   -dev FreeRKNPU -ngl 99
 llama-perplexity -m SmolLM2-135M-Instruct-f16.gguf -c 512 -t 4 \
-  -dev FreeRKNPU -ngl 99
+  -dev FreeRKNPU -ngl 99 -f wikitext-2-raw/wiki.test.raw
 ```
 
 | Test                                        | Result            |
