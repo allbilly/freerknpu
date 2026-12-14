@@ -310,19 +310,21 @@ benchmark.
 
 ## TODO
 
-- Verify Rocket on Linux 6.18 hardware, including the 6 s submission timeout
-  and the failed-submission path. Record the kernel version and patches.
-- Audit the Rocket submission failure and teardown path before enabling it.
-- Validate userspace cache maintenance and the 64-byte line assumption, with
-  a fallback when they do not apply.
-- Add a realistic FP16 accuracy test with relative L2 and maximum absolute
+- [ ] Verify Rocket on Linux 6.18 hardware, including the 6 s submission
+  timeout and the failed-submission path. Record the kernel version and
+  patches.
+- [ ] Audit the Rocket submission failure and teardown path before enabling
+  it.
+- [ ] Validate userspace cache maintenance and the 64-byte line assumption,
+  with a fallback when they do not apply.
+- [x] Add a realistic FP16 accuracy test with relative L2 and maximum absolute
   error.
-- Add AddressSanitizer and UndefinedBehaviorSanitizer builds, and compile the
-  public header from a C translation unit.
-- Record a Rocket baseline.
-- Verify the optional RKNN comparison against an RKNN SDK build, and record
-  the SDK and runtime version with each result.
-- Review the source provenance and every line before release.
+- [ ] Add AddressSanitizer and UndefinedBehaviorSanitizer builds.
+- [x] Compile the public header from a C translation unit.
+- [ ] Record a Rocket baseline.
+- [x] Verify the optional RKNN comparison against RKNN Toolkit2 v2.5.0.
+- [ ] Record the RKNN SDK and runtime version with each benchmark result.
+- [ ] Review the source provenance and every line before release.
 
 ## License and sources
 
