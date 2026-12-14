@@ -26,7 +26,8 @@ See [board and runner evidence](rocket-stock-validation.md) for the handoff.
 | F06 | DEFERRED | Additional models outside this release. |
 | G04 | CONFIRMED | Optional RKNN sweep requires operator-supplied SDK and runtime versions; SDK unavailable locally. |
 | G08–G10 | CONFIRMED | Log median and spread, reject repeat overflow and conflicting sweep options. Minimum remains the gate. |
-| H01, J02 | DEFERRED | Human review of runtime provenance, license obligations and the separate GGML adapter required. |
+| H01 | DEFERRED | File-level lineage and the clock-script license question are checked below. Human sign-off remains required. |
+| J02 | DEFERRED | Source review of the 313-line adapter is below. Two stale claims to fix in the fork; human sign-off remains required. |
 | I01, I02, I04–I06 | CONFIRMED | Updated validation notes, README, contributor guide, clock comments, checkout assignment and C formatting. |
 | I03, J01 | DEFERRED | No v0.1.0 tag until release validation and human review. |
 | I07 | DEFERRED | Repository description and topics empty; no admin access. |
@@ -48,3 +49,49 @@ See [board and runner evidence](rocket-stock-validation.md) for the handoff.
   pinned checkout was rejected, as were `--repeats 2147483648` and a
   pass-through `--output`. The selected-driver check accepted the passing
   Rocket result and returned 77 for the skipped vendor result.
+
+## Downstream adapter review
+
+Reviewed `ggml/src/ggml-freerknpu/ggml-freerknpu.cpp` at pinned
+`6acb841bcb22cbacb5b5b4eecca30c427c9c2780` (313 lines):
+
+- Op selection matches the runtime: F16 weights, F32 activations and output,
+  no `src[2]`/`src[3]`, default precision, contiguous 2D tensors, `M=1..512`,
+  `N,K` multiples of 32, `K<=4096`.
+- Activations are converted with round-to-nearest before submission. The NEON
+  path rejects NaN, infinity and magnitudes above 65504; the scalar path uses
+  the same bound.
+- `N>4096` splits into strips that each satisfy the runtime limit. Seven of the
+  nine pinned `MUL_MAT` cases do this by passing `N=8192` with `M=2..16`, so
+  the strip path is exercised, not only the direct path. The harness labels
+  `m`/`n` opposite to the runtime, which makes the log easy to misread.
+- Prepared weights are keyed by data pointer, `N` and `K`, and re-prepared when
+  the first or last 8 bytes change. This is a heuristic that assumes weights
+  are immutable or updated at the edges. It is acceptable for GGUF inference
+  but must not be read as general cache coherence.
+- Graph context buffers are unsynchronized; correctness assumes one
+  `graph_compute` per backend instance at a time, which matches the scheduler
+  today. State it if that assumption is relied on elsewhere.
+- Any nonzero runtime result fails the graph, including the retired-device
+  `-EIO`. That is safe but has no automatic reopen.
+
+No adapter defect was confirmed for the supported operation. Two stale claims
+in the fork docs should be corrected before the RFC: `FREERKNPU_TRACE` is
+documented but no longer exists in the runtime, and the Rocket path is listed
+as untested although 9/9 `MUL_MAT` and F16 inference now pass on
+`6.18.67-current-rockchip64`.
+
+## License and provenance evidence
+
+- `LICENSE` covers the project under MIT plus the register-map notice for
+  Tomeu Vizoso's Rocket work. `LICENSES/rk3588-matmul-bench-ISC.txt` covers the
+  optional RKNN comparison. Both are installed.
+- The Rockchip RK3588 clock script credited in the README is distributed under
+  a BSD-3-clause-style license with an extra clause about bundled open source.
+  It is not copied or installed here; `scripts/clock_pin.sh` is an independent
+  implementation that only cites the reference. No Rockchip notice is required
+  while that remains true.
+- `tinygrad-npu` is MIT and is the author's own lineage credit.
+
+These checks identify the applicable files and obligations. They do not replace
+the required human review of every line and the final decision on notices.
