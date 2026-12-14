@@ -391,7 +391,8 @@ failure.
   (not in `6.18.24`).
 - [x] Verify the teardown fix on `6.18.67-current-rockchip64`: fix present,
   warning not reproduced in 10 repeated Rocket tests.
-- [ ] Compare vendor hardware results with OpenMP enabled and disabled.
+- [x] Compare vendor hardware results with OpenMP enabled and disabled
+  (local results in [the release audit](docs/release-audit.md)).
 - [x] Validate realistic FP16 accuracy for prepared and unprepared weights
   against an FP64 CPU reference.
 - [x] Verify full WikiText-2 perplexity against a CPU reference.

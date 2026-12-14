@@ -105,7 +105,7 @@ human sign-off, remain.
 
 ## Source provenance audit
 
-Audit base: current tree after `ec7b5a4`; this is not a clean-room claim.
+Audit base: current tree at `e79a800`; this is not a clean-room claim.
 Human and legal sign-off remain required.
 
 | ID | FreeRKNPU file:lines | Reference and evidence | Classification | Severity | Required action |
