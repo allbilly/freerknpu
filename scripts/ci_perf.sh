@@ -118,11 +118,12 @@ perf_gate() { # rows baseline driver
     [ -f "$baseline_file" ] || { note "  [!] no baseline: $baseline_file (run with --save-baseline to create one)"; return 1; }
     local header
     header=$(head -1 "$baseline_file")
-    printf '%s\n' "$header" | grep -q "^# freerknpu-perf 2 $drv " \
+    printf '%s\n' "$header" | grep -q "^# freerknpu-perf 3 $drv " \
         || { note "  [!] baseline format changed: rerun with --save-baseline"; return 1; }
     [ "$(baseline_field "$header" clocks)" = verified ] \
         || { note "  [!] baseline clocks are not verified: rerun with --save-baseline"; return 1; }
     check_metadata kernel "$(baseline_field "$header" kernel)" "$(uname -r)" || return 1
+    check_metadata board "$(baseline_field "$header" board)" "$board" || return 1
     check_metadata compiler "$(baseline_field "$header" compiler)" "$compiler" || return 1
     check_metadata shared "$(baseline_field "$header" shared)" "$shared" || return 1
     check_metadata openmp "$(baseline_field "$header" openmp)" "$openmp" || return 1
@@ -178,6 +179,8 @@ note ""
 
 npu_hz=$(cat /sys/class/devfreq/fdab0000.npu/cur_freq 2>/dev/null || true)
 cpu_khz=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq 2>/dev/null || true)
+board=$(tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -m1 '^rockchip,rk3588' || true)
+[ -n "$board" ] || board=unknown
 if command -v taskset > /dev/null; then affinity=4-7; else affinity=none; fi
 
 if [ "$save" = 1 ]; then
@@ -186,9 +189,9 @@ if [ "$save" = 1 ]; then
     if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
         commit=$commit-dirty
     fi
-    { printf '# freerknpu-perf 2 %s %s kernel=%s compiler=%s shared=%s openmp=%s clocks=verified npu_hz=%s cpu_khz=%s affinity=%s\n' \
+    { printf '# freerknpu-perf 3 %s %s kernel=%s board=%s compiler=%s shared=%s openmp=%s clocks=verified npu_hz=%s cpu_khz=%s affinity=%s\n' \
         "$driver" "$commit" \
-        "$(uname -r)" "$compiler" "$shared" "$openmp" \
+        "$(uname -r)" "$board" "$compiler" "$shared" "$openmp" \
         "${npu_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity"
       cat "$rows"; } > "$baseline.new" || exit 1
     mv "$baseline.new" "$baseline" || exit 1
