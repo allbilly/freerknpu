@@ -207,6 +207,16 @@ done
 perf_rows "$log" | sort -k1,1 -k2,2n -k3,3n -k4,4n -k5,5n \
     | awk '!seen[$1" "$2" "$3" "$4]++' > "$rows" || exit 1
 [ -s "$rows" ] || die "no benchmark rows"
+expected_unprepared=$(sed -n 's/^\[bench\] mode=unprepared shapes=//p' "$log" | head -1)
+expected_prepared=$(sed -n 's/^\[bench\] mode=prepared shapes=//p' "$log" | head -1)
+actual_unprepared=$(awk '$1 == "freerknpu-bench"' "$rows" | wc -l)
+actual_prepared=$(awk '$1 == "freerknpu-bench-prepared"' "$rows" | wc -l)
+[ -n "$expected_unprepared" ] && [ -n "$expected_prepared" ] \
+    || die "benchmark did not report shape coverage"
+[ "$actual_unprepared" = "$expected_unprepared" ] \
+    || die "incomplete unprepared coverage: parsed $actual_unprepared of $expected_unprepared"
+[ "$actual_prepared" = "$expected_prepared" ] \
+    || die "incomplete prepared coverage: parsed $actual_prepared of $expected_prepared"
 note "  repeats: $repeats, log: $log"
 note "  rows:    $rows"
 note ""

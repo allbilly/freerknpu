@@ -79,6 +79,7 @@ static void usage(const char *prog) {
 }
 
 static int run_unprepared(freerknpu_device *dev, const shape *shapes, size_t count, const bench_output &out) {
+    std::printf("[bench] mode=unprepared shapes=%zu\n", count);
     if (!out.quiet)
         std::printf("%-9s %4s %5s %5s %12s %10s\n", "op", "M", "N", "K", "us/call", "GFLOPS");
     for (size_t j = 0; j < count; ++j) {
@@ -150,6 +151,7 @@ static int run_unprepared(freerknpu_device *dev, const shape *shapes, size_t cou
 }
 
 static int run_prepared(freerknpu_device *dev, const shape *shapes, size_t count, const bench_output &out) {
+    std::printf("[bench] mode=prepared shapes=%zu\n", count);
     if (!out.quiet)
         std::printf("%-9s %4s %5s %5s %12s %12s %10s\n", "op", "M", "N", "K", "prepare_ms", "us/call",
                     "GFLOPS");
