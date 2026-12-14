@@ -38,6 +38,25 @@ Phase 1 correctness:
   `rocket_postclose`, or timeout messages.
 - No performance baseline was generated in Phase 1.
 
+## GitHub Actions operational evidence
+
+Checked at HEAD `2214a7c`:
+
+- `hardware.yml` has **0 recorded workflow runs**.
+- The latest `build.yml` run is `49239758860`:
+  - GCC/Clang shared/static matrix: pass
+  - sanitizers: pass
+  - llama build: pass
+  - overall: success
+- The previous `build.yml` run at `1ba16d0` completed successfully.
+- GitHub's runner-list API returns `401 Requires authentication`, so runner
+  labels and accounts could not be inspected.
+- This board has no visible `Runner.Listener`, `.runner` registration,
+  `actions.runner.*` service, GitHub CLI, token, or credential helper.
+
+No workflow routing change was made. The vendor and Rocket jobs cannot be
+verified from this board without runner registration or GitHub authentication.
+
 ## Teardown warning
 
 Observed on `6.18.24` during the test suite:
@@ -303,13 +322,13 @@ dispatch.
 
 | Step | Owner | Status |
 | ---- | ----- | ------ |
-| Infrastructure fixes | Both | complete through `1ba16d0` |
+| Infrastructure fixes | Both | complete through `2214a7c` |
 | Stock Rocket local correctness on `6.18.67` | Rocket | PASS; 10/10 Rocket, sanitizer and llama.cpp pass |
 | Stock Rocket performance on `6.18.67` | Rocket | PASS; new v4 baseline persisted for `orangepi` |
-| GitHub Actions Rocket hardware CI | Rocket | not run; runner routing and dispatch auth pending |
+| GitHub Actions Rocket hardware CI | Rocket | 0 runs; runner routing and dispatch auth pending |
 | Update shared validation document | Both | 6.18.24 results removed; 6.18.67 validation recorded |
-| Commit documentation | Both | local `c46d059`; this baseline update pending |
-| Push to `main` | Both | complete through `1ba16d0`; local baseline update pending credentials |
+| Commit documentation | Both | local `2214a7c`; this GitHub evidence update pending |
+| Push to `main` | Both | complete through `2214a7c`; local evidence update pending credentials |
 | Pull updated `main` | RKNPU | complete |
 | Vendor hardware CI | RKNPU | PASS (`2699d01`) |
 | Record vendor validation results | RKNPU | complete |
