@@ -161,7 +161,10 @@ perf_gate() { # rows baseline driver
         || { note "  [!] baseline clocks are not verified: rerun with --save-baseline"; return 1; }
     check_metadata kernel "$(baseline_field "$header" kernel)" "$(uname -r)" || return 1
     check_metadata board "$(baseline_field "$header" board)" "$board" || return 1
+    check_metadata module_sha256 "$(baseline_field "$header" module_sha256)" "$(baseline_field "$metadata" module_sha256)" || return 1
     check_metadata compiler "$(baseline_field "$header" compiler)" "$compiler" || return 1
+    check_metadata compiler_version "$(baseline_field "$header" compiler_version)" "$(baseline_field "$metadata" compiler_version)" || return 1
+    check_metadata cxx_flags "$(baseline_field "$header" cxx_flags)" "$(baseline_field "$metadata" cxx_flags)" || return 1
     check_metadata shared "$(baseline_field "$header" shared)" "$shared" || return 1
     check_metadata openmp "$(baseline_field "$header" openmp)" "$openmp" || return 1
     # Compare the configured NPU rate. The actual rate remains recorded for

@@ -91,6 +91,26 @@ commit=$(git rev-parse --short HEAD 2>/dev/null || echo no-commit)
 if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
     commit=$commit-dirty
 fi
+# bench-build.txt records the commit the binary was configured from, so a
+# sweep attributes its numbers to that build, not to the current checkout.
+checkout=$commit
+build_commit=$(tr ' ' '\n' < "$build_dir/bench-build.txt" 2>/dev/null | sed -n 's/^commit=//p' | head -1)
+if [ -n "$build_commit" ]; then
+    commit=$build_commit
+    if [ "${build_commit%-dirty}" != "${checkout%-dirty}" ]; then
+        printf '[!] binary built from %s but the checkout is %s; recording both\n' \
+            "$build_commit" "$checkout" >&2
+        stale=1
+    fi
+fi
+binary_sha=$(sha256sum "$binary" 2>/dev/null | cut -d' ' -f1)
+newest_source=$(git ls-files -z -- '*.c' '*.cpp' '*.h' CMakeLists.txt 2>/dev/null \
+    | xargs -0 -r stat -c %Y 2>/dev/null | sort -n | tail -1)
+binary_mtime=$(stat -c %Y "$binary" 2>/dev/null || true)
+if [ -n "$newest_source" ] && [ -n "$binary_mtime" ] && [ "$newest_source" -gt "$binary_mtime" ]; then
+    printf '[!] benchmark binary is older than the tracked sources; recording stale_build=1\n' >&2
+    stale=1
+fi
 npu_hz=$(cat /sys/class/devfreq/fdab0000.npu/cur_freq 2>/dev/null || true)
 npu_dt=$(od -An -tu4 --endian=big /proc/device-tree/npu@fdab0000/assigned-clock-rates 2>/dev/null | tr -d ' \n')
 npu_cfg=$(cat /sys/class/devfreq/fdab0000.npu/max_freq 2>/dev/null ||
@@ -128,8 +148,8 @@ args+=("${pass[@]}")
 {
     printf '# freerknpu-sweep 1\n'
     printf '# %s\n' "$metadata"
-    printf '# commit=%s kernel=%s driver=%s compiler=%s shared=%s openmp=%s clocks=verified npu_hz=%s cpu_khz=%s affinity=%s repeats=%s\n' \
-        "$commit" "$kernel" "$driver" "$compiler" "$shared" "$openmp" \
+    printf '# commit=%s checkout=%s stale_build=%s binary_sha256=%s kernel=%s driver=%s compiler=%s shared=%s openmp=%s clocks=verified npu_hz=%s cpu_khz=%s affinity=%s repeats=%s\n' \
+        "$commit" "$checkout" "${stale:-0}" "${binary_sha:-unknown}" "$kernel" "$driver" "$compiler" "$shared" "$openmp" \
         "${npu_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity" "$repeats"
     cat "$tmp"
 } > "$output" || exit 1
@@ -158,8 +178,9 @@ if [ "$rknn" = 1 ]; then
     {
         printf '# freerknpu-sweep 1\n'
         printf '# %s sdk_version=%s runtime_version=%s\n' "$metadata" "$RKNN_SDK_VERSION" "$RKNN_RUNTIME_VERSION"
-        printf '# commit=%s kernel=%s backend=rknn driver=rknnrt clocks=verified npu_hz=%s cpu_khz=%s affinity=%s repeats=%s\n' \
-            "$commit" "$kernel" "${npu_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity" "$repeats"
+        printf '# commit=%s checkout=%s stale_build=%s binary_sha256=%s kernel=%s backend=rknn driver=rknnrt clocks=verified npu_hz=%s cpu_khz=%s affinity=%s repeats=%s\n' \
+            "$commit" "$checkout" "${stale:-0}" "$(sha256sum "$rknn_bin" | cut -d' ' -f1)" "$kernel" \
+            "${npu_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity" "$repeats"
         cat "$rknn_tmp"
     } > "$rknn_csv" || exit 1
     printf '[ok] RKNN CSV: %s\n' "$rknn_csv"

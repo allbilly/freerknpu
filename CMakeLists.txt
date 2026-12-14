@@ -89,8 +89,23 @@ if(FREERKNPU_BUILD_EXAMPLES)
     string(TOUPPER "${CMAKE_BUILD_TYPE}" config)
     string(STRIP "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${config}}" bench_flags)
     string(REPLACE " " "%20" bench_flags "${bench_flags}")
+    # Record the commit the binary was built from, so a sweep attributes its
+    # numbers to that build rather than to whatever checkout is current.
+    execute_process(COMMAND git rev-parse --short HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE bench_commit OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(NOT bench_commit)
+        set(bench_commit unknown)
+    else()
+        execute_process(COMMAND git status --porcelain
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE bench_dirty ERROR_QUIET)
+        if(bench_dirty)
+            string(APPEND bench_commit "-dirty")
+        endif()
+    endif()
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bench-build.txt"
-        "compiler_version=${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION} build=${CMAKE_BUILD_TYPE} cxx_flags=${bench_flags}\n")
+        "commit=${bench_commit} compiler_version=${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION} build=${CMAKE_BUILD_TYPE} cxx_flags=${bench_flags}\n")
     add_executable(freerknpu-bench examples/bench.cpp)
     target_compile_features(freerknpu-bench PRIVATE cxx_std_17)
     target_link_libraries(freerknpu-bench PRIVATE freerknpu)

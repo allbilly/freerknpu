@@ -245,7 +245,7 @@ int main(int argc, char **argv) {
     const char *driver = nullptr;
     const char *output_path = nullptr;
     weight_mode mode = weight_mode::unprepared;
-    bool mode_set = false, sweep = false;
+    bool mode_set = false, sweep = false, shapes_set = false;
     int repeats = 0;
     std::vector<uint32_t> m_vals = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512};
     std::vector<uint32_t> n_vals = {32, 64, 128, 256, 512, 1024, 2048, 4096};
@@ -301,20 +301,28 @@ int main(int argc, char **argv) {
                 usage(argv[0]);
                 return 2;
             }
+            shapes_set = true;
         } else if (!std::strcmp(arg, "--n")) {
             if (++i >= argc || !parse_list(argv[i], n_vals)) {
                 usage(argv[0]);
                 return 2;
             }
+            shapes_set = true;
         } else if (!std::strcmp(arg, "--k")) {
             if (++i >= argc || !parse_list(argv[i], k_vals)) {
                 usage(argv[0]);
                 return 2;
             }
+            shapes_set = true;
         } else {
             usage(argv[0]);
             return 2;
         }
+    }
+
+    if (!sweep && shapes_set) {
+        usage(argv[0]);
+        return 2;
     }
 
     if (sweep) {
@@ -396,7 +404,12 @@ int main(int argc, char **argv) {
     }
 
     freerknpu_close(dev);
-    if (csv)
-        std::fclose(csv);
+    if (csv) {
+        const bool write_failed = std::ferror(csv) != 0;
+        if (std::fclose(csv) != 0 || write_failed) {
+            std::perror(output_path);
+            return 1;
+        }
+    }
     return 0;
 }

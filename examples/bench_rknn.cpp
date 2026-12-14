@@ -222,6 +222,12 @@ int main(int argc, char **argv) {
                     }
                 }
             }
-    std::fclose(csv);
+    {
+        const bool write_failed = std::ferror(csv) != 0;
+        if (std::fclose(csv) != 0 || write_failed) {
+            std::perror(csv_path);
+            return 1;
+        }
+    }
     return 0;
 }

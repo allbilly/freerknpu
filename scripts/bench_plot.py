@@ -369,20 +369,20 @@ def main():
         X, Y = np.meshgrid(n_vals, k_vals)
 
         fig = plt.figure(figsize=(12, 4.8))
-        for panel, (z, label, cmap) in enumerate(
+        for panel, (z, zlabel, cmap) in enumerate(
             ((gflops, "GFLOPS", "viridis"), (latency, "latency (us)", "magma")), start=1
         ):
             ax = fig.add_subplot(1, 2, panel, projection="3d")
             ax.plot_surface(X, Y, z, cmap=cmap, linewidth=0, antialiased=True)
             ax.set_xlabel("N")
             ax.set_ylabel("K")
-            ax.set_zlabel(label)
+            ax.set_zlabel(zlabel)
             ax.set_xlim(min(all_n), max(all_n))
             ax.set_ylim(min(all_k), max(all_k))
-            ax.set_title(f"M={m} {label}")
+            ax.set_title(f"M={m} {zlabel}")
         fig.suptitle(f"{backend} driver={driver} mode={mode} M={m} (min latency, clocks: {label})")
         fig.tight_layout()
-        name = f"sweep_{backend}_{mode}_m{m}.png".replace("/", "_").replace(" ", "_")
+        name = f"sweep_{backend}_{driver}_{mode}_m{m}.png".replace("/", "_").replace(" ", "_")
         path = os.path.join(args.output, name)
         fig.savefig(path, dpi=120)
         plt.close(fig)

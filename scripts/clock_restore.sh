@@ -22,8 +22,12 @@ if [ ! -e "$npu" ] && [ -e "$rocket_driver" ]; then
     mainline=1
 fi
 
-gpu_min=$(tr ' ' '\n' < "$gpu/available_frequencies" | sort -n | head -1)
-gpu_max=$(tr ' ' '\n' < "$gpu/available_frequencies" | sort -n | tail -1)
+gpu_min=
+gpu_max=
+if [ -e "$gpu" ]; then
+    gpu_min=$(tr ' ' '\n' < "$gpu/available_frequencies" | sort -n | head -1)
+    gpu_max=$(tr ' ' '\n' < "$gpu/available_frequencies" | sort -n | tail -1)
+fi
 dmc_min=
 dmc_max=
 if [ -e "$dmc" ]; then
@@ -47,16 +51,24 @@ if [ "$mainline" = 1 ]; then
         echo 0 > "$rocket_param"
     fi
 else
-    npu_min=$(tr ' ' '\n' < "$npu/available_frequencies" | sort -n | head -1)
-    npu_max=$(tr ' ' '\n' < "$npu/available_frequencies" | sort -n | tail -1)
-    echo rknpu_ondemand > "$npu/governor"
-    echo "$npu_min" > "$npu/min_freq"
-    echo "$npu_max" > "$npu/max_freq"
+    if [ -e "$npu" ]; then
+        npu_min=$(tr ' ' '\n' < "$npu/available_frequencies" | sort -n | head -1)
+        npu_max=$(tr ' ' '\n' < "$npu/available_frequencies" | sort -n | tail -1)
+        echo rknpu_ondemand > "$npu/governor"
+        echo "$npu_min" > "$npu/min_freq"
+        echo "$npu_max" > "$npu/max_freq"
+    else
+        echo "  NPU: no devfreq device and no rocket driver; skipped."
+    fi
 fi
 
-echo simple_ondemand > "$gpu/governor"
-echo "$gpu_min" > "$gpu/min_freq"
-echo "$gpu_max" > "$gpu/max_freq"
+if [ -n "$gpu_min" ]; then
+    echo simple_ondemand > "$gpu/governor"
+    echo "$gpu_min" > "$gpu/min_freq"
+    echo "$gpu_max" > "$gpu/max_freq"
+else
+    echo "  GPU: no GPU devfreq on this kernel; skipped."
+fi
 
 if [ -n "$dmc_min" ]; then
     echo dmc_ondemand > "$dmc/governor"
@@ -71,4 +83,8 @@ echo "$p4_max" > "$cpu/cpufreq/policy4/scaling_max_freq"
 echo ondemand > "$cpu/cpufreq/policy6/scaling_governor"
 echo "$p6_max" > "$cpu/cpufreq/policy6/scaling_max_freq"
 
-echo 0 | tee "$cpu"/cpu{0..7}/cpuidle/state1/disable > /dev/null
+for c in "$cpu"/cpu{0..7}/cpuidle/state1/disable; do
+    if [ -w "$c" ]; then
+        echo 0 > "$c"
+    fi
+done
