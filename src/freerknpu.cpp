@@ -345,7 +345,7 @@ struct freerknpu_device {
     vendor_submit cached_submit{};
     freerknpu_weight *weights = nullptr;
 
-    // A failed vendor submit can leave the kernel owning the GEM objects.
+    // A failed submit can leave the kernel owning the GEM objects.
     // Unmap the CPU view and drop the handle without closing it; the fd
     // teardown releases the kernel objects. Clear buf so a second release
     // cannot unmap it again.
@@ -626,11 +626,16 @@ struct freerknpu_device {
             submit.job_struct_size = sizeof(job);
             if (int rc = sync(weight, true))
                 return rc;
-            if (int rc = drm_ioctl(fd, _IOW('d', 0x41, rocket_submit), &submit))
+            if (int rc = drm_ioctl(fd, _IOW('d', 0x41, rocket_submit), &submit)) {
+                submit_failed = true;
                 return rc;
+            }
             for (buffer *buf : {&output_buf, &command_buf, &input_buf, &weight}) {
-                if (int rc = sync(*buf, false))
+                if (int rc = sync(*buf, false)) {
+                    // The job was submitted, so the kernel may still own the BOs.
+                    submit_failed = true;
                     return rc;
+                }
             }
         } else {
             vendor_submit submit = cached_submit;
