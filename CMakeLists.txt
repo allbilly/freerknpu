@@ -72,6 +72,9 @@ if(BUILD_TESTING)
     target_link_options(test-runtime PRIVATE -Wl,--wrap=ioctl,--wrap=open,--wrap=fopen,--wrap=readlink)
     target_link_options(test-runtime PRIVATE -Wl,--wrap=__readlink_chk)
     add_test(NAME runtime COMMAND test-runtime)
+    set_tests_properties(
+        runtime PROPERTIES ENVIRONMENT
+                           "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan.supp")
 
     add_executable(test-matmul tests/matmul.cpp)
     target_compile_features(test-matmul PRIVATE cxx_std_17)
