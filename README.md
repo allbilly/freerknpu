@@ -266,6 +266,28 @@ scripts/bench_sweep.sh --rknn --binary build-rknn/freerknpu-bench
 - The comparison is prepared-only, so `--rknn` with `--weight-mode unprepared`
   is skipped. Compare only within one RKNN SDK and runtime version.
 
+### llama.cpp
+
+The downstream backend is in
+[allbilly/llama.cpp](https://github.com/allbilly/llama.cpp). Results use
+`SmolLM2-135M-Instruct-f16.gguf` from
+`bartowski/SmolLM2-135M-Instruct-GGUF` (134.52M parameters, F16) and four
+pinned A76 cores. The pplx runs use `-c 512 -t 4`; `llama-bench` uses
+`-p 512 -n 128 -r 3 -t 4`:
+
+| Test | Result |
+| ---- | ------ |
+| `llama-bench` pp512 | 290.93 ± 0.87 t/s |
+| `llama-bench` tg128 | 51.03 ± 1.07 t/s |
+| WikiText-2 pplx, 592 chunks, FreeRKNPU | 18.6761 ± 0.14302 |
+| WikiText-2 pplx, 592 chunks, CPU | 18.6763 ± 0.14303 |
+
+The CPU reference uses `-ngl 0`; the NPU run uses `-dev FreeRKNPU -ngl 99`.
+CPU and NPU pplx agree within 0.0002. Flash Attention runs on the CPU because
+FreeRKNPU does not implement it, so the NPU pplx run is not a pure-NPU
+measurement. The NPU pplx run took 20m22s and the CPU run 9m14s, so full-model
+pplx is not yet faster on the NPU.
+
 ## Development and CI
 
 The commands above are the public build interface. For development and CI,
@@ -317,14 +339,18 @@ benchmark.
   it.
 - [ ] Validate userspace cache maintenance and the 64-byte line assumption,
   with a fallback when they do not apply.
-- [x] Add a realistic FP16 accuracy test with relative L2 and maximum absolute
-  error.
+- [x] Validate realistic FP16 accuracy for prepared and unprepared weights
+  against an FP64 CPU reference.
+- [x] Verify full WikiText-2 perplexity against a CPU reference.
+- [ ] Test multiple F16 model architectures.
+- [ ] Test long-running inference stability.
 - [ ] Add AddressSanitizer and UndefinedBehaviorSanitizer builds.
 - [x] Compile the public header from a C translation unit.
 - [ ] Record a Rocket baseline.
 - [x] Verify the optional RKNN comparison against RKNN Toolkit2 v2.5.0.
 - [ ] Record the RKNN SDK and runtime version with each benchmark result.
 - [ ] Review the source provenance and every line before release.
+- [ ] Publish a versioned release.
 
 ## License and sources
 
