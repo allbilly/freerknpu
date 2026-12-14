@@ -132,7 +132,7 @@ the upstream kernel race above.
 
 ## Clock detection fix
 
-`~/prepare_clocks_rk3588.sh` now identifies Rocket through the bound platform
+`scripts/clock_pin.sh` now identifies Rocket through the bound platform
 driver, not through `rocket_npu_clk_hz`:
 
 - stock Rocket: no NPU control; leave the rate unchanged. An unprivileged
