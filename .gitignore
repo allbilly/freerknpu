@@ -2,3 +2,4 @@ build*/
 .ci/
 *.so
 *.a
+scripts/__pycache__/
