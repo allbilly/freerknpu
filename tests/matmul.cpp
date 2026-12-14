@@ -283,6 +283,33 @@ static bool precision(freerknpu_device *dev) {
     return true;
 }
 
+static bool lifecycle(const char *driver) {
+    for (int iteration = 0; iteration < 4; ++iteration) {
+        freerknpu_device *dev = nullptr;
+        if (freerknpu_open(&dev, driver))
+            return false;
+        std::vector<uint16_t> a(32, 0x3c00), w(32 * 32, 0x3800);
+        std::vector<float> out(32, NAN);
+        freerknpu_weight *weight = nullptr;
+        bool ok = freerknpu_matmul(dev, 1, 32, 32, a.data(), w.data(), out.data()) == 0 &&
+                  std::all_of(out.begin(), out.end(), [](float x) { return x == 16.0f; });
+        if (ok) {
+            ok = freerknpu_weight_prepare(dev, 32, 32, w.data(), &weight) == 0 && weight;
+            std::fill(out.begin(), out.end(), NAN);
+        }
+        if (ok)
+            ok = freerknpu_matmul_prepared(dev, 1, a.data(), weight, out.data()) == 0 &&
+                 std::all_of(out.begin(), out.end(), [](float x) { return x == 16.0f; });
+        freerknpu_weight_free(dev, weight);
+        freerknpu_close(dev);
+        if (!ok) {
+            std::fprintf(stderr, "lifecycle iteration %d failed\n", iteration);
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool mapping_failure(freerknpu_device *dev) {
     uint16_t a[32]{}, w[32 * 32]{};
     float out[32]{};
@@ -346,7 +373,7 @@ int main(int argc, char **argv) {
         {176, 128, 1536}, {1, 192, 576},   {288, 512, 1536}, {304, 544, 1536}, {512, 576, 1536},
         {1, 576, 1536},   {512, 192, 576}, {257, 192, 576},
     };
-    bool ok = rejects_invalid(dev) && precision(dev);
+    bool ok = rejects_invalid(dev) && precision(dev) && lifecycle(argv[1]);
     for (Shape shape : shapes) {
         if (!ok)
             break;
