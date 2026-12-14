@@ -17,6 +17,10 @@
 #include <unistd.h>
 
 // Command word layout: type[63:48] | value[47:16] | register[15:0].
+// regcfg_amount counts the 108 64-bit register words emitted by the program
+// table below, summed in order:
+// 1+1+1+1+1+3+7+2+8+7+2+1+18+4+1+3+2+4+12+7+8+2+12 = 108.
+// The four-word PC trailer is separate, so a command buffer is 112 words.
 static constexpr uint32_t vendor_task_words = 108;
 static constexpr uint32_t command_trailer_words = 4;
 static constexpr uint32_t command_words = vendor_task_words + command_trailer_words;

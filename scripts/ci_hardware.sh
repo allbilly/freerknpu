@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # Validate FreeRKNPU on RK3588.
 #
-# Usage: scripts/ci_hardware.sh [--driver rknpu|rocket] [--save-baseline]
+# Usage: scripts/ci_hardware.sh [--driver auto|rknpu|rocket] [--save-baseline]
+#
+# Without --driver, auto tries each driver in order: rknpu, then rocket.
 #
 # Exit codes: 0 passed, 1 failed, 77 hardware or driver unavailable.
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
 
-driver=rknpu
+driver=auto
 save=0
 build_dir=.ci/build
 
@@ -24,8 +26,8 @@ while [ $# -gt 0 ]; do
 done
 
 case $driver in
-    rknpu|rocket) ;;
-    *) die "driver must be rknpu or rocket" ;;
+    auto|rknpu|rocket) ;;
+    *) die "driver must be auto, rknpu or rocket" ;;
 esac
 
 require_rk3588() {
@@ -44,10 +46,25 @@ require_rk3588 || exit 77
 # performance gate.
 # ci_build.sh runs the api, c-api, rknpu and rocket CTest cases.
 scripts/ci_build.sh || exit 1
-grep -qE "Test #[0-9]+: $driver .*Passed" "$build_dir/test.log" || {
-    note "[?] $driver did not pass CTest; hardware not verified"
-    exit 77
-}
+
+if [ "$driver" = auto ]; then
+    for candidate in rknpu rocket; do
+        if grep -qE "Test #[0-9]+: $candidate .*Passed" "$build_dir/test.log"; then
+            driver=$candidate
+            break
+        fi
+    done
+    if [ "$driver" = auto ]; then
+        note "[?] no driver passed CTest; hardware not verified"
+        exit 77
+    fi
+    note "[i] auto-detected driver: $driver"
+else
+    grep -qE "Test #[0-9]+: $driver .*Passed" "$build_dir/test.log" || {
+        note "[?] $driver did not pass CTest; hardware not verified"
+        exit 77
+    }
+fi
 
 perf_args=(--build-dir "$build_dir" --driver "$driver")
 [ "$save" = 1 ] && perf_args+=(--save-baseline)
