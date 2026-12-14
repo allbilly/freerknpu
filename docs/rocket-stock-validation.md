@@ -229,14 +229,23 @@ labels it as DT-fixed. A root check remains the way to read the actual rate.
 | ASan + UBSan on `6.18.67` | pass; Rocket 66.10 s |
 | llama.cpp integration on `6.18.67` | pass; 9/9 `MUL_MAT`, F16 |
 | llama.cpp smoke on `6.18.67` | 98.95 tok/s prompt, 4.36 tok/s generation |
-| Stock Rocket performance on `6.18.67` | not run; no baseline generated |
+| Stock Rocket performance on `6.18.67` | pass; new v4 baseline |
+| Persistent v4 baseline | recorded for `orangepi`; runner account pending |
 | GitHub Actions Rocket hardware CI | not run; runner routing and dispatch auth pending |
-| Kernel warnings on `6.18.67` | none in Phase 1 |
+| Kernel warnings on `6.18.67` | none |
 
-The prior v4 Rocket baseline was recorded on `6.18.24`. It is invalid for the
-current kernel because the baseline metadata includes the kernel version;
-`ci_perf.sh` will reject it. Do not treat it as the current persistent
-baseline.
+The prior 6.18.24 baseline was invalid for the new kernel and was removed. The
+new baseline is:
+
+```text
+# freerknpu-perf 4 rocket c46d059 kernel=6.18.67-current-rockchip64 ...
+clocks=verified npu_cfg_hz=200000000 npu_cur_hz=200000000
+sha256 ab021788a2ee73bb25af9704b86b439e39b21331b6edbdd134a92469180d09de
+```
+
+It is persisted at `~/.local/state/freerknpu/rocket.tsv` and restored through
+the local performance gate. Both NPU fields are the fixed-DT fallback in the
+unprivileged gate; a root check verified the actual 200 MHz rate.
 
 ## Submission failure and timeout coverage
 
@@ -294,17 +303,17 @@ dispatch.
 
 | Step | Owner | Status |
 | ---- | ----- | ------ |
-| Infrastructure fixes | Both | complete through `88d3bcd` |
+| Infrastructure fixes | Both | complete through `1ba16d0` |
 | Stock Rocket local correctness on `6.18.67` | Rocket | PASS; 10/10 Rocket, sanitizer and llama.cpp pass |
-| Stock Rocket performance on `6.18.67` | Rocket | not run; old 6.18.24 baseline invalid |
+| Stock Rocket performance on `6.18.67` | Rocket | PASS; new v4 baseline persisted for `orangepi` |
 | GitHub Actions Rocket hardware CI | Rocket | not run; runner routing and dispatch auth pending |
-| Update shared validation document | Both | 6.18.24 results removed; 6.18.67 Phase 1 recorded |
-| Commit documentation | Both | local `49c6cc1`; this cleanup pending |
-| Push to `main` | Both | complete through `88d3bcd`; local cleanup pending credentials |
+| Update shared validation document | Both | 6.18.24 results removed; 6.18.67 validation recorded |
+| Commit documentation | Both | local `c46d059`; this baseline update pending |
+| Push to `main` | Both | complete through `1ba16d0`; local baseline update pending credentials |
 | Pull updated `main` | RKNPU | complete |
 | Vendor hardware CI | RKNPU | PASS (`2699d01`) |
 | Record vendor validation results | RKNPU | complete |
-| Freeze infrastructure | Both | frozen; runner routing and new Rocket baseline pending |
+| Freeze infrastructure | Both | frozen; runner routing and GitHub dispatch pending |
 
 Hardware runner routing remains **unverified and unchanged**: this board has no
 visible runner registration, so the workflow still uses
@@ -314,9 +323,11 @@ runner routing is confirmed.
 
 ### Rocket handoff verification
 
-- The old v4 baseline was recorded on `6.18.24` and is invalid for `6.18.67`
-  because the kernel version is part of the baseline metadata.
-- No new performance baseline was generated in Phase 1.
+- The old `6.18.24` baseline was removed. A new v4 baseline was generated on
+  `6.18.67` (sha256
+  `ab021788a2ee73bb25af9704b86b439e39b21331b6edbdd134a92469180d09de`),
+  persisted for `orangepi`, restored, and accepted by the local gate.
+- The root clock check on `6.18.67` reports the actual NPU rate as 200 MHz.
 - The self-hosted runner process and labels are not visible from this board, so
   the runner account and `HOME` remain unconfirmed.
 - Workflow dispatch could not be run because this board has no GitHub CLI,
@@ -324,11 +335,11 @@ runner routing is confirmed.
 
 ## Remaining work
 
-1. Stock Rocket reports the fixed DT NPU rate of 0.200 GHz. A root actual-rate
-   read on `6.18.67` was not part of Phase 1.
-2. After Phase 3, run the two GitHub Actions dispatches for `rocket`:
-   `save_baseline=true`, then `save_baseline=false`. Verify the new 6.18.67
-   baseline and restoration through the gate.
+1. ~~Read the actual NPU rate on `6.18.67`.~~ Verified: 0.200 GHz.
+2. After confirming runner routing, account and `HOME`, run the two GitHub
+   Actions dispatches for `rocket`: `save_baseline=true`, then
+   `save_baseline=false`. Verify the new 6.18.67 baseline and restoration
+   through the gate.
 3. Run the CTest timeout/submission-failure coverage explicitly.
 4. If the patched comparison is pursued, run the 2^3 ablation above only after
    safe all-core runtime-resume and exact-rate verification are in place.
