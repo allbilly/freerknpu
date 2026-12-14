@@ -40,13 +40,13 @@ scripts/ci_hardware.sh
 # --save-baseline: first run or an intentional baseline update only.
 ```
 
-Orange Pi 5 (RK3588S), vendor `rknpu`, kernel `6.1.99-rockchip-rk3588`, clocks
-pinned with `scripts/clock_pin.sh`. `--weight-mode prepared` keeps preparation
-outside the timed call. Each row is the fastest of three runs.
-
 Without `--driver`, the benchmark selects the driver whose correctness test
 passed. Pass `--driver rknpu` or `--driver rocket` to pin one, for example to
 compare a specific driver's baseline.
+
+The matmul rows are the vendor `rknpu` case from the environment table below,
+with clocks pinned by `scripts/clock_pin.sh`. `--weight-mode prepared` keeps
+preparation outside the timed call, and each row is the fastest of three runs.
 
 | Shape      | M   | N    | K    | us/call | GFLOPS |
 | ---------- | --- | ---- | ---- | ------- | ------ |
