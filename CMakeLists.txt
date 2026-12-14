@@ -9,6 +9,10 @@ if(FREERKNPU_WERROR)
 endif()
 option(BUILD_SHARED_LIBS "Build shared library" ON)
 option(FREERKNPU_BUILD_EXAMPLES "Build examples" OFF)
+find_path(FREERKNPU_DRM_INCLUDE_DIR NAMES libdrm/drm.h)
+if(NOT FREERKNPU_DRM_INCLUDE_DIR)
+    message(FATAL_ERROR "Missing libdrm/drm.h: install libdrm-dev or pass -DFREERKNPU_DRM_INCLUDE_DIR=<dir>")
+endif()
 add_library(freerknpu src/freerknpu.cpp)
 add_library(freerknpu::freerknpu ALIAS freerknpu)
 set_target_properties(freerknpu PROPERTIES
@@ -17,8 +21,10 @@ set_target_properties(freerknpu PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION 0)
 target_compile_features(freerknpu PRIVATE cxx_std_17)
-target_include_directories(freerknpu PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-                                           $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_include_directories(freerknpu
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+           $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PRIVATE ${FREERKNPU_DRM_INCLUDE_DIR})
 find_package(Threads REQUIRED)
 target_link_libraries(freerknpu PRIVATE Threads::Threads)
 option(FREERKNPU_OPENMP "Enable parallel RK3588 transfers with userspace cache maintenance" ON)
@@ -64,13 +70,13 @@ if(BUILD_TESTING)
     # with file-backed buffers, without exporting test hooks in the library.
     add_executable(test-runtime tests/runtime.cpp)
     target_compile_features(test-runtime PRIVATE cxx_std_17)
-    target_include_directories(test-runtime PRIVATE include)
+    target_include_directories(test-runtime PRIVATE include ${FREERKNPU_DRM_INCLUDE_DIR})
     target_link_libraries(test-runtime PRIVATE Threads::Threads)
     if(FREERKNPU_NEEDS_OPENMP)
         target_link_libraries(test-runtime PRIVATE OpenMP::OpenMP_CXX)
     endif()
     target_link_options(test-runtime PRIVATE -Wl,--wrap=ioctl,--wrap=open,--wrap=fopen,--wrap=readlink)
-    target_link_options(test-runtime PRIVATE -Wl,--wrap=__readlink_chk)
+    target_link_options(test-runtime PRIVATE -Wl,--wrap=__open_2,--wrap=__readlink_chk)
     add_test(NAME runtime COMMAND test-runtime)
     set_tests_properties(
         runtime PROPERTIES ENVIRONMENT
@@ -89,24 +95,19 @@ if(FREERKNPU_BUILD_EXAMPLES)
     string(TOUPPER "${CMAKE_BUILD_TYPE}" config)
     string(STRIP "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${config}}" bench_flags)
     string(REPLACE " " "%20" bench_flags "${bench_flags}")
-    # Record the commit the binary was built from, so a sweep attributes its
-    # numbers to that build rather than to whatever checkout is current.
-    execute_process(COMMAND git rev-parse --short HEAD
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        OUTPUT_VARIABLE bench_commit OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-    if(NOT bench_commit)
-        set(bench_commit unknown)
-    else()
-        execute_process(COMMAND git status --porcelain
-            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-            OUTPUT_VARIABLE bench_dirty ERROR_QUIET)
-        if(bench_dirty)
-            string(APPEND bench_commit "-dirty")
-        endif()
-    endif()
-    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bench-build.txt"
-        "commit=${bench_commit} compiler_version=${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION} build=${CMAKE_BUILD_TYPE} cxx_flags=${bench_flags}\n")
+    # Record the commit at build time so incremental rebuilds refresh
+    # bench-build.txt rather than keeping the commit from configure time.
+    add_custom_target(freerknpu-bench-build ALL
+        COMMAND ${CMAKE_COMMAND}
+            "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            "-DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/bench-build.txt"
+            "-DCOMPILER_VERSION=${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}"
+            "-DBUILD_TYPE=${CMAKE_BUILD_TYPE}"
+            "-DCXX_FLAGS=${bench_flags}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/write_bench_build.cmake"
+        BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/bench-build.txt")
     add_executable(freerknpu-bench examples/bench.cpp)
+    add_dependencies(freerknpu-bench freerknpu-bench-build)
     target_compile_features(freerknpu-bench PRIVATE cxx_std_17)
     target_link_libraries(freerknpu-bench PRIVATE freerknpu)
 endif()

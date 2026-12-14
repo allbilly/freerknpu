@@ -51,6 +51,8 @@ cmake --install "$dir" --prefix "$prefix" > "$dir/install.log" 2>&1 || { tail -2
 if [ -f "$dir/install_manifest.txt" ]; then
     grep -E '\.(so|a)$' "$dir/install_manifest.txt" | sed 's/^/  library: /'
 fi
+cc=$(sed -n 's/^CMAKE_C_COMPILER:[^=]*=//p' "$dir/CMakeCache.txt")
+c_flags=$(sed -n 's/^CMAKE_C_FLAGS:[^=]*=//p' "$dir/CMakeCache.txt")
 cxx=$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$dir/CMakeCache.txt")
 cxx_flags=$(sed -n 's/^CMAKE_CXX_FLAGS:[^=]*=//p' "$dir/CMakeCache.txt")
 exe_flags=$(sed -n 's/^CMAKE_EXE_LINKER_FLAGS:[^=]*=//p' "$dir/CMakeCache.txt")
@@ -58,6 +60,9 @@ consumer_args=()
 [ -n "$cxx" ] && consumer_args+=(-DCMAKE_CXX_COMPILER="$cxx")
 [ -n "$cxx_flags" ] && consumer_args+=(-DCMAKE_CXX_FLAGS="$cxx_flags")
 [ -n "$exe_flags" ] && consumer_args+=(-DCMAKE_EXE_LINKER_FLAGS="$exe_flags")
+consumer_c_args=("${consumer_args[@]}")
+[ -n "$cc" ] && consumer_c_args+=(-DCMAKE_C_COMPILER="$cc")
+[ -n "$c_flags" ] && consumer_c_args+=(-DCMAKE_C_FLAGS="$c_flags")
 cmake -S tests/consumer -B "$consumer" \
     -Dfreerknpu_DIR="$prefix/lib/cmake/freerknpu" \
     "${consumer_args[@]}" > "$dir/consumer.log" 2>&1 || { tail -20 "$dir/consumer.log"; exit 1; }
@@ -68,7 +73,8 @@ note "  [ok] consumer"
 # A C-only project must be able to consume the installed package, including
 # the static library, through the same generated CMake config.
 cmake -S tests/consumer-c -B "$consumer_c" \
-    -Dfreerknpu_DIR="$prefix/lib/cmake/freerknpu" > "$dir/consumer-c.log" 2>&1 \
+    -Dfreerknpu_DIR="$prefix/lib/cmake/freerknpu" \
+    "${consumer_c_args[@]}" > "$dir/consumer-c.log" 2>&1 \
     || { tail -20 "$dir/consumer-c.log"; exit 1; }
 cmake --build "$consumer_c" -j"$jobs" >> "$dir/consumer-c.log" 2>&1 \
     || { tail -20 "$dir/consumer-c.log"; exit 1; }

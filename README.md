@@ -98,7 +98,7 @@ The [C API](include/freerknpu.h) computes `C = A W^T` synchronously.
 | W     | N × K      | `uint16_t` binary16 |
 | C     | M × N      | `float`             |
 
-`uint16_t` holds FP16 bit pattern, not an integer value;
+`uint16_t` holds FP16 bit pattern, not an integer value.
 
 - M is 1 to 512. N and K are multiples of 32 from 32 to 4096.
 - Functions return 0 or a negative errno.
@@ -154,4 +154,4 @@ adapted from the author's `allbilly/tinygrad-npu` fork's `_matmul_body` and
   learned about this NPU. No code was imported.
 - Sweep workflow and RKNN matmul setup:
   [rk3588-matmul-bench](https://github.com/marty1885/rk3588-matmul-bench)
-  (ISC). The notice is in `LICENSES/rk3588-matmul-bench-ISC.txt`.w
+  (ISC). The notice is in `LICENSES/rk3588-matmul-bench-ISC.txt`.

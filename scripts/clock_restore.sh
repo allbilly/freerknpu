@@ -18,25 +18,50 @@ rocket_devices=(
 )
 mainline=0
 
-if [ ! -e "$npu" ] && [ -e "$rocket_driver" ]; then
+rocket_bound=0
+for d in "${rocket_devices[@]}"; do
+    if [ -e "$rocket_driver/${d##*/}" ]; then
+        rocket_bound=1
+    fi
+done
+if [ ! -e "$npu" ] && [ "$rocket_bound" = 1 ]; then
     mainline=1
 fi
+
+sorted_freqs() {
+    tr -s '[:space:]' '\n' < "$1" | grep -E '^[0-9]+$' | sort -n
+}
+
+restore_cpu_gov() {
+    local policy=$1 gov
+    local avail
+    avail=$(cat "$policy/scaling_available_governors" 2>/dev/null || true)
+    for gov in ondemand schedutil; do
+        case " $avail " in
+            *" $gov "*)
+                echo "$gov" > "$policy/scaling_governor"
+                return 0
+                ;;
+        esac
+    done
+    echo "  ${policy##*/}: neither ondemand nor schedutil available; leaving governor unchanged."
+}
 
 gpu_min=
 gpu_max=
 if [ -e "$gpu" ]; then
-    gpu_min=$(tr ' ' '\n' < "$gpu/available_frequencies" | sort -n | head -1)
-    gpu_max=$(tr ' ' '\n' < "$gpu/available_frequencies" | sort -n | tail -1)
+    gpu_min=$(sorted_freqs "$gpu/available_frequencies" | head -1)
+    gpu_max=$(sorted_freqs "$gpu/available_frequencies" | tail -1)
 fi
 dmc_min=
 dmc_max=
 if [ -e "$dmc" ]; then
-    dmc_min=$(tr ' ' '\n' < "$dmc/available_frequencies" | sort -n | head -1)
-    dmc_max=$(tr ' ' '\n' < "$dmc/available_frequencies" | sort -n | tail -1)
+    dmc_min=$(sorted_freqs "$dmc/available_frequencies" | head -1)
+    dmc_max=$(sorted_freqs "$dmc/available_frequencies" | tail -1)
 fi
-p0_max=$(tr ' ' '\n' < "$cpu/cpufreq/policy0/scaling_available_frequencies" | sort -n | tail -1)
-p4_max=$(tr ' ' '\n' < "$cpu/cpufreq/policy4/scaling_available_frequencies" | sort -n | tail -1)
-p6_max=$(tr ' ' '\n' < "$cpu/cpufreq/policy6/scaling_available_frequencies" | sort -n | tail -1)
+p0_max=$(sorted_freqs "$cpu/cpufreq/policy0/scaling_available_frequencies" | tail -1)
+p4_max=$(sorted_freqs "$cpu/cpufreq/policy4/scaling_available_frequencies" | tail -1)
+p6_max=$(sorted_freqs "$cpu/cpufreq/policy6/scaling_available_frequencies" | tail -1)
 
 if [ "$mainline" = 1 ]; then
     for d in "${rocket_devices[@]}"; do
@@ -52,8 +77,8 @@ if [ "$mainline" = 1 ]; then
     fi
 else
     if [ -e "$npu" ]; then
-        npu_min=$(tr ' ' '\n' < "$npu/available_frequencies" | sort -n | head -1)
-        npu_max=$(tr ' ' '\n' < "$npu/available_frequencies" | sort -n | tail -1)
+        npu_min=$(sorted_freqs "$npu/available_frequencies" | head -1)
+        npu_max=$(sorted_freqs "$npu/available_frequencies" | tail -1)
         echo rknpu_ondemand > "$npu/governor"
         echo "$npu_min" > "$npu/min_freq"
         echo "$npu_max" > "$npu/max_freq"
@@ -76,11 +101,11 @@ if [ -n "$dmc_min" ]; then
     echo "$dmc_max" > "$dmc/max_freq"
 fi
 
-echo ondemand > "$cpu/cpufreq/policy0/scaling_governor"
+restore_cpu_gov "$cpu/cpufreq/policy0"
 echo "$p0_max" > "$cpu/cpufreq/policy0/scaling_max_freq"
-echo ondemand > "$cpu/cpufreq/policy4/scaling_governor"
+restore_cpu_gov "$cpu/cpufreq/policy4"
 echo "$p4_max" > "$cpu/cpufreq/policy4/scaling_max_freq"
-echo ondemand > "$cpu/cpufreq/policy6/scaling_governor"
+restore_cpu_gov "$cpu/cpufreq/policy6"
 echo "$p6_max" > "$cpu/cpufreq/policy6/scaling_max_freq"
 
 for c in "$cpu"/cpu{0..7}/cpuidle/state1/disable; do

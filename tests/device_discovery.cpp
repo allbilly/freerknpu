@@ -8,7 +8,12 @@ int main() {
         return 1;
     if (candidate_error(EACCES, true) != -EACCES || candidate_error(EPERM, true) != -EPERM)
         return 1;
-    if (candidate_error(EIO, false) != -EIO)
+    if (candidate_error(EIO, false) != 0 || candidate_error(EIO, true) != -EIO)
+        return 1;
+    if (candidate_error(EBUSY, false) != 0 || candidate_error(EBUSY, true) != -EBUSY)
+        return 1;
+    if (candidate_error(EMFILE, false) != -EMFILE || candidate_error(ENFILE, false) != -ENFILE ||
+        candidate_error(ENOMEM, false) != -ENOMEM)
         return 1;
     if (!driver_name_matches("/sys/bus/platform/drivers/rknpu", "rknpu"))
         return 1;

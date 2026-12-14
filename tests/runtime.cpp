@@ -14,6 +14,8 @@
 static bool available, vendor;
 static freerknpu_device *dev;
 static unsigned created, released, submitted, syncs;
+static unsigned open_eintr, ioctl_eintr;
+static unsigned rocket_weight_handle, rocket_weight_finis, rocket_weight_preps;
 enum class Fault { none, submit, wait };
 static Fault fault;
 
@@ -39,6 +41,11 @@ extern "C" ssize_t __wrap___readlink_chk(const char *path, char *buf, size_t siz
 
 extern "C" int __wrap_open(const char *path, int, ...) {
     if (available && !strcmp(path, vendor ? "/dev/dri/card1" : "/dev/accel/accel1")) {
+        if (open_eintr) {
+            --open_eintr;
+            errno = EINTR;
+            return -1;
+        }
         FILE *f = tmpfile();
         CHECK(f && !ftruncate(fileno(f), 8 << 20));
         int fd = dup(fileno(f));
@@ -50,11 +57,21 @@ extern "C" int __wrap_open(const char *path, int, ...) {
     return -1;
 }
 
+// Fortified glibc can redirect 2-argument open to __open_2.
+extern "C" int __wrap___open_2(const char *path, int oflag) {
+    return __wrap_open(path, oflag);
+}
+
 extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
     va_list args;
     va_start(args, request);
     void *data = va_arg(args, void *);
     va_end(args);
+    if (ioctl_eintr) {
+        --ioctl_eintr;
+        errno = EINTR;
+        return -1;
+    }
     if (request == DRM_IOCTL_VERSION) {
         strcpy(static_cast<drm_version *>(data)->name, vendor ? "rknpu" : "rocket");
         return 0;
@@ -88,6 +105,8 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
         return 0;
     }
     case _IOW('d', 0x43, rocket_fini):
+        if (static_cast<rocket_fini *>(data)->handle == rocket_weight_handle)
+            ++rocket_weight_finis;
         return 0;
     case _IOWR('d', 0x44, mem_destroy):
     case DRM_IOCTL_GEM_CLOSE:
@@ -120,6 +139,8 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
         return 0;
     }
     case _IOW('d', 0x42, rocket_prep): {
+        if (static_cast<rocket_prep *>(data)->handle == rocket_weight_handle)
+            ++rocket_weight_preps;
         timespec now{};
         CHECK(!clock_gettime(CLOCK_MONOTONIC, &now));
         int64_t left = static_cast<rocket_prep *>(data)->timeout_ns - now.tv_sec * 1000000000LL - now.tv_nsec;
@@ -137,8 +158,12 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
 
 static void exercise(Fault mode) {
     created = released = submitted = syncs = 0;
+    rocket_weight_handle = rocket_weight_finis = rocket_weight_preps = 0;
+    open_eintr = mode == Fault::none ? 1 : 0;
+    ioctl_eintr = mode == Fault::none ? 1 : 0;
     fault = mode;
     CHECK(!freerknpu_open(&dev, "auto") && dev->use_rocket != vendor);
+    CHECK(open_eintr == 0 && ioctl_eintr == 0);
     int fd = dev->fd;
     std::vector<uint16_t> a(113 * 64), w(32 * 64);
     std::vector<float> c(113 * 32);
@@ -147,7 +172,11 @@ static void exercise(Fault mode) {
     for (unsigned i = 0; i < w.size(); ++i)
         w[i] = i + 1;
     freerknpu_weight *weight = nullptr;
+    rocket_weight_handle = 1;
     CHECK(!freerknpu_weight_prepare(dev, 32, 64, w.data(), &weight));
+    CHECK(weight->packed.handle == rocket_weight_handle);
+    if (!vendor)
+        CHECK(rocket_weight_preps == 1 && rocket_weight_finis == 1);
     auto *packed = static_cast<uint16_t *>(weight->packed.ptr);
     for (unsigned i = 0; i < w.size(); ++i) {
         unsigned row = i / 64, col = i % 64;
@@ -170,6 +199,17 @@ static void exercise(Fault mode) {
               (0x0101000000000010ULL | (vendor ? uint64_t(dev->command_buf.dma + 896) << 16 : 0)));
         CHECK(cmd[111] == 0x00810000000d0008ULL);
         CHECK(syncs == (vendor && !fast_cache_enabled ? 6u : 0u));
+        if (!vendor) {
+            // Prepared weights stay device-owned across rocket calls.
+            CHECK(!freerknpu_matmul_prepared(dev, 113, a.data(), weight, c.data()));
+            CHECK(submitted == 2 && rocket_weight_finis == 1 && rocket_weight_preps == 1);
+            // Unprepared weight_buf must PREP before reuse after a non-finite A error.
+            a[0] = 0x7c00;
+            CHECK(freerknpu_matmul(dev, 113, 32, 64, a.data(), w.data(), c.data()) == -ERANGE);
+            a[0] = 0;
+            CHECK(!freerknpu_matmul(dev, 113, 32, 64, a.data(), w.data(), c.data()));
+            CHECK(submitted == 3);
+        }
     } else {
         CHECK(rc == (mode == Fault::submit ? -ERANGE : -ETIMEDOUT));
         CHECK(freerknpu_matmul_prepared(dev, 113, a.data(), weight, c.data()) == -EIO);
@@ -180,7 +220,8 @@ static void exercise(Fault mode) {
     freerknpu_weight_free(dev, weight);
     freerknpu_close(dev);
     CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
-    CHECK(created == (vendor ? 5u : 4u) && released == (mode == Fault::none ? created : 0));
+    unsigned expected_created = vendor ? 5u : (mode == Fault::none ? 5u : 4u);
+    CHECK(created == expected_created && released == (mode == Fault::none ? created : 0));
 }
 
 int main() {
@@ -200,4 +241,7 @@ int main() {
     CHECK(cmd[8] == 0x0201002000021020ULL && cmd[108] == 0x0101000010000010ULL);
     CHECK(cmd[109] == 0x0101000000370014ULL && cmd[112] == 42);
     CHECK(!emit_task(cmd, 49, 32, 4096, 0, 0, 0, 0, false));
+    CHECK(!emit_task(cmd, 0, 32, 32, 0, 0, 0, 0, false));
+    CHECK(!emit_task(cmd, 33, 32, 2048, 0, 0, 0, 0, false));
+    CHECK(!emit_task(cmd, 113, 32, 32, 0, 0, 0, 0, false));
 }

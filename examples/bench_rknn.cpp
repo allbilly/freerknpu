@@ -16,21 +16,30 @@ struct shape {
     uint32_t m, n, k;
 };
 
+static double gflops(const shape &s, double us) {
+    return us > 0 ? 2.0 * s.m * s.n * s.k / us / 1e3 : 0.0;
+}
+
 static bool parse_list(const char *text, std::vector<uint32_t> &out) {
     out.clear();
-    while (*text) {
+    if (!text || !*text)
+        return false;
+    while (true) {
+        if (*text < '0' || *text > '9')
+            return false;
         char *end = nullptr;
+        errno = 0;
         unsigned long v = std::strtoul(text, &end, 10);
-        if (end == text || v == 0 || v > UINT32_MAX)
+        if (errno || end == text || v == 0 || v > UINT32_MAX)
             return false;
         out.push_back((uint32_t)v);
         text = end;
-        if (*text == ',')
+        if (*text == ',') {
             ++text;
-        else if (*text)
-            return false;
+            continue;
+        }
+        return *text == '\0';
     }
-    return !out.empty();
 }
 
 static bool valid_shape(const shape &s) {
@@ -209,7 +218,7 @@ int main(int argc, char **argv) {
                     const double us = std::chrono::duration<double, std::micro>(end - start).count();
                     const bool ok = !rc && bench.check();
                     std::fprintf(csv, "rknn,rknnrt,prepared,%u,%u,%u,%d,%.3f,%.2f,%.3f,%d\n", s.m, s.n, s.k,
-                                 i, us, 2.0 * s.m * s.n * s.k / us / 1e3, bench.prepare_ms, ok ? 0 : 1);
+                                 i, us, gflops(s, us), bench.prepare_ms, ok ? 0 : 1);
                     if (rc) {
                         std::fprintf(stderr, "rknn run M=%u N=%u K=%u: %d\n", s.m, s.n, s.k, rc);
                         std::fclose(csv);

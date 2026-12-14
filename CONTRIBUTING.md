@@ -7,7 +7,7 @@ sources, license requirements and AI assistance; review submitted code yourself.
 ## Build and checks
 
 `./scripts/ci_build.sh` configures, builds with `-Wall -Wextra -Werror`, runs
-the tests, installs into `.ci/build/install` and checks a CMake consumer.
+the tests, installs into `.ci/build/install` and checks C++ and C CMake consumers.
 Configure `.ci/build` first to change `FREERKNPU_OPENMP` or the compiler. The
 `runtime` test uses temporary files and simulated driver calls; an unavailable
 physical driver is a skip, not evidence of hardware correctness.

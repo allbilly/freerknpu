@@ -17,9 +17,9 @@ inline bool driver_name_matches(const char *sysfs_target, const char *wanted) {
 inline int candidate_error(int error, bool driver_matches) {
     if (error == ENOENT || error == ENODEV)
         return 0;
-    if (error == EACCES || error == EPERM)
-        return driver_matches ? -error : 0;
-    return -error;
+    if (error == EMFILE || error == ENFILE || error == ENOMEM)
+        return -error;
+    return driver_matches ? -error : 0;
 }
 
 } // namespace freerknpu_detail

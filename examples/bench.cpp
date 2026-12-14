@@ -51,21 +51,30 @@ static double ms_between(std::chrono::steady_clock::time_point a, std::chrono::s
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
+static double gflops(const shape &s, double us) {
+    return us > 0 ? 2.0 * s.m * s.n * s.k / us / 1e3 : 0.0;
+}
+
 static bool parse_list(const char *text, std::vector<uint32_t> &out) {
     out.clear();
-    while (*text) {
+    if (!text || !*text)
+        return false;
+    while (true) {
+        if (*text < '0' || *text > '9')
+            return false;
         char *end = nullptr;
+        errno = 0;
         unsigned long v = std::strtoul(text, &end, 10);
-        if (end == text || v == 0 || v > UINT32_MAX)
+        if (errno || end == text || v == 0 || v > UINT32_MAX)
             return false;
         out.push_back((uint32_t)v);
         text = end;
-        if (*text == ',')
+        if (*text == ',') {
             ++text;
-        else if (*text)
-            return false;
+            continue;
+        }
+        return *text == '\0';
     }
-    return !out.empty();
 }
 
 static bool valid_shape(const shape &s) {
@@ -112,7 +121,7 @@ static int run_unprepared(freerknpu_device *dev, const shape *shapes, size_t cou
                 const bool ok =
                     !rc && std::all_of(c.begin(), c.end(), [&](float x) { return x == s.k * 0.5f; });
                 std::fprintf(out.csv, "%s,%s,unprepared,%u,%u,%u,%d,%.3f,%.2f,0,%d\n", out.backend,
-                             out.driver, s.m, s.n, s.k, i, us, 2.0 * s.m * s.n * s.k / us / 1e3, ok ? 0 : 1);
+                             out.driver, s.m, s.n, s.k, i, us, gflops(s, us), ok ? 0 : 1);
                 if (rc) {
                     std::fprintf(stderr, "%s M=%u N=%u K=%u: %d\n", s.name, s.m, s.n, s.k, rc);
                     return 1;
@@ -124,8 +133,7 @@ static int run_unprepared(freerknpu_device *dev, const shape *shapes, size_t cou
             }
             if (!out.quiet) {
                 const double us = sum / reps;
-                std::printf("%-9s %4u %5u %5u %12.1f %10.2f\n", s.name, s.m, s.n, s.k, us,
-                            2.0 * s.m * s.n * s.k / us / 1e3);
+                std::printf("%-9s %4u %5u %5u %12.1f %10.2f\n", s.name, s.m, s.n, s.k, us, gflops(s, us));
             }
             continue;
         }
@@ -145,8 +153,7 @@ static int run_unprepared(freerknpu_device *dev, const shape *shapes, size_t cou
             std::fprintf(stderr, "wrong output M=%u N=%u K=%u\n", s.m, s.n, s.k);
             return 1;
         }
-        std::printf("%-9s %4u %5u %5u %12.1f %10.2f\n", s.name, s.m, s.n, s.k, us,
-                    2.0 * s.m * s.n * s.k / us / 1e3);
+        std::printf("%-9s %4u %5u %5u %12.1f %10.2f\n", s.name, s.m, s.n, s.k, us, gflops(s, us));
     }
     return 0;
 }
@@ -198,8 +205,7 @@ static int run_prepared(freerknpu_device *dev, const shape *shapes, size_t count
                 const bool ok =
                     !rc && std::all_of(c.begin(), c.end(), [&](float x) { return x == s.k * 0.5f; });
                 std::fprintf(out.csv, "%s,%s,prepared,%u,%u,%u,%d,%.3f,%.2f,%.3f,%d\n", out.backend,
-                             out.driver, s.m, s.n, s.k, i, us, 2.0 * s.m * s.n * s.k / us / 1e3, prepare_ms,
-                             ok ? 0 : 1);
+                             out.driver, s.m, s.n, s.k, i, us, gflops(s, us), prepare_ms, ok ? 0 : 1);
                 if (rc) {
                     freerknpu_weight_free(dev, weight);
                     std::fprintf(stderr, "%s M=%u N=%u K=%u: %d\n", s.name, s.m, s.n, s.k, rc);
@@ -215,7 +221,7 @@ static int run_prepared(freerknpu_device *dev, const shape *shapes, size_t count
             if (!out.quiet) {
                 const double us = sum / reps;
                 std::printf("%-9s %4u %5u %5u %12.3f %12.1f %10.2f\n", s.name, s.m, s.n, s.k, prepare_ms, us,
-                            2.0 * s.m * s.n * s.k / us / 1e3);
+                            gflops(s, us));
             }
             continue;
         }
@@ -236,7 +242,7 @@ static int run_prepared(freerknpu_device *dev, const shape *shapes, size_t count
             return 1;
         }
         std::printf("%-9s %4u %5u %5u %12.3f %12.1f %10.2f\n", s.name, s.m, s.n, s.k, prepare_ms, us,
-                    2.0 * s.m * s.n * s.k / us / 1e3);
+                    gflops(s, us));
     }
     return 0;
 }

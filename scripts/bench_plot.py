@@ -8,6 +8,7 @@ CSV. Requires numpy and matplotlib.
 """
 import argparse
 import csv
+import math
 import os
 import sys
 from collections import defaultdict
@@ -26,6 +27,7 @@ except ImportError:
 THEORETICAL_DDR_GBPS = 33.792
 
 FREE_COLOR = "#16A34A"
+ROCKET_COLOR = "#2563EB"
 RKNN_COLOR = "#DC2626"
 
 
@@ -59,15 +61,21 @@ def load(paths):
             try:
                 if int(row["error"]) != 0:
                     continue
+                m = int(row["m"])
+                n = int(row["n"])
+                k = int(row["k"])
+                latency_us = float(row["latency_us"])
+                if m <= 0 or n <= 0 or k <= 0 or not math.isfinite(latency_us) or latency_us <= 0:
+                    continue
                 rows.append(
                     {
                         "backend": row["backend"],
                         "driver": row["driver"],
                         "mode": row["mode"],
-                        "m": int(row["m"]),
-                        "n": int(row["n"]),
-                        "k": int(row["k"]),
-                        "latency_us": float(row["latency_us"]),
+                        "m": m,
+                        "n": n,
+                        "k": k,
+                        "latency_us": latency_us,
                     }
                 )
             except (KeyError, TypeError, ValueError):
@@ -132,14 +140,19 @@ def upper_envelope(points):
     return envelope
 
 
-def backend_style(backend, driver):
+def backend_style(backend, driver, multi_driver=False):
     if backend == "rknn" or driver == "rknnrt":
         return RKNN_COLOR, "--"
+    if multi_driver and driver == "rocket":
+        return ROCKET_COLOR, "-."
     return FREE_COLOR, "-"
 
 
-def backend_name(backend):
-    return "RKNN" if backend == "rknn" else "FreeRKNPU"
+def backend_name(backend, driver="", multi_driver=False):
+    base = "RKNN" if backend == "rknn" else "FreeRKNPU"
+    if multi_driver and driver and backend != "rknn":
+        return f"{base} ({driver})"
+    return base
 
 
 def x_axis_limits(points):
@@ -271,6 +284,8 @@ def plot_comparison(rows, output, clocks):
         return
 
     groups_points = {key: intensity_points(group) for key, group in groups.items()}
+    free_drivers = {driver for backend, driver in groups_points if backend != "rknn"}
+    multi_driver = len(free_drivers) > 1
     all_scatter = [point for points in groups_points.values() for point in best_per_m(points)]
     envelopes = {key: upper_envelope(best_per_m(points)) for key, points in groups_points.items()}
     computes = [max(achieved_gflops(point) for point in envelope) for envelope in envelopes.values()]
@@ -280,8 +295,8 @@ def plot_comparison(rows, output, clocks):
     fig, ax = plt.subplots(figsize=(9, 6.5))
     for (backend, driver), points in sorted(groups_points.items()):
         scatter_points = best_per_m(points)
-        color, _ = backend_style(backend, driver)
-        name = backend_name(backend)
+        color, _ = backend_style(backend, driver, multi_driver)
+        name = backend_name(backend, driver, multi_driver)
         for mode, marker in (("unprepared", "o"), ("prepared", "s")):
             subset = [point for point in scatter_points if point["mode"] == mode]
             if not subset:
@@ -298,8 +313,8 @@ def plot_comparison(rows, output, clocks):
                 zorder=3,
             )
     for (backend, driver), points in sorted(groups_points.items()):
-        color, linestyle = backend_style(backend, driver)
-        name = backend_name(backend)
+        color, linestyle = backend_style(backend, driver, multi_driver)
+        name = backend_name(backend, driver, multi_driver)
         envelope = envelopes[(backend, driver)]
         draw_envelope(ax, envelope, color, linestyle, f"{name} empirical envelope")
         ridge = max(envelope, key=achieved_gflops)
@@ -316,6 +331,8 @@ def plot_comparison(rows, output, clocks):
         )
         if backend == "rknn":
             label_ridge(ax, ridge, name, color, (-10, 12), "right")
+        elif multi_driver and driver == "rocket":
+            label_ridge(ax, ridge, name, color, (-10, -24), "right")
         else:
             label_ridge(ax, ridge, name, color, (-10, 8), "right")
     ax.plot(
@@ -352,6 +369,9 @@ def main():
     for (backend, driver, mode, m), group in sorted(cells.items()):
         n_vals = sorted({row["n"] for row in group})
         k_vals = sorted({row["k"] for row in group})
+        if len(n_vals) < 2 or len(k_vals) < 2:
+            print(f"[i] skipped 3D surface for {backend} {driver} {mode} M={m} (need >=2 N and >=2 K values)")
+            continue
         latency = np.full((len(k_vals), len(n_vals)), np.nan)
         n_index = {v: i for i, v in enumerate(n_vals)}
         k_index = {v: i for i, v in enumerate(k_vals)}

@@ -1,6 +1,5 @@
 #include "freerknpu.h"
 #include "device_discovery.h"
-#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
@@ -166,6 +165,7 @@ struct buffer {
     void *ptr = nullptr;
     uint64_t object = 0;
     uint32_t handle = 0, dma = 0, size = 0, active = 0, clean = 0;
+    bool device_owned = false;
 };
 
 // NPU register map. Names follow the RK3588 CNA/CORE/DPU blocks; registers
@@ -201,11 +201,26 @@ constexpr uint32_t dpu_lut_access_cfg = 0x4100;
 
 // An exclusive vendor session holds the card lock for its lifetime, so a
 // shared submit in the same process would block on flock until the exclusive
-// session closed. Count exclusive sessions so a shared submit fails fast.
-static std::atomic<uint32_t> exclusive_sessions{0};
+// session closed. Coordinate exclusive sessions and in-flight shared submits
+// under one process mutex so neither can race with the other on flock.
+static std::mutex vendor_session_lock;
+static uint32_t exclusive_sessions = 0;
+static uint32_t shared_submits = 0;
 
 static int drm_ioctl(int fd, unsigned long request, void *data) {
-    return ioctl(fd, request, data) < 0 ? -errno : 0;
+    while (ioctl(fd, request, data) < 0) {
+        if (errno != EINTR)
+            return -errno;
+    }
+    return 0;
+}
+
+static int lock_fd(int fd, int operation) {
+    while (flock(fd, operation) < 0) {
+        if (errno != EINTR)
+            return -errno;
+    }
+    return 0;
 }
 
 static uint32_t min_u32(uint32_t a, uint32_t b) {
@@ -265,12 +280,14 @@ static constexpr bool fast_cache_enabled = false;
 // sizing error.
 // The FP16 command sequence follows the author's allbilly/tinygrad-npu fork,
 // _matmul_body and _encode_task_chain (MIT), adapted to the table-driven
-// emitter. See README.md "License and sources".
+// emitter. See README.md "License and references".
 static bool emit_task(uint64_t *dst, uint32_t m, uint32_t n, uint32_t k, uint32_t a, uint32_t wt, uint32_t c,
                       uint32_t next, bool rocket) {
     uint32_t word_count = 0;
     bool overflow = false;
 
+    if (!m || !n || !k)
+        return false;
     // CBUF holds up to 12 banks of 16K FP16 elements. The tile sizing keeps
     // m*k inside that limit; reject a caller that breaks the invariant.
     uint32_t banks = (m * k + cna_bank_elements - 1) / cna_bank_elements;
@@ -280,7 +297,11 @@ static bool emit_task(uint64_t *dst, uint32_t m, uint32_t n, uint32_t k, uint32_
     uint32_t split = ((cna_bank_limit - banks) << 4) | banks;
     // Tall tasks run as two passes; w is the rows per pass.
     uint32_t h = m * k > task_element_limit ? 2 : 1;
+    if (m % h != 0)
+        return false;
     uint32_t w = m / h;
+    if (w > max_task_rows)
+        return false;
     uint32_t mode = h > 1 ? 0x20000120 : 0x120;
     uint32_t shp = (w << 16) | h;
     uint32_t ext = ((h - 1) << 16) | (w - 1);
@@ -443,6 +464,7 @@ struct freerknpu_device {
         buf.size = size;
         buf.active = bytes;
         buf.clean = 0;
+        buf.device_owned = use_rocket;
         // A new rocket BO starts owned by the CPU; prep it before use.
         return use_rocket ? sync(buf, false) : 0;
     }
@@ -453,7 +475,10 @@ struct freerknpu_device {
             // synchronizes caches for the next NPU access.
             if (to_device) {
                 rocket_fini fini = {buf.handle, 0};
-                return drm_ioctl(fd, _IOW('d', 0x43, rocket_fini), &fini);
+                int rc = drm_ioctl(fd, _IOW('d', 0x43, rocket_fini), &fini);
+                if (!rc)
+                    buf.device_owned = true;
+                return rc;
             }
             timespec now{};
             if (clock_gettime(CLOCK_MONOTONIC, &now))
@@ -462,7 +487,10 @@ struct freerknpu_device {
             rocket_prep prep = {};
             prep.handle = buf.handle;
             prep.timeout_ns = now_ns + int64_t(submit_timeout_ms) * 1000000LL;
-            return drm_ioctl(fd, _IOW('d', 0x42, rocket_prep), &prep);
+            int rc = drm_ioctl(fd, _IOW('d', 0x42, rocket_prep), &prep);
+            if (!rc)
+                buf.device_owned = false;
+            return rc;
         }
         if (fast_cache_enabled) {
             if (&buf == &output_buf && to_device) {
@@ -495,6 +523,10 @@ struct freerknpu_device {
     int pack_weights(buffer &buf, uint32_t n, uint32_t k, const uint16_t *src) {
         if (int rc = reserve(buf, n * k * 2))
             return rc;
+        if (use_rocket && buf.device_owned) {
+            if (int rc = sync(buf, false))
+                return rc;
+        }
         auto *dst = static_cast<uint16_t *>(buf.ptr);
         int bad = 0;
         [[maybe_unused]] bool parallel = !use_rocket && n * k >= parallel_pack_elements;
@@ -523,14 +555,12 @@ struct freerknpu_device {
         }
         if (bad)
             return nonfinite_input;
-        if (use_rocket)
-            return 0;
-        if (!fast_cache_enabled)
+        if (use_rocket || !fast_cache_enabled)
             return sync(buf, true);
         return 0;
     }
 
-    int run(uint32_t m, uint32_t n, uint32_t k, const uint16_t *src, buffer &weight, float *dst) {
+    int run(uint32_t m, uint32_t n, uint32_t k, const uint16_t *src, const buffer &weight, float *dst) {
         // Large prepared shapes tile the rows so each command stays within
         // the CBUF bank and task-element limits.
         uint32_t tile = (!use_rocket && m >= 128 && m % tile_row_alignment == 0 && k >= 576 && k <= 2048)
@@ -643,13 +673,13 @@ struct freerknpu_device {
             submit.jobs = uintptr_t(&job);
             submit.job_count = 1;
             submit.job_struct_size = sizeof(job);
-            if (int rc = sync(weight, true))
-                return rc;
             if (int rc = drm_ioctl(fd, _IOW('d', 0x41, rocket_submit), &submit)) {
                 submit_failed = true;
                 return rc;
             }
-            for (buffer *buf : {&output_buf, &command_buf, &input_buf, &weight}) {
+            // Prepared weights stay device-owned across calls; only buffers
+            // written or read by the CPU are prepped back to CPU ownership.
+            for (buffer *buf : {&output_buf, &command_buf, &input_buf}) {
                 if (int rc = sync(*buf, false)) {
                     // The job was submitted, so the kernel may still own the BOs.
                     submit_failed = true;
@@ -688,8 +718,32 @@ struct freerknpu_device {
     }
 };
 
+struct shared_submit_guard {
+    bool active = false;
+
+    int acquire() {
+        std::lock_guard<std::mutex> guard(vendor_session_lock);
+        if (exclusive_sessions)
+            return -EBUSY;
+        ++shared_submits;
+        active = true;
+        return 0;
+    }
+
+    ~shared_submit_guard() {
+        if (!active)
+            return;
+        try {
+            std::lock_guard<std::mutex> guard(vendor_session_lock);
+            --shared_submits;
+        } catch (...) {
+            // Keep exceptions inside the C ABI.
+        }
+    }
+};
+
 static int multiply(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k, const uint16_t *a,
-                    const uint16_t *w, buffer *packed, float *c) {
+                    const uint16_t *w, const buffer *packed, float *c) {
     if (!device || !a || !c || !m || m > max_m)
         return -EINVAL;
     try {
@@ -697,18 +751,29 @@ static int multiply(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k
         if (device->failed)
             return -EIO;
         // A shared device cannot submit while this process holds an exclusive
-        // session; the card lock would never be released for it.
-        if (device->lock_per_submit && exclusive_sessions.load(std::memory_order_acquire))
-            return -EBUSY;
+        // session; fail fast before packing weights.
+        if (device->lock_per_submit) {
+            std::lock_guard<std::mutex> session_guard(vendor_session_lock);
+            if (exclusive_sessions)
+                return -EBUSY;
+        }
         if (int rc = w ? device->pack_weights(device->weight_buf, n, k, w) : 0) {
             device->failed = rc < 0;
             return rc == nonfinite_input ? -ERANGE : rc;
         }
-        if (device->lock_per_submit && flock(device->fd, LOCK_EX))
-            return -errno;
+        shared_submit_guard submit_guard;
+        if (device->lock_per_submit) {
+            if (int rc = submit_guard.acquire())
+                return rc;
+            if (int rc = lock_fd(device->fd, LOCK_EX))
+                return rc;
+        }
         int rc = device->run(m, n, k, a, packed ? *packed : device->weight_buf, c);
-        if (device->lock_per_submit && flock(device->fd, LOCK_UN) && !rc)
-            rc = -errno;
+        if (device->lock_per_submit) {
+            int unlock_rc = lock_fd(device->fd, LOCK_UN);
+            if (!rc && unlock_rc)
+                rc = unlock_rc;
+        }
         device->failed = rc < 0;
         return rc == nonfinite_input ? -ERANGE : rc;
     } catch (...) {
@@ -721,13 +786,13 @@ static bool node_driver_matches(const char *path, bool rocket, const char *wante
     const char *name = strrchr(path, '/');
     if (!name)
         return false;
-    char sysfs[128], target[128];
+    char sysfs[128], target[256];
     int n =
         snprintf(sysfs, sizeof(sysfs), "/sys/class/%s/%s/device/driver", rocket ? "accel" : "drm", name + 1);
     if (n < 0 || n >= int(sizeof(sysfs)))
         return false;
     ssize_t len = readlink(sysfs, target, sizeof(target) - 1);
-    if (len <= 0)
+    if (len <= 0 || size_t(len) >= sizeof(target) - 1)
         return false;
     target[len] = '\0';
     return freerknpu_detail::driver_name_matches(target, wanted);
@@ -760,13 +825,16 @@ int freerknpu_open(freerknpu_device **out, const char *drv) {
             bool try_rocket = use_rocket || attempt;
             char path[64], driver_name[32] = {};
             snprintf(path, sizeof(path), try_rocket ? "/dev/accel/accel%u" : "/dev/dri/card%u", i);
-            int candidate = open(path, O_RDWR | O_CLOEXEC);
+            int candidate;
+            do {
+                candidate = open(path, O_RDWR | O_CLOEXEC);
+            } while (candidate < 0 && errno == EINTR);
             if (candidate < 0) {
                 const int error = errno;
-                // Attribute permission errors to the requested driver only.
+                // Attribute card-specific errors to the requested driver only.
                 // An unrelated card must not mask ENODEV.
                 bool matches = false;
-                if (error == EACCES || error == EPERM)
+                if (error != ENOENT && error != ENODEV)
                     matches = node_driver_matches(path, try_rocket, try_rocket ? "rocket" : "rknpu");
                 const int reported = freerknpu_detail::candidate_error(error, matches);
                 if (reported)
@@ -785,19 +853,30 @@ int freerknpu_open(freerknpu_device **out, const char *drv) {
         }
     if (fd < 0)
         return fd;
-    if (exclusive && flock(fd, LOCK_EX | LOCK_NB)) {
-        int rc = -errno;
-        close(fd);
-        return rc;
-    }
-    if (exclusive)
-        exclusive_sessions.fetch_add(1, std::memory_order_release);
     auto *device = new (std::nothrow) freerknpu_device{};
     if (!device) {
-        if (exclusive)
-            exclusive_sessions.fetch_sub(1, std::memory_order_release);
         close(fd);
         return -ENOMEM;
+    }
+    if (exclusive) {
+        try {
+            std::lock_guard<std::mutex> guard(vendor_session_lock);
+            if (exclusive_sessions || shared_submits) {
+                delete device;
+                close(fd);
+                return -EWOULDBLOCK;
+            }
+            if (int rc = lock_fd(fd, LOCK_EX | LOCK_NB)) {
+                delete device;
+                close(fd);
+                return rc;
+            }
+            ++exclusive_sessions;
+        } catch (...) {
+            delete device;
+            close(fd);
+            return -EIO;
+        }
     }
     device->fd = fd;
     device->use_rocket = use_rocket;
@@ -822,9 +901,15 @@ void freerknpu_close(freerknpu_device *device) {
                         &device->input_buf}) {
         device->release(*buf);
     }
-    if (device->exclusive)
-        exclusive_sessions.fetch_sub(1, std::memory_order_release);
     close(device->fd);
+    if (device->exclusive) {
+        try {
+            std::lock_guard<std::mutex> guard(vendor_session_lock);
+            --exclusive_sessions;
+        } catch (...) {
+            // Keep exceptions inside the C ABI.
+        }
+    }
     delete device;
 }
 
@@ -836,9 +921,7 @@ int freerknpu_matmul(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t 
 
 int freerknpu_matmul_prepared(freerknpu_device *device, uint32_t m, const uint16_t *a,
                               const freerknpu_weight *w, float *c) {
-    return !w || w->dev != device
-               ? -EINVAL
-               : multiply(device, m, w->n, w->k, a, nullptr, &const_cast<freerknpu_weight *>(w)->packed, c);
+    return !w || w->dev != device ? -EINVAL : multiply(device, m, w->n, w->k, a, nullptr, &w->packed, c);
 }
 
 int freerknpu_weight_prepare(freerknpu_device *device, uint32_t n, uint32_t k, const uint16_t *w,
