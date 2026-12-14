@@ -334,20 +334,30 @@ dispatch.
 | Step | Owner | Status |
 | ---- | ----- | ------ |
 | Infrastructure fixes | Both | complete through `c390f04` |
-| Stock Rocket hardware CI | Rocket | PASS at `c390f04`; v4 baseline persisted for `orangepi` |
+| Stock Rocket hardware CI | Rocket | PASS at `c390f04`; v4 baseline restore verified |
 | Update shared validation document | Both | complete |
-| Commit documentation | Both | local `aa24541`; this update pending |
-| Push to `main` | Both | complete through `c390f04`; local validation update pending credentials |
+| Commit documentation | Both | local `ea404ed`; this handoff update pending |
+| Push to `main` | Both | complete through `ea404ed`; local handoff update pending credentials |
 | Pull updated `main` | RKNPU | complete |
 | Vendor hardware CI | RKNPU | PASS (`2699d01`) |
 | Record vendor validation results | RKNPU | complete |
-| Freeze infrastructure | Both | frozen; runner routing pending |
+| Freeze infrastructure | Both | frozen; runner routing and runner-account verification pending |
 
 Hardware runner routing remains **unverified and unchanged**: this board has no
 visible runner registration, so the workflow still uses
 `runs-on: [self-hosted, rk3588]`. Vendor RKNPU regression validation passed at
 `2699d01`; the stock Rocket persistent baseline still needs a workflow dispatch
 on its runner.
+
+### Rocket handoff verification
+
+- The persisted v4 baseline at
+  `~/.local/state/freerknpu/rocket.tsv` was restored into
+  `.ci/perf-baseline-rocket.tsv` and passed the performance gate locally.
+- The self-hosted runner process and labels are not visible from this board, so
+  the runner account and `HOME` remain unconfirmed.
+- Workflow dispatch could not be run because this board has no GitHub CLI,
+  token, or credential helper.
 
 ## Remaining work
 
