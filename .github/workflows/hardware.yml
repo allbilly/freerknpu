@@ -117,6 +117,11 @@ jobs:
               -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
               -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" || exit 1
             bash scripts/ci_build.sh
+            grep -qE "Test #[0-9]+: ${{ inputs.driver }} .*Passed" .ci/build/test.log || {
+              echo "::error::sanitized ${{ inputs.driver }} did not pass CTest"
+              grep -E "Test #.*: ${{ inputs.driver }}" .ci/build/test.log || true
+              exit 1
+            }
           } 2>&1 | tee .ci/sanitize-step.log
       - name: Save perf baseline
         if: ${{ success() && inputs.save_baseline }}
