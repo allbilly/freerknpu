@@ -344,7 +344,7 @@ benchmark.
 - [x] Verify full WikiText-2 perplexity against a CPU reference.
 - [ ] Test multiple F16 model architectures.
 - [ ] Test long-running inference stability.
-- [ ] Add AddressSanitizer and UndefinedBehaviorSanitizer builds.
+- [x] Add AddressSanitizer and UndefinedBehaviorSanitizer builds.
 - [x] Compile the public header from a C translation unit.
 - [ ] Record a Rocket baseline.
 - [x] Verify the optional RKNN comparison against RKNN Toolkit2 v2.5.0.
