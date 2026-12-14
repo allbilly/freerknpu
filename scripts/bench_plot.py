@@ -149,7 +149,7 @@ def x_axis_limits(points):
 
 def y_axis_limits(points, compute):
     ys = [achieved_gflops(point) for point in points]
-    return min(ys) / 1.25, max(max(ys), compute) * 1.08
+    return min(ys) / 1.25, max(max(ys), compute) * 1.22
 
 
 def draw_envelope(ax, envelope, color, linestyle, label):
@@ -158,6 +158,24 @@ def draw_envelope(ax, envelope, color, linestyle, label):
     xs = [arithmetic_intensity(point) for point in envelope]
     ys = [achieved_gflops(point) for point in envelope]
     ax.plot(xs, ys, color=color, linestyle=linestyle, linewidth=2.0, label=label, zorder=2)
+
+
+def label_ridge(ax, ridge, name, color, offset, horizontal_alignment):
+    ai = arithmetic_intensity(ridge)
+    gflops = achieved_gflops(ridge)
+    ax.annotate(
+        f"{name} ridge, M={ridge['m']}\nAI {ai:.1f}, {gflops:.0f} GF/s",
+        xy=(ai, gflops),
+        xytext=offset,
+        textcoords="offset points",
+        ha=horizontal_alignment,
+        va="bottom",
+        fontsize=8,
+        color=color,
+        bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor=color, linewidth=0.6, alpha=0.9),
+        arrowprops=dict(arrowstyle="-", color=color, linewidth=0.7, shrinkA=0, shrinkB=4),
+        zorder=5,
+    )
 
 
 def style_roofline(ax, x_lo, x_hi, y_lo, y_hi, clocks, legend_size):
@@ -176,7 +194,7 @@ def style_roofline(ax, x_lo, x_hi, y_lo, y_hi, clocks, legend_size):
         0.01,
         0.01,
         "Arithmetic intensity uses logical tensor bytes.\n"
-        "The empirical line connects the fastest prepared point per M; segments are interpolated. The diamond marks the ridge.\n"
+        "The empirical line connects the fastest prepared point per M; segments are interpolated. The diamond and label mark the ridge.\n"
         "RKNN timing is the runtime call only; FreeRKNPU includes packing and output.\n"
         f"Not validated ceilings. Clocks: {clock_label(clocks)}.",
         fontsize=8,
@@ -228,6 +246,7 @@ def plot_intensity(rows, output, clocks):
             zorder=4,
             label=f"{name} measured ridge (M={ridge['m']})",
         )
+        label_ridge(ax, ridge, name, color, (-10, 8), "right")
         ax.plot(
             [x_lo, x_hi],
             [THEORETICAL_DDR_GBPS * x_lo, THEORETICAL_DDR_GBPS * x_hi],
@@ -295,6 +314,10 @@ def plot_comparison(rows, output, clocks):
             zorder=4,
             label=f"{name} measured ridge (M={ridge['m']})",
         )
+        if backend == "rknn":
+            label_ridge(ax, ridge, name, color, (-10, 12), "right")
+        else:
+            label_ridge(ax, ridge, name, color, (-10, 8), "right")
     ax.plot(
         [x_lo, x_hi],
         [THEORETICAL_DDR_GBPS * x_lo, THEORETICAL_DDR_GBPS * x_hi],

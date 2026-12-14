@@ -234,8 +234,9 @@ uses logical tensor bytes: `2*M*K` input, `2*N*K` weights and `4*M*N` output,
 so actual DRAM traffic differs. Each empirical line connects the fastest
 prepared point for each M from the full sweep and the focused ridge grids;
 segments between samples are linear interpolation, not measured plateaus. A
-diamond marks the measured maximum where the envelope reaches its ridge, and
-the line stops there. Values are the best observed across runs. The thin
+diamond and label mark the measured maximum where the envelope reaches its
+ridge, with M, AI and GF/s, and the line stops there. Values are the best
+observed across runs. The thin
 dotted grey line is the theoretical 33.792 GB/s LPDDR4X whole-interface peak,
 not NPU-accessible. The empirical envelopes are observed, not validated
 hardware ceilings. No validated FP16 compute peak is drawn, and the advertised
