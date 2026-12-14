@@ -231,6 +231,13 @@ the core library and its tests do not. It was tested with RKNN Toolkit2 v2.5.0
 kernel 6.1.99-rockchip-rk3588. The RKNN runtime needs that vendor driver; the
 mainline `rocket` driver is not an RKNN target.
 
+RKNN rows time only `rknn_matmul_run()`; buffers are created, filled and
+bound before the timed call, and the output check follows it. FreeRKNPU
+prepared rows time the whole `freerknpu_matmul_prepared` call, including
+input packing and output extraction. `prepare_ms` also covers different work:
+RKNN context and buffer setup versus FreeRKNPU weight packing. Do not read the
+two as a speedup ratio.
+
 The Python toolkit is not needed, and the SDK is not vendored. Fetch the
 C/C++ runtime outside the repository and build against it directly. The build
 needs `$sdk/include/rknn_matmul_api.h` and `$sdk/aarch64/librknnrt.so`:
@@ -303,8 +310,8 @@ benchmark.
 
 ## TODO
 
-- Verify Rocket on Linux 6.18 hardware, including the 500 ms timeout and
-  failed-submission crash. Record the kernel version and patches.
+- Verify Rocket on Linux 6.18 hardware, including the 6 s submission timeout
+  and the failed-submission path. Record the kernel version and patches.
 - Audit the Rocket submission failure and teardown path before enabling it.
 - Validate userspace cache maintenance and the 64-byte line assumption, with
   a fallback when they do not apply.

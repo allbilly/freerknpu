@@ -176,12 +176,13 @@ def style_roofline(ax, x_lo, x_hi, y_lo, y_hi, clocks, legend_size):
         0.01,
         0.01,
         "Arithmetic intensity uses logical tensor bytes.\n"
-        "The empirical line connects best-observed points; segments are interpolated. The diamond marks the ridge. "
+        "The empirical line connects best-observed points; segments are interpolated. The diamond marks the ridge.\n"
+        "RKNN timing is the runtime call only; FreeRKNPU includes packing and output.\n"
         f"Not validated ceilings. Clocks: {clock_label(clocks)}.",
         fontsize=8,
         va="bottom",
     )
-    fig.tight_layout(rect=(0, 0.065, 1, 1))
+    fig.tight_layout(rect=(0, 0.085, 1, 1))
 
 
 def plot_intensity(rows, output, clocks):
