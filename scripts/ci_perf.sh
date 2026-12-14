@@ -61,13 +61,35 @@ baseline="$PWD/.ci/perf-baseline-$driver.tsv"
 step "clocks"
 scripts/clock_check.sh || exit 1
 
-clocks_status() { printf '  %-8s cur=%s max=%s\n' "$1" "$(cat "$2/cur_freq" 2>/dev/null)" "$(cat "$2/max_freq" 2>/dev/null)"; }
+npu_clock_status() {
+    local devfreq=/sys/class/devfreq/fdab0000.npu
+    local param=/sys/module/rocket/parameters/rocket_npu_clk_hz
+    local summary=/sys/kernel/debug/clk/clk_summary rate=
+    if [ -r "$devfreq/cur_freq" ]; then
+        printf '  %-8s cur=%s max=%s\n' NPU "$(cat "$devfreq/cur_freq")" "$(cat "$devfreq/max_freq" 2>/dev/null)"
+    elif [ -r "$summary" ]; then
+        rate=$(awk '
+            $0 ~ /fdab0000\.npu/ && prev != "" { print prev_rate; exit }
+            NF >= 5 && $5 ~ /^[0-9]+$/ {
+                prev = $0; prev_rate = $5
+                if ($1 ~ /npu/ && $1 !~ /(aclk|hclk|pclk|dsu|root|qos)/) {
+                    print $5; exit
+                }
+            }
+        ' "$summary")
+        printf '  %-8s actual=%s\n' NPU "${rate:-unavailable}"
+    elif [ -r "$param" ]; then
+        printf '  %-8s requested=%s (rocket_npu_clk_hz)\n' NPU "$(cat "$param")"
+    else
+        printf '  %-8s unavailable\n' NPU
+    fi
+}
 
 bench_run() { # binary label driver mode logfile
     local bin=$1 label=$2 drv=$3 mode=$4 out=$5
     {
         printf '=== %s %s %s\n' "$(date -Is)" "$label" "$drv"
-        clocks_status NPU /sys/class/devfreq/fdab0000.npu
+        npu_clock_status
     } >> "$out"
     if command -v taskset > /dev/null; then
         taskset -c 4-7 "$bin" --driver "$drv" --weight-mode "$mode" >> "$out" 2>&1
@@ -75,7 +97,7 @@ bench_run() { # binary label driver mode logfile
         "$bin" --driver "$drv" --weight-mode "$mode" >> "$out" 2>&1
     fi
     local rc=$?
-    clocks_status NPU /sys/class/devfreq/fdab0000.npu >> "$out"
+    npu_clock_status >> "$out"
     return $rc
 }
 
@@ -177,7 +199,17 @@ printf '  %-24s %4s %5s %5s %9s %8s\n' "mode" "M" "N" "K" "us" "GFLOPS"
 awk '$1 !~ /^#/ && NF >= 5 { printf "  %-24s %4s %5s %5s %9s %8.1f\n", $1, $2, $3, $4, $5, 2 * $2 * $3 * $4 / $5 / 1e3 }' "$rows"
 note ""
 
-npu_hz=$(cat /sys/class/devfreq/fdab0000.npu/cur_freq 2>/dev/null || true)
+npu_hz=$(cat /sys/class/devfreq/fdab0000.npu/cur_freq 2>/dev/null ||
+         awk '
+             $0 ~ /fdab0000\.npu/ && prev != "" { print prev_rate; exit }
+             NF >= 5 && $5 ~ /^[0-9]+$/ {
+                 prev = $0; prev_rate = $5
+                 if ($1 ~ /npu/ && $1 !~ /(aclk|hclk|pclk|dsu|root|qos)/) {
+                     print $5; exit
+                 }
+             }
+         ' /sys/kernel/debug/clk/clk_summary 2>/dev/null ||
+         cat /sys/module/rocket/parameters/rocket_npu_clk_hz 2>/dev/null || true)
 cpu_khz=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq 2>/dev/null || true)
 board=$(tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -m1 '^rockchip,rk3588' || true)
 [ -n "$board" ] || board=unknown

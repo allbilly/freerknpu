@@ -89,12 +89,22 @@ or set affinity.
 
 ## Test environment
 
-| Board                 | Kernel                   | Driver            | Status              |
-| --------------------- | ------------------------ | ----------------- | ------------------- |
-| Orange Pi 5 (RK3588S) | `6.1.99-rockchip-rk3588` | vendor `rknpu`    | API and matmul pass |
-| Orange Pi 5 (RK3588S) | Linux 6.18               | mainline `rocket` | not run             |
+| Board                 | Kernel                       | Driver            | Status                                      |
+| --------------------- | ---------------------------- | ----------------- | ------------------------------------------- |
+| Orange Pi 5 (RK3588S) | `6.1.99-rockchip-rk3588`     | vendor `rknpu`    | API and matmul pass                         |
+| Orange Pi 5 (RK3588S) | `6.18.24-current-rockchip64` | mainline `rocket` | API/matmul/llama pass; teardown warning     |
 
-Rocket needs a 6.18 runner. See [TODO](#todo).
+Stock Rocket is functional, but it currently exposes a known upstream teardown
+warning. See [Stock Rocket validation](docs/rocket-stock-validation.md).
+Stock Rocket is the official mainline target. Rocket hardware CI needs a 6.18
+runner; the stock module has no NPU clock control, so the actual NPU rate is
+read from debugfs by a root clock check.
+
+The patched `rocket_npu_clk_hz` module is an experimental performance
+investigation, not part of the FreeRKNPU CI contract. The local 600 MHz / 1 GHz
+modules do not enforce the upstream power-domain rule that all three NPU cores
+must stay runtime-resumed while the shared clock is above 200 MHz, so they must
+not be treated as safe general DVFS.
 
 ## Benchmark
 
@@ -111,7 +121,11 @@ sudo scripts/clock_pin.sh
 scripts/ci_hardware.sh --driver rknpu --save-baseline   # first run only
 ```
 
-- `clock_pin.sh` pins NPU, GPU, DDR and CPU, then runs `clock_check.sh`.
+- `clock_pin.sh` pins CPU and any available GPU/DDR devfreq, then runs
+  `clock_check.sh`. On stock mainline Rocket there is no NPU clock control, so
+  it leaves the NPU rate unchanged and verifies the actual rate from debugfs.
+  On a patched module it holds the three NPU cores runtime-active and checks
+  `rocket_npu_clk_hz` as well.
 - `scripts/ci_hardware.sh` builds, runs the CTest suite, repeats both modes
   three times, and compares the fastest time per shape with the baseline.
 - `clock_restore.sh` restores the board's driver defaults. Thermal throttling
@@ -121,6 +135,12 @@ scripts/ci_hardware.sh --driver rknpu --save-baseline   # first run only
 - The manual GitHub workflow runs build and correctness, then llama.cpp, then
   the clock-checked performance gate, then sanitized correctness. It does not
   run repository code through sudo.
+- Mainline Rocket has no NPU devfreq. Stock Rocket is supported and keeps its
+  device-tree rate; reading that actual rate requires root and debugfs. The
+  patched `rocket_npu_clk_hz` module remains experimental performance work, not
+  a stock-validation or CI requirement. See
+  [Stock Rocket validation](docs/rocket-stock-validation.md) for the
+  power-domain and voltage caveats.
 
 Orange Pi 5 (RK3588S), vendor `rknpu`, `6.1.99-rockchip-rk3588`, clocks pinned, one run,
 fastest of three. `--weight-mode prepared`, so preparation is outside the timed call:
@@ -292,6 +312,18 @@ does not implement it, so the NPU pplx run is not a pure-NPU measurement. The
 NPU pplx run took 20m22s and the CPU run 9m14s, so full-model pplx is not yet
 faster on the NPU.
 
+On stock mainline Rocket (`6.18.24-current-rockchip64`, NPU fixed at 200 MHz),
+the same `llama-bench` command gives:
+
+| Test | Stock Rocket |
+| ---- | -----------: |
+| `llama-bench` pp512 | 214.71 ± 0.43 t/s |
+| `llama-bench` tg128 | 7.95 ± 0.46 t/s |
+
+That is a cross-kernel comparison with the vendor RKNPU rows, not a same-kernel
+baseline. Stock Rocket reaches about 74% of vendor prompt throughput and 16% of
+vendor generation throughput.
+
 ## Development and CI
 
 The commands above are the public build interface. For development and CI,
@@ -345,8 +377,16 @@ failure.
 - [ ] Verify Rocket on Linux 6.18 hardware, including the 6 s submission
   timeout and the failed-submission path. Record the kernel version and
   patches.
+- [x] Establish stock Rocket as the official mainline correctness and CI
+  target; keep patched Rocket DVFS separate.
+- [ ] Track the upstream RK3588 Rocket DVFS series separately when it lands;
+  do not maintain a permanent local DVFS implementation.
+- [x] Reproduce the Rocket teardown warning and identify its root cause:
+  upstream `drm_mm` UAF on close vs in-flight job, fixed by `c3fe8795ecd8`
+  (not in `6.18.24`).
 - [ ] Audit the Rocket submission failure and teardown path before enabling
-  it.
+  it. The userspace GEM/mmap/PREP/FINI audit is complete; the kernel fix is
+  pending.
 - [ ] Validate userspace cache maintenance and the 64-byte line assumption,
   with a fallback when they do not apply.
 - [x] Validate realistic FP16 accuracy for prepared and unprepared weights

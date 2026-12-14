@@ -1,0 +1,256 @@
+# Stock Rocket validation
+
+Date: 2026-12-14
+
+## Environment
+
+| Item | Value |
+| ---- | ----- |
+| Board | Orange Pi 5 (RK3588S) |
+| Kernel | `6.18.24-current-rockchip64` |
+| Kernel build | `#2 SMP PREEMPT Wed Apr 22 11:22:34 UTC 2026` |
+| Accel node | `/dev/accel/accel0` |
+| Driver | upstream `rocket`, stock module |
+| Module file | `/lib/modules/6.18.24-current-rockchip64/kernel/drivers/accel/rocket/rocket.ko` |
+| Module SHA-256 | `1ded2317e825c1413dd6937ff6619ba57acd8f5051c25b11f1181190b4722677` |
+| Module parameters | none |
+| NPU DT assigned rate | `200000000` (`/proc/device-tree/npu@fdab0000/assigned-clock-rates`) |
+| NPU actual rate | `200000000` (0.200 GHz), verified by `sudo scripts/clock_check.sh` |
+
+No patched `rocket.ko` was loaded. The module used is the system-installed
+stock module, not `~/rocket-6.18.24/rocket.ko` or any `rocket-parallel-*` build.
+
+Root clock check:
+
+```text
+NPU      [##                      ]  0.200 GHz (actual)
+GPU      [##########              ]  1.000 GHz
+DMC      [                        ]      n/a
+A55 0-3  [##################      ]  1.800 GHz
+A76 4-5  [########################]  2.400 GHz
+A76 6-7  [########################]  2.400 GHz
+[ok] Clock configuration verified.
+```
+
+## Correctness
+
+- `ctest --test-dir .ci/build -R '^rocket$'`: pass.
+- `ctest --test-dir .ci/build -R '^rocket$' --repeat until-fail:10`: 10/10 pass.
+- Full `scripts/ci_build.sh`: `api`, `c-api`, `rocket` pass; `rknpu` skips;
+  install and external consumer pass.
+- Prepared and unprepared `freerknpu-bench --driver rocket --weight-mode both`:
+  both pass their output checks.
+
+## llama.cpp integration
+
+Command:
+
+```sh
+scripts/ci_llamacpp.sh --driver rocket \
+  --model ~/.cache/freerknpu/models/SmolLM2-135M-Instruct-f16.gguf
+```
+
+Result: pass.
+
+- `test-backend-ops`: 9 `MUL_MAT` cases OK; `Backend FreeRKNPU: OK`.
+- F16 SmolLM2-135M-Instruct used FreeRKNPU for all layers.
+- Prompt eval: 31 tokens in 320.03 ms (96.87 tok/s).
+- Generation: 8 tokens in 1664.90 ms (4.20 tok/s).
+
+These are stock 200 MHz-class numbers, not a pinned performance baseline.
+
+## Stock benchmark snapshot
+
+`taskset -c 4-7 .ci/build/freerknpu-bench --driver rocket --weight-mode both`,
+one run, unpinned clocks:
+
+| Mode | Shape | M | N | K | us/call | GFLOPS |
+| ---- | ----- | -: | -: | -: | ------: | -----: |
+| unprepared | attn q/o | 512 | 576 | 576 | 5938.1 | 57.21 |
+| unprepared | ffn up | 512 | 1536 | 576 | 8202.5 | 110.45 |
+| unprepared | ffn down | 512 | 576 | 1536 | 10215.0 | 88.69 |
+| prepared | attn q/o | 512 | 576 | 576 | 3962.0 | 85.75 |
+| prepared | ffn up | 512 | 1536 | 576 | 7784.8 | 116.38 |
+| prepared | ffn down | 512 | 576 | 1536 | 9948.3 | 91.07 |
+| prepared | vendor ref | 128 | 4096 | 1024 | 7926.2 | 135.47 |
+
+Run-to-run variation is expected because CPU/GPU clocks were not pinned.
+
+After `sudo scripts/clock_pin.sh`, CPU (performance, 2.4 GHz big cores) and GPU
+(1 GHz) were pinned; the stock NPU was left unchanged. Fastest of three runs:
+
+| Mode | Shape | M | N | K | us/call | GFLOPS |
+| ---- | ----- | -: | -: | -: | ------: | -----: |
+| unprepared | attn q/o | 512 | 576 | 576 | 2469.0 | 137.6 |
+| unprepared | ffn up | 512 | 1536 | 576 | 6067.6 | 149.3 |
+| unprepared | ffn down | 512 | 576 | 1536 | 8718.9 | 103.9 |
+| prepared | attn q/o | 512 | 576 | 576 | 2387.6 | 142.3 |
+| prepared | ffn up | 512 | 1536 | 576 | 5775.3 | 156.9 |
+| prepared | ffn down | 512 | 576 | 1536 | 8464.1 | 107.0 |
+| prepared | vendor ref | 128 | 4096 | 1024 | 6267.0 | 171.3 |
+
+No kernel warnings were logged during these pinned runs.
+
+## Teardown warning
+
+Observed during the test suite:
+
+```text
+WARNING: CPU: 7 PID: 6898 at drivers/gpu/drm/drm_mm.c:964 drm_mm_takedown+0x30/0x48
+Memory manager not clean during takedown.
+...
+rocket_postclose+0x2c/0xc8 [rocket]
+```
+
+### Root cause
+
+This is an upstream Rocket kernel bug, not a FreeRKNPU GEM-handle leak.
+
+`drm_file_free()` closes all GEM handles before calling `rocket_postclose()`.
+A completed job can still hold BO references while its `drm_sched` `free_job`
+worker has not run. `rocket_postclose()` then destroys the per-file `drm_mm`
+while those BOs still have allocated nodes. The later BO destructor
+(`rocket_gem_bo_free()`) also accesses the freed `rocket_file_priv`/mutex.
+
+Upstream fix:
+
+- `c3fe8795ecd8` — `accel/rocket: Fix drm_mm UAF on close vs in-flight job`
+- Included in Linux 7.3.8; not present in this 6.18.24 kernel.
+- CVE-2026-143475.
+
+The warning is therefore not fixed or suppressed in userspace. The validation
+record keeps it as a kernel defect.
+
+### Reproduction notes
+
+The warning appeared twice while the test suite and benchmark were running
+concurrently. Serial runs of the full test, individual scenarios, and clean
+benchmarks did not reproduce it on demand; this matches a close-versus-free-job
+race. No submission timeout, crash, or reboot was observed.
+
+## Userspace resource audit
+
+FreeRKNPU's Rocket path was reviewed for the same lifetime issue:
+
+- GEM handles are closed in `buffer::release()` before `close(fd)`.
+- `mmap()` mappings are unmapped before `GEM_CLOSE`.
+- A failed `mmap()` calls `release()`, which closes the BO handle.
+- A failed submit or post-submit `PREP_BO` sets `submit_failed`; subsequent
+  release skips `GEM_CLOSE` so the kernel can release kernel-owned BOs at fd
+  teardown.
+- `PREP_BO` waits on the output BO reservation before reading the result.
+- `freerknpu_close()` frees prepared weights and buffers before closing the fd.
+
+No userspace handle, mapping, or BO leak was found. The remaining warning is
+the upstream kernel race above.
+
+## Clock detection fix
+
+`~/prepare_clocks_rk3588.sh` now identifies Rocket through the bound platform
+driver, not through `rocket_npu_clk_hz`:
+
+- stock Rocket: no NPU control; leave the rate unchanged and read the actual
+  rate from debugfs;
+- patched Rocket: hold the three NPU cores active and check both the requested
+  parameter and the actual rate;
+- vendor rknpu: pin through the NPU devfreq node;
+- GPU/DDR: pin only when a devfreq node exists, otherwise report unavailable;
+- CPU: performance governor and cpuidle state 1 disabled.
+
+The FreeRKNPU CI scripts were updated with the same detection rules. Stock
+Rocket is no longer rejected merely because the patched parameter is absent.
+
+## Patched clock module status
+
+The 600 MHz / 1 GHz `rocket` modules are local experimental DVFS work. They are
+not part of FreeRKNPU and are not a requirement for mainline correctness CI.
+Stock Rocket remains the official mainline target.
+
+### Power-domain constraint
+
+The upstream DVFS series documents a hardware constraint: the NPU islands
+cannot acknowledge a power-on transition while the shared clock is above the
+200 MHz boot rate; the next register access can take an asynchronous SError.
+The safe rule is therefore that **all three cores stay runtime-resumed whenever
+the shared clock is above 200 MHz**.
+
+The local patch does not enforce that rule. It raises the clock in whichever
+core resumes and only counts resumed cores; it does not force the other two
+cores to stay active. `scripts/clock_pin.sh` holding all three NPU devices at
+`power/control=on` is a measurement pin, not a driver safety guarantee. The local
+600 MHz and 1 GHz modules therefore must not be treated as generally safe DVFS
+implementations.
+
+### Other patch limitations
+
+- A failed `regulator_set_voltage()` is logged, but the clock is still raised.
+  This must abort for targets above the 0.80 V floor, where voltage is actually
+  required. At 600 MHz the request is a floor no-op, but the error path should
+  still be explicit.
+- `clk_set_rate()` failure in runtime suspend is ignored. At 1 GHz, lowering the
+  voltage after a failed park could leave the NPU outside its V/f point. The
+  suspend path must check the clock result before lowering voltage.
+- The frequency/voltage table is hardcoded. Upstream-quality code should use the
+  OPP framework, but mainline also lacks an NPU OPP table, so that conversion
+  needs DT/OPP work in addition to driver changes. The firmware accepts only the
+  exact rates 200, 300, 400, 500, 600, 700, 800, 900 and 1000 MHz; a refused
+  `clk_set_rate()` can still look successful to the caller.
+- All three Rocket cores use the same `vdd_npu_s0` supply. The local calls pass
+  a range (`min = target`, `max = 950 mV`), so the regulator framework
+  intersects ranges rather than comparing exact values. The overlap works in
+  the current sequence, but the per-core request/drop order still needs stress
+  testing. The separate `sram-supply` is not scaled by the local patch.
+- `clk_summary` reports the clock framework's cached/requested rate; it is not a
+  sufficient witness for a refused PVTPLL rate. The upstream series uses the
+  CRU selector and the exact OPP table instead.
+
+The patch does not address the `drm_mm` teardown warning, IOMMU attach/detach
+overhead, job timeout recovery, or scheduler correctness.
+
+### Upstream status
+
+The relevant upstream work is:
+
+- `[PATCH v2 00/11] accel/rocket: DVFS for the RK3588 NPU`
+- Igor Paunovic, September 22, 2026; in review through November 15, 2026
+- Adds core lifecycle fixes, named clocks, OPP table, devfreq, and thermal
+  cooling; the cover letter documents the power-domain constraint above.
+
+FreeRKNPU should test that series separately rather than maintain its own
+permanent Rocket DVFS implementation.
+
+## Ablation design
+
+Use a 2^3 factorial design, separately at 200 MHz and 600 MHz:
+
+| Cell | Clock | Autosuspend 1000 ms | Persistent IOMMU |
+| ---- | ----- | ------------------- | ---------------- |
+| A | 200 MHz | no | no |
+| B | 200 MHz | yes | no |
+| C | 200 MHz | no | yes |
+| D | 200 MHz | yes | yes |
+| E | 600 MHz | no | no |
+| F | 600 MHz | yes | no |
+| G | 600 MHz | no | yes |
+| H | 600 MHz | yes | yes |
+
+A–D are safe power-domain controls because the shared clock stays at the boot
+rate. E–H are only valid if the implementation holds all three cores
+runtime-resumed while the clock is raised and verifies the exact PVTPLL rate.
+The local 600 MHz module does not enforce that rule, so E–H must wait for the
+upstream DVFS series or an equivalent safe implementation.
+
+1 GHz is excluded until voltage-failure handling and suspend ordering are fixed.
+
+## Remaining work
+
+1. ~~Run `sudo scripts/clock_pin.sh` and read the actual NPU rate.~~ Verified:
+   NPU 0.200 GHz, CPU 1.8/2.4 GHz, GPU 1.0 GHz.
+2. Record a hardware CI baseline; the current pinned benchmark snapshot is
+   recorded above, but `ci_hardware.sh` still needs a privileged clock check
+   when run as an unprivileged user.
+3. Run the CTest timeout/submission-failure coverage explicitly.
+4. If the patched comparison is pursued, run the 2^3 ablation above only after
+   safe all-core runtime-resume and exact-rate verification are in place.
+5. Upgrade the kernel when a 6.18.y release contains `c3fe8795ecd8`; then rerun
+   the teardown test and confirm the warning is gone.
