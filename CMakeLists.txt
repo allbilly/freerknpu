@@ -11,7 +11,10 @@ option(BUILD_SHARED_LIBS "Build shared library" ON)
 option(FREERKNPU_BUILD_EXAMPLES "Build examples" OFF)
 add_library(freerknpu src/freerknpu.cpp)
 add_library(freerknpu::freerknpu ALIAS freerknpu)
-set_target_properties(freerknpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(freerknpu PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    VERSION ${PROJECT_VERSION}
+    SOVERSION 0)
 target_compile_features(freerknpu PRIVATE cxx_std_17)
 target_include_directories(freerknpu PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
                                            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
@@ -27,11 +30,21 @@ if(FREERKNPU_OPENMP AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
 endif()
 set(pkg ${CMAKE_INSTALL_LIBDIR}/cmake/freerknpu)
 configure_package_config_file(cmake/freerknpuConfig.cmake.in freerknpuConfig.cmake INSTALL_DESTINATION ${pkg})
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/freerknpuConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY ExactVersion)
 install(TARGETS freerknpu EXPORT freerknpuTargets)
 install(EXPORT freerknpuTargets NAMESPACE freerknpu:: DESTINATION ${pkg})
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/freerknpuConfig.cmake DESTINATION ${pkg})
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/freerknpuConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/freerknpuConfigVersion.cmake
+    DESTINATION ${pkg})
 install(FILES include/freerknpu.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/freerknpu)
+install(FILES
+    LICENSE
+    LICENSES/rk3588-matmul-bench-ISC.txt
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/freerknpu)
 if(BUILD_TESTING)
     add_executable(test-api tests/api.cpp)
     target_compile_features(test-api PRIVATE cxx_std_17)

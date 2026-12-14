@@ -29,7 +29,8 @@ build/test-matmul rknpu
 - Exit 0: the device passed. Exit 77: the driver was unavailable.
 - Static library: configure with `-DBUILD_SHARED_LIBS=OFF`.
 - CMake consumers: set `CMAKE_PREFIX_PATH` to the install prefix, then
-  `find_package(freerknpu CONFIG REQUIRED)` and link `freerknpu::freerknpu`.
+  `find_package(freerknpu 0.1.0 CONFIG REQUIRED)` and link
+  `freerknpu::freerknpu`. The package currently requires an exact version.
 
 ## Use
 
@@ -352,7 +353,8 @@ Without `--llama-dir` it clones the pinned fork. Use `--build-only` to
 compile the fork without hardware. The backend supports F16 weights only;
 BF16, F32 and quantized models fall back to CPU. The script requires at least
 one passing `MUL_MAT` case on FreeRKNPU, so token generation through CPU
-fallback is not accepted.
+fallback is not accepted. The pinned downstream commit currently reports nine
+supported cases; the script rejects any reduction below that count.
 
 Hardware CI downloads `SmolLM2-135M-Instruct-f16.gguf` from
 `bartowski/SmolLM2-135M-Instruct-GGUF`, verifies its pinned SHA-256, and caches
@@ -398,7 +400,7 @@ failure.
 - [ ] Record the RKNN SDK and runtime version with each benchmark result.
 - [ ] Record exact compiler and driver module versions in the performance baseline.
 - [ ] Add hardware-independent packing and command-generation tests.
-- [ ] Add CMake package versioning and SOVERSION.
+- [x] Add CMake package versioning and SOVERSION.
 - [ ] Add a short CONTRIBUTING guide.
 - [ ] Review the source provenance and every line before release.
 - [ ] Publish a versioned release.

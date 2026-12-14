@@ -21,6 +21,7 @@ cd "$(dirname "$0")/.." || exit 1
 llama_repo=https://github.com/allbilly/llama.cpp
 llama_branch=freerknpu
 llama_commit=6acb841bcb22cbacb5b5b4eecca30c427c9c2780
+expected_mul_mat=9
 llama_dir=$PWD/.ci/llama.cpp
 llama_build=$PWD/.ci/llama-build
 prefix=$PWD/.ci/build/install
@@ -125,10 +126,10 @@ LD_LIBRARY_PATH="$prefix/lib:$llama_build/bin" FREERKNPU_DRIVER="$driver" \
     "$llama_build/bin/test-backend-ops" test -b FreeRKNPU -o MUL_MAT > "$backend_log" 2>&1
 rc=$?
 passes=$(grep -c 'MUL_MAT.*OK' "$backend_log")
-if [ "$rc" != 0 ] || [ "$passes" -eq 0 ] \
+if [ "$rc" != 0 ] || [ "$passes" -lt "$expected_mul_mat" ] \
     || ! grep -qE 'Backend FreeRKNPU:.*OK' "$backend_log"; then
     tail -20 "$backend_log"
-    die "test-backend-ops failed (exit $rc, $passes MUL_MAT cases passed)"
+    die "test-backend-ops failed (exit $rc, $passes MUL_MAT cases passed; expected at least $expected_mul_mat)"
 fi
 note "  [ok] FreeRKNPU MUL_MAT ($passes cases)"
 
