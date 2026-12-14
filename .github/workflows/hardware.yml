@@ -70,3 +70,14 @@ jobs:
         run: |
           bash scripts/ci_llamacpp.sh --driver "${{ inputs.driver }}" \
             --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-f16.gguf"
+      - name: Sanitized correctness
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:allocator_may_return_null=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          cmake -S . -B .ci/build -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+          bash scripts/ci_build.sh
