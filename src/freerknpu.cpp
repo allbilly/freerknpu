@@ -644,8 +644,11 @@ struct freerknpu_device {
                 return rc;
             }
             if (!fast_cache_enabled || m == 1)
-                if (int rc = sync(output_buf, false))
+                if (int rc = sync(output_buf, false)) {
+                    // The job was submitted, so the kernel may still own the BOs.
+                    submit_failed = true;
                     return rc;
+                }
         }
         if (m == 1)
             memcpy(dst, out, n * 4);
@@ -671,20 +674,25 @@ static int multiply(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k
                     const uint16_t *w, buffer *packed, float *c) {
     if (!device || !a || !c || !m || m > max_m)
         return -EINVAL;
-    std::lock_guard<std::mutex> guard(device->lock);
-    if (device->failed)
-        return -EIO;
-    if (int rc = w ? device->pack_weights(device->weight_buf, n, k, w) : 0) {
-        device->failed |= rc != -ERANGE;
+    try {
+        std::lock_guard<std::mutex> guard(device->lock);
+        if (device->failed)
+            return -EIO;
+        if (int rc = w ? device->pack_weights(device->weight_buf, n, k, w) : 0) {
+            device->failed |= rc != -ERANGE;
+            return rc;
+        }
+        if (device->lock_per_submit && flock(device->fd, LOCK_EX))
+            return -errno;
+        int rc = device->run(m, n, k, a, packed ? *packed : device->weight_buf, c);
+        if (device->lock_per_submit && flock(device->fd, LOCK_UN) && !rc)
+            rc = -errno;
+        device->failed |= rc != 0 && rc != -ERANGE;
         return rc;
+    } catch (...) {
+        // std::mutex::lock can throw; keep it inside the C ABI.
+        return -EIO;
     }
-    if (device->lock_per_submit && flock(device->fd, LOCK_EX))
-        return -errno;
-    int rc = device->run(m, n, k, a, packed ? *packed : device->weight_buf, c);
-    if (device->lock_per_submit && flock(device->fd, LOCK_UN) && !rc)
-        rc = -errno;
-    device->failed |= rc != 0 && rc != -ERANGE;
-    return rc;
 }
 
 int freerknpu_open(freerknpu_device **out, const char *drv) {
@@ -748,8 +756,14 @@ int freerknpu_open(freerknpu_device **out, const char *drv) {
 void freerknpu_close(freerknpu_device *device) {
     if (!device)
         return;
-    while (device->weights)
-        freerknpu_weight_free(device, device->weights);
+    // close must not run concurrently with calls that use the device, so the
+    // weight list does not need the device lock here.
+    while (device->weights) {
+        freerknpu_weight *weight = device->weights;
+        device->weights = weight->next;
+        device->release(weight->packed);
+        delete weight;
+    }
     for (buffer *buf : {&device->task_buf, &device->command_buf, &device->output_buf, &device->weight_buf,
                         &device->input_buf}) {
         device->release(*buf);
@@ -778,32 +792,41 @@ int freerknpu_weight_prepare(freerknpu_device *device, uint32_t n, uint32_t k, c
     *out = nullptr;
     if (!device || !w || !valid_dimension(n) || !valid_dimension(k))
         return -EINVAL;
-    std::lock_guard<std::mutex> guard(device->lock);
-    if (device->failed)
+    try {
+        std::lock_guard<std::mutex> guard(device->lock);
+        if (device->failed)
+            return -EIO;
+        auto *weight = new (std::nothrow) freerknpu_weight{device, {}, n, k, device->weights};
+        if (!weight)
+            return -ENOMEM;
+        if (int rc = device->pack_weights(weight->packed, n, k, w)) {
+            device->failed |= rc != -ERANGE;
+            device->release(weight->packed);
+            delete weight;
+            return rc;
+        }
+        *out = device->weights = weight;
+        return 0;
+    } catch (...) {
+        // std::mutex::lock can throw; keep it inside the C ABI.
         return -EIO;
-    auto *weight = new (std::nothrow) freerknpu_weight{device, {}, n, k, device->weights};
-    if (!weight)
-        return -ENOMEM;
-    if (int rc = device->pack_weights(weight->packed, n, k, w)) {
-        device->failed |= rc != -ERANGE;
-        device->release(weight->packed);
-        delete weight;
-        return rc;
     }
-    *out = device->weights = weight;
-    return 0;
 }
 
 void freerknpu_weight_free(freerknpu_device *device, freerknpu_weight *weight) {
     if (!device || !weight) {
         return;
     }
-    std::lock_guard<std::mutex> guard(device->lock);
-    for (auto **p = &device->weights; *p; p = &(*p)->next)
-        if (*p == weight) {
-            *p = weight->next;
-            device->release(weight->packed);
-            delete weight;
-            return;
-        }
+    try {
+        std::lock_guard<std::mutex> guard(device->lock);
+        for (auto **p = &device->weights; *p; p = &(*p)->next)
+            if (*p == weight) {
+                *p = weight->next;
+                device->release(weight->packed);
+                delete weight;
+                return;
+            }
+    } catch (...) {
+        // std::mutex::lock can throw; the device close path still frees the list.
+    }
 }
