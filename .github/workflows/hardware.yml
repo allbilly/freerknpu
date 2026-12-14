@@ -1,7 +1,8 @@
 name: hardware
 
-# Self-hosted RK3588 runner with NPU access. Clocks must be pinned on the
-# runner before dispatch; this workflow never runs repository code as root.
+# Self-hosted RK3588 runner with NPU access. Correctness runs without pinned
+# clocks; the performance gate requires them. This workflow never runs
+# repository code as root.
 
 permissions:
   contents: read
@@ -28,27 +29,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify clocks
-        run: |
-          if ! scripts/clock_check.sh; then
-            echo "::error::Clocks are not pinned. Run 'sudo scripts/clock_pin.sh' on the runner before dispatching."
-            exit 1
-          fi
-      - name: Restore perf baseline
-        run: |
-          mkdir -p .ci
-          state="$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
-          if [ -f "$state" ]; then
-            cp "$state" ".ci/perf-baseline-${{ inputs.driver }}.tsv"
-          fi
-      - name: scripts/ci_hardware.sh
-        run: |
-          bash scripts/ci_hardware.sh --driver "${{ inputs.driver }}" ${{ inputs.save_baseline && '--save-baseline' || '' }}
-      - name: Save perf baseline
-        if: ${{ inputs.save_baseline }}
-        run: |
-          mkdir -p "$HOME/.local/state/freerknpu"
-          cp ".ci/perf-baseline-${{ inputs.driver }}.tsv" "$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
+      - name: Build and correctness
+        run: bash scripts/ci_build.sh
       # Same key and path for both drivers, so rknpu and rocket reuse one file.
       - name: Cache F16 llama.cpp model
         uses: actions/cache@v4
@@ -70,14 +52,82 @@ jobs:
         run: |
           bash scripts/ci_llamacpp.sh --skip-build --driver "${{ inputs.driver }}" \
             --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-f16.gguf"
+      - name: Restore perf baseline
+        if: always()
+        run: |
+          mkdir -p .ci
+          state="$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
+          if [ -f "$state" ]; then
+            cp "$state" ".ci/perf-baseline-${{ inputs.driver }}.tsv"
+          fi
+      - name: Performance gate
+        if: always()
+        run: |
+          mkdir -p .ci
+          set -o pipefail
+          bash scripts/ci_perf.sh --build-dir .ci/build --driver "${{ inputs.driver }}" \
+            ${{ inputs.save_baseline && '--save-baseline' || '' }} 2>&1 | tee .ci/perf-step.log
+      - name: Save perf baseline
+        if: ${{ success() && inputs.save_baseline }}
+        run: |
+          mkdir -p "$HOME/.local/state/freerknpu"
+          cp ".ci/perf-baseline-${{ inputs.driver }}.tsv" "$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          mkdir -p .ci/diagnostics
+          {
+            uname -a
+            tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null || true
+            modinfo rknpu 2>&1 | head -20 || true
+            modinfo rocket 2>&1 | head -20 || true
+            dmesg 2>&1 | tail -100 || true
+          } > .ci/diagnostics/system.txt 2>&1
+      - name: Upload release artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hardware-${{ inputs.driver }}-release
+          path: |
+            .ci/build/*.log
+            .ci/build/bench-*.log
+            .ci/build/perf-*.tsv
+            .ci/llama-*.log
+            .ci/perf-*.log
+            .ci/perf-step.log
+            .ci/diagnostics
+          if-no-files-found: warn
       - name: Sanitized correctness
+        if: always()
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:allocator_may_return_null=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          cmake -S . -B .ci/build -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_C_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
-            -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
-          bash scripts/ci_build.sh
+          set -euo pipefail
+          mkdir -p .ci
+          {
+            cmake -S . -B .ci/build -DCMAKE_BUILD_TYPE=Debug \
+              -DCMAKE_C_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
+              -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
+              -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+              -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" || exit 1
+            bash scripts/ci_build.sh
+          } 2>&1 | tee .ci/sanitize-step.log
+      - name: Collect sanitizer diagnostics
+        if: always()
+        run: |
+          mkdir -p .ci/diagnostics
+          {
+            uname -a
+            dmesg 2>&1 | tail -100 || true
+          } > .ci/diagnostics/sanitize.txt 2>&1
+      - name: Upload sanitizer artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hardware-${{ inputs.driver }}-sanitize
+          path: |
+            .ci/build/*.log
+            .ci/sanitize-step.log
+            .ci/diagnostics
+          if-no-files-found: warn
