@@ -306,24 +306,41 @@ Limitations:
 - Patched Rocket still requires root/debugfs and is not covered by this fallback.
 - A root check remains the authoritative verification and reads 0.200 GHz.
 
+## Vendor RKNPU validation
+
+| Check | Result |
+| ----- | ------ |
+| Commit | `2699d01` |
+| Board and kernel | Orange Pi 5, `6.1.99-rockchip-rk3588` |
+| Release build and CTest | 5/5 pass (`api`, `c-api`, `device-discovery`, `rknpu`; `rocket` skipped) |
+| llama.cpp integration | 9/9 `MUL_MAT`; F16 inference pass |
+| Performance gate | pass against the v4 baseline |
+| ASan + UBSan | 5/5 pass; `rknpu` 53.89 s; no reports |
+| Baseline | v4; configured and actual NPU 1 GHz |
+
+The v4 vendor baseline is at `.ci/perf-baseline-rknpu.tsv` and in the local
+runner state. A runner still holding a v3 baseline needs one `save_baseline`
+dispatch.
+
 ## Handover status
 
 | Step | Owner | Status |
 | ---- | ----- | ------ |
-| Infrastructure fixes | Rocket | complete (`1bbb686`) |
-| Stock Rocket hardware CI | Rocket | PASS |
-| Update shared validation document | Rocket | complete |
-| Commit documentation | Rocket | pending |
-| Push to `main` | Rocket | pending credentials |
-| Pull updated `main` | RKNPU | pending |
-| Vendor hardware CI | RKNPU | pending |
-| Record vendor validation results | RKNPU | pending |
-| Freeze infrastructure | Both | pending |
+| Infrastructure fixes | Both | complete through `2699d01` |
+| Stock Rocket hardware CI | Rocket | PASS locally; persistent baseline pending |
+| Update shared validation document | Both | complete |
+| Commit documentation | Both | complete |
+| Push to `main` | Both | complete through `2699d01`; validation update pending |
+| Pull updated `main` | RKNPU | complete |
+| Vendor hardware CI | RKNPU | PASS (`2699d01`) |
+| Record vendor validation results | RKNPU | complete |
+| Freeze infrastructure | Both | frozen; runner routing and Rocket persistent baseline pending |
 
 Hardware runner routing remains **unverified and unchanged**: this board has no
 visible runner registration, so the workflow still uses
-`runs-on: [self-hosted, rk3588]`. Vendor RKNPU regression validation is pending
-on the vendor board after the shared changes land.
+`runs-on: [self-hosted, rk3588]`. Vendor RKNPU regression validation passed at
+`2699d01`; the stock Rocket persistent baseline still needs a workflow dispatch
+on its runner.
 
 ## Remaining work
 
