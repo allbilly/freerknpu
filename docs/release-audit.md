@@ -8,7 +8,7 @@ See [board and runner evidence](rocket-stock-validation.md) for the handoff.
 | IDs | Disposition | Result or remaining evidence |
 | --- | --- | --- |
 | A01–A03 | CONFIRMED | Documented invalid output, retirement, weight lifetime and Linux hardware requirements. |
-| B01, D05, F01 | CONFIRMED | Guard vendor cache operations by L1 line size. Local RK3588S reports 64 bytes on all eight cores. Vendor hardware ON/OFF comparison outstanding. |
+| B01, D05, F01 | CONFIRMED | Guard vendor cache operations by L1 line size. Local RK3588S reports 64 bytes on all eight cores. Vendor hardware ON/OFF comparison passed on the vendor `rknpu` board, including ASan/UBSan. |
 | B02, C01, F02 | CONFIRMED | Inject submit and post-submit errors in both paths. Distinguish driver `ERANGE` from input rejection. No physical scheduler hang induced. |
 | B03, B04, F03 | CONFIRMED | File-backed tests check packing, output conversion, command fields, trailers, limits and tile tails. |
 | B05 | CONFIRMED | Check explicit releases vs fd teardown. Void cleanup still has no error channel; diagnostics deferred. |
@@ -49,6 +49,28 @@ See [board and runner evidence](rocket-stock-validation.md) for the handoff.
   pinned checkout was rejected, as were `--repeats 2147483648` and a
   pass-through `--output`. The selected-driver check accepted the passing
   Rocket result and returned 77 for the skipped vendor result.
+
+## Local vendor RKNPU validation
+
+Validation base: `6a202b8` on an Orange Pi 5, vendor kernel
+`6.1.99-rockchip-rk3588`, vendor `rknpu`, clocks pinned. The runtime layout
+test suppresses only the libgomp team allocation reported by LeakSanitizer;
+the real `rknpu` test remains unsuppressed.
+
+| Check | Result |
+| ----- | ------ |
+| Release OpenMP ON | 6/6 CTest pass; `rknpu` and `runtime` pass |
+| llama.cpp OpenMP ON | 9/9 `MUL_MAT`; F16 inference pass |
+| Performance gate OpenMP ON | pass against v4; baseline SHA-256 `a4f89a8ab30e1ed34f19a4dabce154d87e0794e0b2d8c6dacf09c6d79ab3e144` |
+| Release OpenMP OFF | 6/6 CTest pass; `rknpu` and `runtime` pass; no linked OpenMP runtime |
+| llama.cpp OpenMP OFF | 9/9 `MUL_MAT`; F16 inference pass |
+| ASan + UBSan OpenMP ON | 6/6 pass; `rknpu` 59.29 s; no reports |
+| ASan + UBSan OpenMP OFF | 6/6 pass; no reports |
+| Baseline | v4; configured and actual NPU 1 GHz; local runner state updated |
+
+This closes the vendor OpenMP ON/OFF cache and correctness comparison and the
+vendor v4 regression check locally. It does not verify GitHub runner routing,
+workflow execution, or persistent baseline transfer; those remain external.
 
 ## Downstream adapter review
 
