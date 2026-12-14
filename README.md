@@ -112,14 +112,15 @@ scripts/ci_hardware.sh --driver rknpu --save-baseline   # first run only
 ```
 
 - `clock_pin.sh` pins NPU, GPU, DDR and CPU, then runs `clock_check.sh`.
-- `scripts/ci_hardware.sh` builds, runs the driver test, repeats both modes
+- `scripts/ci_hardware.sh` builds, runs the CTest suite, repeats both modes
   three times, and compares the fastest time per shape with the baseline.
 - `clock_restore.sh` restores the board's driver defaults. Thermal throttling
   can still lower the NPU clock.
-- The hardware and sweep scripts stop when the clock check fails.
-- The manual GitHub workflow verifies the clocks and stops if they are not
-  pinned. Pin them on the runner before dispatch; the workflow does not run
-  repository code through sudo.
+- The sweep and performance gate stop when the clock check fails. Correctness
+  and llama.cpp integration do not require pinned clocks.
+- The manual GitHub workflow runs build and correctness, then llama.cpp, then
+  the clock-checked performance gate, then sanitized correctness. It does not
+  run repository code through sudo.
 
 Orange Pi 5 (RK3588S), vendor `rknpu`, `6.1.99-rockchip-rk3588`, clocks pinned, one run,
 fastest of three. `--weight-mode prepared`, so preparation is outside the timed call:
@@ -331,7 +332,13 @@ Hardware CI downloads `SmolLM2-135M-Instruct-f16.gguf` from
 it at `~/.cache/freerknpu/models` for both drivers. The x86 `--build-only` job
 downloads no model. The hardware run prints prompt and generation tokens per
 second and writes them to the GitHub job summary; it is a smoke test, not a
-benchmark.
+benchmark. It reuses the build and test result with `--skip-build` instead of
+rebuilding FreeRKNPU.
+
+Hardware CI runs build and correctness, then llama.cpp, then the clock-checked
+performance gate, then sanitized correctness. It uploads build, test,
+benchmark, llama.cpp and kernel diagnostic logs as artifacts on success or
+failure.
 
 ## TODO
 
@@ -352,6 +359,10 @@ benchmark.
 - [ ] Record a Rocket baseline.
 - [x] Verify the optional RKNN comparison against RKNN Toolkit2 v2.5.0.
 - [ ] Record the RKNN SDK and runtime version with each benchmark result.
+- [ ] Record exact compiler and driver module versions in the performance baseline.
+- [ ] Add hardware-independent packing and command-generation tests.
+- [ ] Add CMake package versioning and SOVERSION.
+- [ ] Add a short CONTRIBUTING guide.
 - [ ] Review the source provenance and every line before release.
 - [ ] Publish a versioned release.
 
