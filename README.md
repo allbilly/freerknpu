@@ -411,17 +411,25 @@ failure.
 
 ## License and sources
 
-See [LICENSE](LICENSE) for the MIT license and register map notice.
+See [LICENSE](LICENSE) for the project MIT license and register map notice.
+Third-party notices are under [LICENSES](LICENSES/).
 
-FreeRKNPU is a separate C++ implementation. The tinygrad-npu credit records
-the development lineage of the Rockchip protocol.
+FreeRKNPU is a separate C++ implementation. The FP16 command sequence is
+adapted from the author's `allbilly/tinygrad-npu` fork's `_matmul_body` and
+`_encode_task_chain` (MIT).
 
-- FP16 sequence and packing: [tinygrad-npu](https://github.com/allbilly/tinygrad-npu)
-  and [allbilly/rk3588](https://github.com/allbilly/rk3588).
-- Rocket command tail: tinygrad-npu and the Linux `rocket_accel.h` ABI.
-- Vendor DRM interface: the author's
-  [llama.cpp `ggml-rknpu2` fork](https://github.com/allbilly/llama.cpp) and
-  tinygrad-npu.
+- FP16 sequence and packing:
+  [allbilly/tinygrad-npu](https://github.com/allbilly/tinygrad-npu), the
+  author's fork.
+- Rocket command tail: allbilly/tinygrad-npu (author's fork) and the Linux
+  `rocket_accel.h` ABI; register map from Mesa's `registers.xml`.
+- Vendor DRM interface: Rockchip's `rknpu-ioctl.h` (GPL-2.0 ABI reference) and
+  the author's [llama.cpp fork](https://github.com/allbilly/llama.cpp); no GPL
+  header is imported.
+- mtx512/rk3588-npu (GPL-3.0) was studied and consulted; no GPL source is
+  knowingly copied, and its headers are not imported.
+- The author's `allbilly/rk3588` notes are behavior references only. That
+  repository has no license, so no source is copied.
 - Sweep workflow and RKNN matmul setup:
   [rk3588-matmul-bench](https://github.com/marty1885/rk3588-matmul-bench)
   (ISC). The notice is in `LICENSES/rk3588-matmul-bench-ISC.txt`.

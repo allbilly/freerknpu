@@ -252,6 +252,9 @@ static constexpr bool fast_cache_enabled = false;
 // Emit the 108 register words for one task plus the four-word PC trailer.
 // The caller allocates exactly command_words and treats false as an internal
 // sizing error.
+// The FP16 command sequence follows the author's allbilly/tinygrad-npu fork,
+// _matmul_body and _encode_task_chain (MIT), adapted to the table-driven
+// emitter. See README.md "License and sources".
 static bool emit_task(uint64_t *dst, uint32_t m, uint32_t n, uint32_t k, uint32_t a, uint32_t wt, uint32_t c,
                       uint32_t next, bool rocket) {
     uint32_t word_count = 0;

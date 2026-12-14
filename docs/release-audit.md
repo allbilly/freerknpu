@@ -103,17 +103,40 @@ Rocket pass on `6.18.67-current-rockchip64`, and documents the immutable-weight
 cache assumption. Committing and pinning those documentation changes, plus
 human sign-off, remain.
 
-## License and provenance evidence
+## Source provenance audit
 
-- `LICENSE` covers the project under MIT plus the register-map notice for
-  Tomeu Vizoso's Rocket work. `LICENSES/rk3588-matmul-bench-ISC.txt` covers the
-  optional RKNN comparison. Both are installed.
-- The Rockchip RK3588 clock script credited in the README is distributed under
-  a BSD-3-clause-style license with an extra clause about bundled open source.
-  It is not copied or installed here; `scripts/clock_pin.sh` is an independent
-  implementation that only cites the reference. No Rockchip notice is required
-  while that remains true.
-- `tinygrad-npu` is MIT and is the author's own lineage credit.
+Audit base: current tree after `ec7b5a4`; this is not a clean-room claim.
+Human and legal sign-off remain required.
+
+| ID | FreeRKNPU file:lines | Reference and evidence | Classification | Severity | Required action |
+| -- | -------------------- | ---------------------- | -------------- | -------- | --------------- |
+| P01 | `src/freerknpu.cpp:255-334` (`emit_task`, PC trailer) | `5dcf7d3:src/matmul.cpp:7` and `f844874:src/matmul.cpp:3` cite `allbilly/tinygrad-npu` `_matmul_body`; `git blame` in that fork attributes `_matmul_body` and `_encode_task_chain` to allbilly in `586012db`; the fork root has the tiny corp MIT license, but those functions are the author's fork additions | Author's MIT code | Low | Keep the restored README/source attribution; human confirms the fork license. No tiny corp notice is required for these author-written functions. |
+| P02 | `src/freerknpu.cpp:258-334` | mtx512/rk3588-npu `src/npu_matmul.c:36-200`: different active register set, ordering, values, comments and identifiers. Only hardware register facts and ABI overlap | Hardware facts / independent expression | Low | README now acknowledges that mtx512 was studied and consulted. No GPL notice on this evidence. |
+| P03 | `src/freerknpu.cpp:167-194` | `/home/orangepi/rkllama/npu/include/npu_hw.h` is byte-identical to mtx512's GPL-3.0 headers; the author's earlier `npu` repo tracks them. Current FreeRKNPU names are independently formed; no textual run was found and the GPL header is not imported or tracked here | Hardware facts / independent naming | Low | Do not import the GPL headers. Human review of indirect lineage remains. |
+| P04 | `src/freerknpu.cpp:121-157` | Linux `rocket_accel.h` (MIT, Tomeu Vizoso) field layout and ioctl numbers; no documentation comments copied | ABI fact | None | Keep the existing register-map notice. |
+| P05 | `src/freerknpu.cpp:77-118` | Rockchip `rknpu-ioctl.h` (GPL-2.0) field layouts and ioctl numbers; no header included or installed, and no GPL expression copied | ABI fact | None | README now names the GPL-2.0 interface as the ABI reference. |
+| P06 | `examples/bench_rknn.cpp:1-2` | marty1885/rk3588-matmul-bench (ISC, Martin Chang); attribution header and `LICENSES/rk3588-matmul-bench-ISC.txt` are present and installed | ISC notice | None | None. |
+| P07 | `scripts/clock_pin.sh:1-11` | Current script is an independent rewrite; only the Rockchip sysfs paths and domain set are shared. No Rockchip file or license text is tracked. | Independent behavior | None | Keep the reference link; no Rockchip notice is required. |
+| P08 | `src/freerknpu.cpp:20` | `vendor_task_words = 108` has no cited derivation; it is not a licensing issue, but the value is not established by the current audit | Unverified constant | Medium | Derive it from the task structure/table or cite the capture that establishes 108. |
+| P09 | n/a | `allbilly/rk3588` has no LICENSE or per-file grant; only behavioral notes are used and no expression was copied | No license grant | Low | Do not copy source from that repository; human review remains. |
+| P10 | `git ls-files` | No tracked `.so`, `.a`, RKNN SDK headers, vendor headers or proprietary binaries; RKNN is an external optional dependency | Packaging fact | None | None. |
+| P11 | `freerknpu-llama` adapter | The adapter is a separate MIT repository and consumes `freerknpu.h`; no GGML code is copied into FreeRKNPU | Separate work | None | Complete the human adapter review. |
+
+### Notice disposition
+
+- Project MIT and the Tomeu Vizoso register-map notice are present in
+  `LICENSE`.
+- The Martin Chang ISC notice is present in
+  `LICENSES/rk3588-matmul-bench-ISC.txt` and installed.
+- The adapted FP16 encoder is from the author's `allbilly/tinygrad-npu` fork.
+  The fork root carries the tiny corp MIT license for upstream tinygrad, but
+  `_matmul_body` and `_encode_task_chain` are author-written additions. If
+  future work copies upstream tinygrad code, include the tiny corp notice.
+- mtx512/rk3588-npu is GPL-3.0 and was studied and consulted. No GPL
+  expression was found in the current runtime; the README records the
+  acknowledgment. This conclusion is not a substitute for human legal review.
+- The current `clock_pin.sh` is an independent rewrite. No Rockchip file or
+  license text is tracked.
 
 These checks identify the applicable files and obligations. They do not replace
 the required human review of every line and the final decision on notices.
