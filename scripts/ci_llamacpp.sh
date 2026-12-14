@@ -20,7 +20,7 @@ cd "$(dirname "$0")/.." || exit 1
 
 llama_repo=https://github.com/allbilly/llama.cpp
 llama_branch=freerknpu
-llama_commit=fc13fd2305e96a2323db146b36ae0e8346e7fc6b
+llama_commit=31dc77be0d26ae828dabe9ccfd29f1c2b68fbb74
 expected_mul_mat=9
 llama_build=$PWD/.ci/llama-build
 prefix=$PWD/.ci/build/install
