@@ -1,4 +1,5 @@
 #include "freerknpu.h"
+#include "device_discovery.h"
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
@@ -695,6 +696,22 @@ static int multiply(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k
     }
 }
 
+static bool node_driver_matches(const char *path, bool rocket, const char *wanted) {
+    const char *name = strrchr(path, '/');
+    if (!name)
+        return false;
+    char sysfs[128], target[128];
+    int n =
+        snprintf(sysfs, sizeof(sysfs), "/sys/class/%s/%s/device/driver", rocket ? "accel" : "drm", name + 1);
+    if (n < 0 || n >= int(sizeof(sysfs)))
+        return false;
+    ssize_t len = readlink(sysfs, target, sizeof(target) - 1);
+    if (len <= 0)
+        return false;
+    target[len] = '\0';
+    return freerknpu_detail::driver_name_matches(target, wanted);
+}
+
 int freerknpu_open(freerknpu_device **out, const char *drv) {
     if (!out)
         return -EINVAL;
@@ -724,8 +741,15 @@ int freerknpu_open(freerknpu_device **out, const char *drv) {
             snprintf(path, sizeof(path), try_rocket ? "/dev/accel/accel%u" : "/dev/dri/card%u", i);
             int candidate = open(path, O_RDWR | O_CLOEXEC);
             if (candidate < 0) {
-                if (errno != ENOENT && errno != ENODEV)
-                    fd = -errno;
+                const int error = errno;
+                // Attribute permission errors to the requested driver only.
+                // An unrelated card must not mask ENODEV.
+                bool matches = false;
+                if (error == EACCES || error == EPERM)
+                    matches = node_driver_matches(path, try_rocket, try_rocket ? "rocket" : "rknpu");
+                const int reported = freerknpu_detail::candidate_error(error, matches);
+                if (reported)
+                    fd = reported;
                 continue;
             }
             drm_version version = {};

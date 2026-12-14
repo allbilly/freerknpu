@@ -42,6 +42,10 @@ if(BUILD_TESTING)
     target_link_libraries(test-c-api PRIVATE freerknpu)
     add_test(NAME c-api COMMAND test-c-api)
 
+    add_executable(test-device-discovery tests/device_discovery.cpp)
+    target_compile_features(test-device-discovery PRIVATE cxx_std_17)
+    add_test(NAME device-discovery COMMAND test-device-discovery)
+
     add_executable(test-matmul tests/matmul.cpp)
     target_compile_features(test-matmul PRIVATE cxx_std_17)
     target_link_libraries(test-matmul PRIVATE freerknpu Threads::Threads)
