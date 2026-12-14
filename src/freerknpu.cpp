@@ -1,0 +1,971 @@
+#include "freerknpu.h"
+#include "device_discovery.h"
+#include <cerrno>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fcntl.h>
+#include <initializer_list>
+#include <libdrm/drm.h>
+#include <mutex>
+#include <new>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+// Command word layout: type[63:48] | value[47:16] | register[15:0].
+// regcfg_amount counts the 108 64-bit register words emitted by the program
+// table below, summed in order:
+// 1+1+1+1+1+3+7+2+8+7+2+1+18+4+1+3+2+4+12+7+8+2+12 = 108.
+// The four-word PC trailer is separate, so a command buffer is 112 words.
+static constexpr uint32_t vendor_task_words = 108;
+static constexpr uint32_t command_trailer_words = 4;
+static constexpr uint32_t command_words = vendor_task_words + command_trailer_words;
+static constexpr uint32_t command_bytes = command_words * sizeof(uint64_t);
+
+static constexpr uint32_t page_bytes = 4096;
+static constexpr uint32_t max_dimension = 4096;
+static constexpr uint32_t max_m = 512;
+static constexpr uint32_t dimension_alignment = 32;
+static constexpr uint32_t cache_line_bytes = 64;
+static constexpr uint32_t max_device_nodes = 64;
+// Internal only: negative values are driver errors, including -ERANGE.
+static constexpr int nonfinite_input = 1;
+
+// Four A76 cores handle the transfers; the NPU benchmark is pinned to 4-7.
+static constexpr uint32_t transfer_threads = 4;
+static constexpr uint32_t max_rocket_tasks = 32;
+static constexpr uint32_t submit_timeout_ms = 6000;
+
+// A task may cover at most 64K elements; larger shapes split into two passes.
+static constexpr uint32_t task_element_limit = 65536;
+// One command pass addresses at most 112 rows; a task over the element limit
+// splits its rows into two passes, and the tiled path may use 224 rows.
+// The row limit is unrelated to the command word count.
+static constexpr uint32_t max_task_rows = 112;
+// A CBUF bank holds 16K FP16 elements; the hardware addresses 12 banks.
+static constexpr uint32_t cna_bank_elements = 16384;
+static constexpr uint32_t cna_bank_limit = 12;
+// Clean or invalidate large buffers in parallel above this byte count.
+static constexpr uint32_t cache_parallel_bytes = 131072;
+// Size one tiled task's input at about 128K elements for large M.
+static constexpr uint32_t tile_element_budget = 131072;
+// Pack weights in parallel above this element count.
+static constexpr uint32_t parallel_pack_elements = 65536;
+[[maybe_unused]] static constexpr uint32_t parallel_input_elements = 32768;
+[[maybe_unused]] static constexpr uint32_t parallel_output_elements = 16384;
+// CNA weights are laid out in 32-column banks.
+static constexpr uint32_t cna_weight_bank = 32;
+// One core below N=64, two below N=96, three above.
+static constexpr uint32_t two_core_min_n = 64;
+static constexpr uint32_t three_core_min_n = 96;
+static constexpr uint32_t tile_row_alignment = 16;
+
+static constexpr uint32_t mem_non_contiguous = 1;
+static constexpr uint32_t mem_cacheable = 2;
+static constexpr uint32_t mem_kernel_mapping = 8;
+static constexpr uint32_t mem_iommu_limit_alignment = 1024;
+static constexpr uint32_t mem_sync_to_device = 1;
+static constexpr uint32_t mem_sync_from_device = 2;
+
+static constexpr uint32_t submit_flags = 5;
+static constexpr uint32_t task_enable_mask = 0xd;
+static constexpr uint32_t task_interrupt_mask = 0x300;
+static constexpr uint32_t task_interrupt_clear = 0x1ffff;
+
+using u16x8 = uint16_t __attribute__((vector_size(16)));
+
+// Vendor DRM ABI (drivers/gpu/drm/rockchip/rknpu).
+struct mem_create {
+    uint32_t handle, flags;
+    uint64_t size, obj_addr, dma_addr, sram_size;
+    int32_t iommu_domain_id;
+    uint32_t core_mask;
+};
+
+struct mem_map {
+    uint32_t handle, reserved;
+    uint64_t offset;
+};
+
+struct mem_destroy {
+    uint32_t handle, reserved;
+    uint64_t obj_addr;
+};
+
+struct mem_sync {
+    uint32_t flags, reserved;
+    uint64_t obj_addr, offset, size;
+};
+
+struct vendor_task {
+    uint32_t flags, op_idx, enable_mask, int_mask, int_clear, int_status;
+    uint32_t regcfg_amount, regcfg_offset;
+    uint64_t regcmd_addr;
+};
+
+struct vendor_submit {
+    uint32_t flags, timeout, task_start, task_number, task_counter;
+    int32_t priority;
+    uint64_t task_obj_addr;
+    uint32_t iommu_domain_id, reserved;
+    uint64_t task_base_addr;
+    int64_t hw_elapse_time;
+    uint32_t core_mask;
+    int32_t fence_fd;
+
+    struct {
+        uint32_t task_start, task_number;
+    } subcore_task[5];
+};
+
+// Linux include/uapi/drm/rocket_accel.h (MIT, Tomeu Vizoso).
+struct rocket_create {
+    uint32_t size, handle;
+    uint64_t dma_address, offset;
+};
+
+struct rocket_prep {
+    uint32_t handle, reserved;
+    int64_t timeout_ns;
+};
+
+struct rocket_fini {
+    uint32_t handle, reserved;
+};
+
+struct rocket_task {
+    uint32_t regcmd, regcmd_count;
+};
+
+struct rocket_job {
+    uint64_t tasks, in_bo_handles, out_bo_handles;
+    uint32_t task_count, task_struct_size, in_bo_handle_count, out_bo_handle_count;
+};
+
+struct rocket_submit {
+    uint64_t jobs;
+    uint32_t job_count, job_struct_size;
+    uint64_t reserved;
+};
+
+static_assert(sizeof(mem_create) == 48 && sizeof(mem_map) == 16 && sizeof(mem_destroy) == 16 &&
+              sizeof(mem_sync) == 32);
+static_assert(sizeof(vendor_task) == 40 && offsetof(vendor_task, regcmd_addr) == 32);
+static_assert(sizeof(vendor_submit) == 104 && offsetof(vendor_submit, task_obj_addr) == 24 &&
+              offsetof(vendor_submit, subcore_task) == 64);
+static_assert(sizeof(rocket_create) == 24 && sizeof(rocket_prep) == 16 && sizeof(rocket_fini) == 8 &&
+              sizeof(rocket_task) == 8);
+static_assert(sizeof(rocket_job) == 40 && sizeof(rocket_submit) == 24);
+
+struct buffer {
+    void *ptr = nullptr;
+    uint64_t object = 0;
+    uint32_t handle = 0, dma = 0, size = 0, active = 0, clean = 0;
+    bool device_owned = false;
+};
+
+// NPU register map. Names follow the RK3588 CNA/CORE/DPU blocks; registers
+// that are only zeroed for this task keep a block-prefixed address name.
+namespace npu {
+constexpr uint64_t cna_command = 0x201;
+constexpr uint64_t core_command = 0x801;
+constexpr uint64_t dpu_command = 0x1001;
+
+constexpr uint32_t cna_conv_con1 = 0x100c;
+constexpr uint32_t cna_data_size0 = 0x1020;
+constexpr uint32_t cna_cbuf_con0 = 0x1040;
+constexpr uint32_t cna_cvt_con0 = 0x104c;
+constexpr uint32_t cna_feature_data_addr = 0x1070;
+constexpr uint32_t cna_control_1100 = 0x1100;
+constexpr uint32_t cna_control_1104 = 0x1104;
+constexpr uint32_t cna_dcomp_addr0 = 0x1110;
+constexpr uint32_t cna_control_1140 = 0x1140;
+
+constexpr uint32_t core_misc_cfg = 0x3010;
+constexpr uint32_t core_reserved_3030 = 0x3030;
+
+constexpr uint32_t dpu_s_pointer = 0x4004;
+constexpr uint32_t dpu_feature_mode_cfg = 0x400c;
+constexpr uint32_t dpu_dst_base_addr = 0x4020;
+constexpr uint32_t dpu_data_cube_width = 0x4030;
+constexpr uint32_t dpu_bs_cfg = 0x4040;
+constexpr uint32_t dpu_ew_cfg = 0x4070;
+constexpr uint32_t dpu_reserved_4090 = 0x4090;
+constexpr uint32_t dpu_surface_add = 0x40c0;
+constexpr uint32_t dpu_lut_access_cfg = 0x4100;
+} // namespace npu
+
+// An exclusive vendor session holds the card lock for its lifetime, so a
+// shared submit in the same process would block on flock until the exclusive
+// session closed. Coordinate exclusive sessions and in-flight shared submits
+// under one process mutex so neither can race with the other on flock.
+static std::mutex vendor_session_lock;
+static uint32_t exclusive_sessions = 0;
+static uint32_t shared_submits = 0;
+
+static int drm_ioctl(int fd, unsigned long request, void *data) {
+    while (ioctl(fd, request, data) < 0) {
+        if (errno != EINTR)
+            return -errno;
+    }
+    return 0;
+}
+
+static int lock_fd(int fd, int operation) {
+    while (flock(fd, operation) < 0) {
+        if (errno != EINTR)
+            return -errno;
+    }
+    return 0;
+}
+
+static uint32_t min_u32(uint32_t a, uint32_t b) {
+    return a < b ? a : b;
+}
+
+static bool valid_dimension(uint32_t x) {
+    return x && x <= max_dimension && x % dimension_alignment == 0;
+}
+
+static bool has_nonfinite_fp16(u16x8 v) {
+    for (int i = 0; i < 8; ++i)
+        if (v[i] >= 0xf800)
+            return true;
+    return false;
+}
+
+static void copy_fp16x8(void *dst, const void *src, u16x8 &max_abs_bits) {
+    u16x8 v;
+    memcpy(&v, src, 16);
+    memcpy(dst, &v, 16);
+    max_abs_bits = (v << 1) > max_abs_bits ? (v << 1) : max_abs_bits;
+}
+
+#if defined(__aarch64__) && defined(_OPENMP)
+#define FAST_OMP(...) _Pragma(#__VA_ARGS__)
+#define CACHE_SYNC() asm volatile("dsb sy" ::: "memory")
+// Each packed weight block gets one maintenance instruction. Unknown or
+// different line sizes must use MEM_SYNC for every vendor transfer.
+static const bool fast_cache_enabled = sysconf(_SC_LEVEL1_DCACHE_LINESIZE) == cache_line_bytes;
+
+// dc cvac cleans to the point of coherency; dc civac invalidates from it.
+static void cache_line_sync(void *p, bool to_device) {
+    if (to_device)
+        asm volatile("dc cvac,%0" ::"r"(p) : "memory");
+    else
+        asm volatile("dc civac,%0" ::"r"(p) : "memory");
+}
+
+static void cache_range_sync(void *p, uint32_t n, bool to_device) {
+    for (uint32_t i = 0; i < n; i += cache_line_bytes)
+        cache_line_sync((char *)p + i, to_device);
+    CACHE_SYNC();
+}
+#else
+#define FAST_OMP(...)
+#define CACHE_SYNC() ((void)0)
+static constexpr bool fast_cache_enabled = false;
+
+[[maybe_unused]] static void cache_line_sync(void *, bool) {}
+
+[[maybe_unused]] static void cache_range_sync(void *, uint32_t, bool) {}
+#endif
+
+// Emit the 108 register words for one task plus the four-word PC trailer.
+// The caller allocates exactly command_words and treats false as an internal
+// sizing error.
+// The FP16 command sequence follows the author's allbilly/tinygrad-npu fork,
+// _matmul_body and _encode_task_chain (MIT), adapted to the table-driven
+// emitter. See README.md "License and references".
+static bool emit_task(uint64_t *dst, uint32_t m, uint32_t n, uint32_t k, uint32_t a, uint32_t wt, uint32_t c,
+                      uint32_t next, bool rocket) {
+    uint32_t word_count = 0;
+    bool overflow = false;
+
+    if (!m || !n || !k)
+        return false;
+    // CBUF holds up to 12 banks of 16K FP16 elements. The tile sizing keeps
+    // m*k inside that limit; reject a caller that breaks the invariant.
+    uint32_t banks = (m * k + cna_bank_elements - 1) / cna_bank_elements;
+    if (banks > cna_bank_limit)
+        return false;
+    // The low nibble is the bank count; the high nibble is 12 - banks.
+    uint32_t split = ((cna_bank_limit - banks) << 4) | banks;
+    // Tall tasks run as two passes; w is the rows per pass.
+    uint32_t h = m * k > task_element_limit ? 2 : 1;
+    if (m % h != 0)
+        return false;
+    uint32_t w = m / h;
+    if (w > max_task_rows)
+        return false;
+    uint32_t mode = h > 1 ? 0x20000120 : 0x120;
+    uint32_t shp = (w << 16) | h;
+    uint32_t ext = ((h - 1) << 16) | (w - 1);
+    // Bit 16 is set in the conversion configuration words.
+    uint32_t u = 1u << 16;
+
+    auto write_command = [&](uint64_t type, uint32_t address, uint32_t value = 0) {
+        if (word_count >= command_words) {
+            overflow = true;
+            return;
+        }
+        dst[word_count++] = (type << 48) | (uint64_t(value) << 16) | address;
+    };
+
+    // Table entry: starting register, consecutive values, trailing zero words.
+    const struct {
+        uint32_t address;
+        std::initializer_list<uint32_t> values;
+        uint32_t zero_words = 0;
+    } program[] = {
+        {npu::cna_cbuf_con0, {split}},       // CBUF bank split
+        {npu::cna_control_1104, {0}},        // CNA control
+        {npu::cna_control_1100, {0}},        // CNA control
+        {npu::cna_conv_con1, {mode}},        // convolution mode
+        {npu::dpu_s_pointer, {0xe}},         // DPU pointer
+        {npu::cna_conv_con1, {mode, 32, 9}}, // mode and kernel extents
+        {npu::cna_data_size0, {shp, ((k - 1) << 16) | k, w, m, k * 2 * n, k * 2, 0x1010000 | n}},
+        {npu::cna_cbuf_con0, {split, w * k / 32}}, // split and depth
+        {npu::cna_cvt_con0, {11, u, u, u, u}, 3},  // conversion config
+        {npu::cna_feature_data_addr,
+         {a, 0, 0xf000f, h > 1 ? w : m * 4, h > 1 ? w : (-3 * m) & 0xfffffff, shp, k}},
+        {npu::cna_control_1100, {}, 2},               // zero CNA controls
+        {npu::cna_dcomp_addr0, {wt}},                 // weight DMA address
+        {npu::cna_control_1140, {}, 18},              // zero CNA controls
+        {npu::core_misc_cfg, {0x201, ext, n - 1, 0}}, // CORE dimensions
+        {npu::core_reserved_3030, {0}},
+        {npu::dpu_feature_mode_cfg, {0x1e4, 0xa8000002, 0}},               // DPU feature and format
+        {npu::dpu_dst_base_addr, {c, m << 4}},                             // output base and stride
+        {npu::dpu_data_cube_width, {w - 1, h - 1, 0, (n - 1) * 0x10001}},  // cube dims
+        {npu::dpu_bs_cfg, {0x53, 0, 0, 0, 0x36e, 0, n - 1, ext, 0x53}, 3}, // BS/BN config
+        {npu::dpu_ew_cfg, {0x383, 0, 1, 0, 0, 1, 0}},                      // EW config
+        {npu::dpu_reserved_4090, {}, 8},                                   // zero DPU words
+        {npu::dpu_surface_add, {m * 64, 0}},                               // output surface stride
+        {npu::dpu_lut_access_cfg, {}, 12},                                 // zero LUT words
+    };
+
+    for (auto [address, values, zero_words] : program) {
+        uint64_t type = address < npu::core_misc_cfg   ? npu::cna_command
+                        : address < npu::dpu_s_pointer ? npu::core_command
+                                                       : npu::dpu_command;
+        for (auto value : values) {
+            write_command(type, address, value);
+            address += 4;
+        }
+        for (uint32_t i = 0; i < zero_words; ++i)
+            write_command(type, address + 4 * i);
+    }
+
+    // PC trailer. A chained task points at the next command buffer and
+    // advertises 55 PC registers; rocket tasks always use the chained form.
+    write_command(next || rocket ? 0x101 : 1, next || rocket ? 0x10 : 0, next);
+    write_command(0x101, 0x14, next ? 55 : 0);
+    write_command(0x41, 0);
+    write_command(0x81, 8, 0xd);
+    return !overflow && word_count == command_words;
+}
+
+struct freerknpu_weight {
+    freerknpu_device *dev;
+    buffer packed;
+    uint32_t n, k;
+    freerknpu_weight *next;
+};
+
+struct freerknpu_device {
+    int fd;
+    bool use_rocket, lock_per_submit, exclusive = false, failed = false, submit_failed = false;
+    std::mutex lock{};
+    buffer input_buf{}, weight_buf{}, output_buf{}, command_buf{}, task_buf{};
+    uint32_t cached_key[6] = {};
+    vendor_submit cached_submit{};
+    freerknpu_weight *weights = nullptr;
+
+    // A failed submit can leave the kernel owning the GEM objects.
+    // Unmap the CPU view and drop the handle without closing it; the fd
+    // teardown releases the kernel objects. Clear buf so a second release
+    // cannot unmap it again.
+    int release(buffer &buf) {
+        memset(cached_key, 0, sizeof(cached_key));
+        if (!buf.handle)
+            return 0;
+        if (buf.ptr) {
+            munmap(buf.ptr, buf.size);
+        }
+        if (submit_failed) {
+            buf = {};
+            return 0;
+        }
+        if (use_rocket) {
+            drm_gem_close close_args = {buf.handle, 0};
+            int rc = drm_ioctl(fd, DRM_IOCTL_GEM_CLOSE, &close_args);
+            buf = {};
+            return rc;
+        }
+        mem_destroy destroy = {};
+        destroy.handle = buf.handle;
+        destroy.obj_addr = buf.object;
+        int rc = drm_ioctl(fd, _IOWR('d', 0x44, mem_destroy), &destroy);
+        buf = {};
+        return rc;
+    }
+
+    int reserve(buffer &buf, uint32_t bytes) {
+        buf.active = bytes;
+        if (bytes <= buf.size)
+            return 0;
+        if (int rc = release(buf))
+            return rc;
+        uint32_t size = (bytes + page_bytes - 1) & ~(page_bytes - 1);
+        uint64_t dma = 0;
+        uint64_t mmap_offset = 0;
+        if (use_rocket) {
+            rocket_create create = {};
+            create.size = size;
+            if (int rc = drm_ioctl(fd, _IOWR('d', 0x40, rocket_create), &create))
+                return rc;
+            buf.handle = create.handle;
+            dma = create.dma_address;
+            mmap_offset = create.offset;
+        } else {
+            mem_create create = {};
+            create.flags = mem_non_contiguous | mem_cacheable | mem_iommu_limit_alignment |
+                           (&buf == &task_buf ? mem_kernel_mapping : 0);
+            create.size = size;
+            if (int rc = drm_ioctl(fd, _IOWR('d', 0x42, mem_create), &create))
+                return rc;
+            buf.handle = create.handle;
+            buf.object = create.obj_addr;
+            dma = create.dma_addr;
+            mem_map map = {};
+            map.handle = buf.handle;
+            if (int rc = drm_ioctl(fd, _IOWR('d', 0x43, mem_map), &map)) {
+                release(buf);
+                return rc;
+            }
+            mmap_offset = map.offset;
+        }
+        if (dma > UINT32_MAX - (size - 1)) {
+            release(buf);
+            return -EOVERFLOW;
+        }
+        void *ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, mmap_offset);
+        if (ptr == MAP_FAILED) {
+            int rc = -errno;
+            release(buf);
+            return rc;
+        }
+        buf.ptr = ptr;
+        buf.dma = uint32_t(dma);
+        buf.size = size;
+        buf.active = bytes;
+        buf.clean = 0;
+        buf.device_owned = use_rocket;
+        // A new rocket BO starts owned by the CPU; prep it before use.
+        return use_rocket ? sync(buf, false) : 0;
+    }
+
+    int sync(buffer &buf, bool to_device) {
+        if (use_rocket) {
+            // PREP starts CPU ownership and waits for prior NPU jobs; FINI
+            // synchronizes caches for the next NPU access.
+            if (to_device) {
+                rocket_fini fini = {buf.handle, 0};
+                int rc = drm_ioctl(fd, _IOW('d', 0x43, rocket_fini), &fini);
+                if (!rc)
+                    buf.device_owned = true;
+                return rc;
+            }
+            timespec now{};
+            if (clock_gettime(CLOCK_MONOTONIC, &now))
+                return -errno;
+            int64_t now_ns = int64_t(now.tv_sec) * 1000000000LL + now.tv_nsec;
+            rocket_prep prep = {};
+            prep.handle = buf.handle;
+            prep.timeout_ns = now_ns + int64_t(submit_timeout_ms) * 1000000LL;
+            int rc = drm_ioctl(fd, _IOW('d', 0x42, rocket_prep), &prep);
+            if (!rc)
+                buf.device_owned = false;
+            return rc;
+        }
+        if (fast_cache_enabled) {
+            if (&buf == &output_buf && to_device) {
+                if (buf.active <= buf.clean)
+                    return 0;
+                buf.clean = buf.active;
+            }
+            if (buf.active < cache_parallel_bytes) {
+                cache_range_sync(buf.ptr, buf.active, to_device);
+                return 0;
+            }
+            // Each chunk owner executes its own dsb on the core that issued
+            // the maintenance instructions.
+            FAST_OMP(omp parallel for num_threads(transfer_threads))
+            for (uint32_t i = 0; i < transfer_threads; ++i) {
+                uint32_t lines = (buf.active + cache_line_bytes - 1) / cache_line_bytes;
+                uint32_t begin = lines * i / transfer_threads;
+                cache_range_sync((char *)buf.ptr + begin * cache_line_bytes,
+                                 (lines * (i + 1) / transfer_threads - begin) * cache_line_bytes, to_device);
+            }
+            return 0;
+        }
+        mem_sync sync_args = {};
+        sync_args.flags = to_device ? mem_sync_to_device : mem_sync_from_device;
+        sync_args.obj_addr = buf.object;
+        sync_args.size = buf.active;
+        return drm_ioctl(fd, _IOWR('d', 0x45, mem_sync), &sync_args);
+    }
+
+    int pack_weights(buffer &buf, uint32_t n, uint32_t k, const uint16_t *src) {
+        if (int rc = reserve(buf, n * k * 2))
+            return rc;
+        if (use_rocket && buf.device_owned) {
+            if (int rc = sync(buf, false))
+                return rc;
+        }
+        auto *dst = static_cast<uint16_t *>(buf.ptr);
+        int bad = 0;
+        [[maybe_unused]] bool parallel = !use_rocket && n * k >= parallel_pack_elements;
+        // Cache maintenance runs on the thread that wrote the block, so each
+        // thread must execute its own dsb after its share of the loop.
+        FAST_OMP(omp parallel num_threads(transfer_threads) if (parallel)) {
+            FAST_OMP(omp for reduction(|:bad))
+            for (uint32_t j = 0; j < n; j += 16) {
+                u16x8 max_abs_bits[4] = {};
+                auto *out = dst + j * k;
+                for (uint32_t p = 0; p < k; p += 32)
+                    for (uint32_t l = 0; l < 16; ++l, out += 32) {
+                        const auto *blk = src + (j + l) * k + p;
+                        if (p + 64 < k)
+                            __builtin_prefetch(blk + 64);
+                        for (int i = 0; i < 4; ++i)
+                            copy_fp16x8(out + i * 8, blk + i * 8, max_abs_bits[i]);
+                        if (!use_rocket && fast_cache_enabled)
+                            cache_line_sync(out, true);
+                    }
+                for (auto value : max_abs_bits)
+                    bad |= has_nonfinite_fp16(value);
+            }
+            if (!use_rocket && fast_cache_enabled)
+                CACHE_SYNC();
+        }
+        if (bad)
+            return nonfinite_input;
+        if (use_rocket || !fast_cache_enabled)
+            return sync(buf, true);
+        return 0;
+    }
+
+    int run(uint32_t m, uint32_t n, uint32_t k, const uint16_t *src, const buffer &weight, float *dst) {
+        // Large prepared shapes tile the rows so each command stays within
+        // the CBUF bank and task-element limits.
+        uint32_t tile = (!use_rocket && m >= 128 && m % tile_row_alignment == 0 && k >= 576 && k <= 2048)
+                            ? min_u32(m, (tile_element_budget / k) & ~(tile_row_alignment - 1))
+                            : min_u32(m, min_u32(max_task_rows, task_element_limit / k));
+        uint32_t tiles = (m + tile - 1) / tile;
+        uint32_t cores = (use_rocket || n < two_core_min_n) ? 1 : (n < three_core_min_n ? 2 : 3);
+        uint32_t total = cores * tiles;
+        uint32_t strips = n / 16;
+        if (int rc = reserve(input_buf, m * k * 2))
+            return rc;
+        if (int rc = reserve(output_buf, m * n * 4))
+            return rc;
+        if (int rc = reserve(command_buf, total * command_bytes))
+            return rc;
+        if (!use_rocket) {
+            if (int rc = reserve(task_buf, total * sizeof(vendor_task)))
+                return rc;
+        }
+
+        auto *in = static_cast<uint16_t *>(input_buf.ptr);
+        auto *out = static_cast<float *>(output_buf.ptr);
+        int bad = 0;
+        FAST_OMP(omp parallel for num_threads(transfer_threads) reduction(|:bad) if(m > 1 && m * k >= parallel_input_elements))
+        for (uint32_t p = 0; p < k / 8; ++p) {
+            u16x8 max_abs_bits = {};
+            for (uint32_t r = 0; r < m; r += tile)
+                for (uint32_t i = 0, rows = min_u32(tile, m - r); i < rows; ++i)
+                    copy_fp16x8(in + r * k + 8 * (p * rows + i), src + (r + i) * k + p * 8, max_abs_bits);
+            bad |= has_nonfinite_fp16(max_abs_bits);
+        }
+        if (bad)
+            return nonfinite_input;
+        if (int rc = sync(input_buf, true))
+            return rc;
+        if (int rc = sync(output_buf, true))
+            return rc;
+
+        uint32_t current_key[6] = {m, n, k, input_buf.dma, weight.dma, output_buf.dma};
+        if (use_rocket || memcmp(current_key, cached_key, sizeof(current_key))) {
+            auto *words = static_cast<uint64_t *>(command_buf.ptr);
+            auto *task_descs = static_cast<vendor_task *>(task_buf.ptr);
+            uint32_t weight_banks = n / cna_weight_bank;
+            for (uint32_t core = 0; core < cores; ++core)
+                for (uint32_t t = 0, bank_start = weight_banks * core / cores * cna_weight_bank,
+                              bank_width = weight_banks * (core + 1) / cores * cna_weight_bank - bank_start;
+                     t < tiles; ++t) {
+                    uint32_t row = t * tile, rows = min_u32(tile, m - row), idx = core * tiles + t;
+                    uint32_t command_address = command_buf.dma + idx * command_bytes;
+                    uint32_t next_command =
+                        !use_rocket && t + 1 < tiles ? (command_address + command_bytes) & ~15u : 0;
+                    if (!emit_task(words + idx * command_words, rows, bank_width, k,
+                                   input_buf.dma + row * k * 2, weight.dma + bank_start * k * 2,
+                                   output_buf.dma + row * n * 4 + bank_start * rows * 4, next_command,
+                                   use_rocket))
+                        return -EOVERFLOW;
+                    if (!use_rocket) {
+                        vendor_task &desc = task_descs[idx];
+                        desc.flags = 0;
+                        desc.op_idx = 0;
+                        desc.enable_mask = task_enable_mask;
+                        desc.int_mask = task_interrupt_mask;
+                        desc.int_clear = task_interrupt_clear;
+                        desc.int_status = 0;
+                        desc.regcfg_amount = vendor_task_words;
+                        desc.regcfg_offset = 0;
+                        desc.regcmd_addr = command_address;
+                    }
+                }
+            if (int rc = sync(command_buf, true))
+                return rc;
+            if (!use_rocket) {
+                if (int rc = sync(task_buf, true))
+                    return rc;
+                cached_submit = {};
+                cached_submit.flags = submit_flags;
+                cached_submit.timeout = submit_timeout_ms;
+                cached_submit.task_number = total;
+                cached_submit.task_obj_addr = task_buf.object;
+                cached_submit.core_mask = (1u << cores) - 1u;
+                cached_submit.fence_fd = -1;
+                // Three-core jobs use subcore slots 2-4; one- and two-core
+                // jobs use slots 0-1, matching the vendor scheduler ABI.
+                for (uint32_t core = 0; core < cores; ++core) {
+                    uint32_t slot = (cores == 3 ? 2 : 0) + core;
+                    cached_submit.subcore_task[slot].task_start = core * tiles;
+                    cached_submit.subcore_task[slot].task_number = tiles;
+                }
+                memcpy(cached_key, current_key, sizeof(current_key));
+            }
+        }
+        if (use_rocket) {
+            if (tiles > max_rocket_tasks)
+                return -EINVAL;
+            rocket_task task_descs[max_rocket_tasks] = {};
+            for (uint32_t t = 0; t < tiles; ++t) {
+                task_descs[t].regcmd = command_buf.dma + t * command_bytes;
+                task_descs[t].regcmd_count = command_words;
+            }
+            uint32_t input_handles[] = {command_buf.handle, input_buf.handle, weight.handle};
+            rocket_job job = {};
+            job.tasks = uintptr_t(task_descs);
+            job.in_bo_handles = uintptr_t(input_handles);
+            job.out_bo_handles = uintptr_t(&output_buf.handle);
+            job.task_count = tiles;
+            job.task_struct_size = sizeof(task_descs[0]);
+            job.in_bo_handle_count = 3;
+            job.out_bo_handle_count = 1;
+            rocket_submit submit = {};
+            submit.jobs = uintptr_t(&job);
+            submit.job_count = 1;
+            submit.job_struct_size = sizeof(job);
+            if (int rc = drm_ioctl(fd, _IOW('d', 0x41, rocket_submit), &submit)) {
+                submit_failed = true;
+                return rc;
+            }
+            // Prepared weights stay device-owned across calls; only buffers
+            // written or read by the CPU are prepped back to CPU ownership.
+            for (buffer *buf : {&output_buf, &command_buf, &input_buf}) {
+                if (int rc = sync(*buf, false)) {
+                    // The job was submitted, so the kernel may still own the BOs.
+                    submit_failed = true;
+                    return rc;
+                }
+            }
+        } else {
+            vendor_submit submit = cached_submit;
+            if (int rc = drm_ioctl(fd, _IOWR('d', 0x41, vendor_submit), &submit)) {
+                submit_failed = true;
+                return rc;
+            }
+            if (!fast_cache_enabled || m == 1)
+                if (int rc = sync(output_buf, false)) {
+                    // The job was submitted, so the kernel may still own the BOs.
+                    submit_failed = true;
+                    return rc;
+                }
+        }
+        if (m == 1)
+            memcpy(dst, out, n * 4);
+        else {
+            FAST_OMP(omp parallel for num_threads(transfer_threads) if(m * n >= parallel_output_elements))
+            for (uint32_t idx = 0; idx < tiles * strips; ++idx) {
+                uint32_t row = (idx / strips) * tile, rows = min_u32(tile, m - row),
+                         strip = (idx % strips) * 16;
+                auto *s = out + row * n;
+                if (fast_cache_enabled && !use_rocket)
+                    cache_range_sync(s + strip * rows, cache_line_bytes * rows, false);
+                for (uint32_t i = 0; i < rows; ++i)
+                    for (uint32_t p = strip; p < strip + 16; p += 4)
+                        memcpy(dst + (row + i) * n + p, s + p * rows + i * 4, 16);
+            }
+        }
+        return 0;
+    }
+};
+
+struct shared_submit_guard {
+    bool active = false;
+
+    int acquire() {
+        std::lock_guard<std::mutex> guard(vendor_session_lock);
+        if (exclusive_sessions)
+            return -EBUSY;
+        ++shared_submits;
+        active = true;
+        return 0;
+    }
+
+    ~shared_submit_guard() {
+        if (!active)
+            return;
+        try {
+            std::lock_guard<std::mutex> guard(vendor_session_lock);
+            --shared_submits;
+        } catch (...) {
+            // Keep exceptions inside the C ABI.
+        }
+    }
+};
+
+static int multiply(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k, const uint16_t *a,
+                    const uint16_t *w, const buffer *packed, float *c) {
+    if (!device || !a || !c || !m || m > max_m)
+        return -EINVAL;
+    try {
+        std::lock_guard<std::mutex> guard(device->lock);
+        if (device->failed)
+            return -EIO;
+        // A shared device cannot submit while this process holds an exclusive
+        // session; fail fast before packing weights.
+        if (device->lock_per_submit) {
+            std::lock_guard<std::mutex> session_guard(vendor_session_lock);
+            if (exclusive_sessions)
+                return -EBUSY;
+        }
+        if (int rc = w ? device->pack_weights(device->weight_buf, n, k, w) : 0) {
+            device->failed = rc < 0;
+            return rc == nonfinite_input ? -ERANGE : rc;
+        }
+        shared_submit_guard submit_guard;
+        if (device->lock_per_submit) {
+            if (int rc = submit_guard.acquire())
+                return rc;
+            if (int rc = lock_fd(device->fd, LOCK_EX))
+                return rc;
+        }
+        int rc = device->run(m, n, k, a, packed ? *packed : device->weight_buf, c);
+        if (device->lock_per_submit) {
+            int unlock_rc = lock_fd(device->fd, LOCK_UN);
+            if (!rc && unlock_rc)
+                rc = unlock_rc;
+        }
+        device->failed = rc < 0;
+        return rc == nonfinite_input ? -ERANGE : rc;
+    } catch (...) {
+        // std::mutex::lock can throw; keep it inside the C ABI.
+        return -EIO;
+    }
+}
+
+static bool node_driver_matches(const char *path, bool rocket, const char *wanted) {
+    const char *name = strrchr(path, '/');
+    if (!name)
+        return false;
+    char sysfs[128], target[256];
+    int n =
+        snprintf(sysfs, sizeof(sysfs), "/sys/class/%s/%s/device/driver", rocket ? "accel" : "drm", name + 1);
+    if (n < 0 || n >= int(sizeof(sysfs)))
+        return false;
+    ssize_t len = readlink(sysfs, target, sizeof(target) - 1);
+    if (len <= 0 || size_t(len) >= sizeof(target) - 1)
+        return false;
+    target[len] = '\0';
+    return freerknpu_detail::driver_name_matches(target, wanted);
+}
+
+int freerknpu_open(freerknpu_device **out, const char *drv) {
+    if (!out)
+        return -EINVAL;
+    *out = nullptr;
+    if (!drv)
+        drv = getenv("FREERKNPU_DRIVER");
+    bool auto_detect = !drv || !strcmp(drv, "auto");
+    bool use_rocket = drv && !strcmp(drv, "rocket");
+    bool exclusive = drv && !strcmp(drv, "rknpu-exclusive");
+    bool supported_soc = false;
+    if (!auto_detect && !use_rocket && !exclusive && strcmp(drv, "rknpu"))
+        return -EINVAL;
+    FILE *compatible_file = fopen("/proc/device-tree/compatible", "rb");
+    char compatible[256] = {};
+    size_t length = compatible_file ? fread(compatible, 1, sizeof(compatible) - 1, compatible_file) : 0;
+    if (compatible_file)
+        fclose(compatible_file);
+    for (char *p = compatible; p < compatible + length; p += strlen(p) + 1)
+        supported_soc |= !strcmp(p, "rockchip,rk3588") || !strcmp(p, "rockchip,rk3588s");
+    int fd = -ENODEV;
+    if (!supported_soc)
+        return -ENODEV;
+    for (int attempt = 0; attempt <= auto_detect && fd < 0; ++attempt)
+        for (uint32_t i = 0; i < max_device_nodes && fd < 0; ++i) {
+            bool try_rocket = use_rocket || attempt;
+            char path[64], driver_name[32] = {};
+            snprintf(path, sizeof(path), try_rocket ? "/dev/accel/accel%u" : "/dev/dri/card%u", i);
+            int candidate;
+            do {
+                candidate = open(path, O_RDWR | O_CLOEXEC);
+            } while (candidate < 0 && errno == EINTR);
+            if (candidate < 0) {
+                const int error = errno;
+                // Attribute card-specific errors to the requested driver only.
+                // An unrelated card must not mask ENODEV.
+                bool matches = false;
+                if (error != ENOENT && error != ENODEV)
+                    matches = node_driver_matches(path, try_rocket, try_rocket ? "rocket" : "rknpu");
+                const int reported = freerknpu_detail::candidate_error(error, matches);
+                if (reported)
+                    fd = reported;
+                continue;
+            }
+            drm_version version = {};
+            version.name = driver_name;
+            version.name_len = sizeof(driver_name) - 1;
+            if (!drm_ioctl(candidate, DRM_IOCTL_VERSION, &version) &&
+                !strcasecmp(driver_name, try_rocket ? "rocket" : "rknpu")) {
+                fd = candidate;
+                use_rocket = try_rocket;
+            } else
+                close(candidate);
+        }
+    if (fd < 0)
+        return fd;
+    auto *device = new (std::nothrow) freerknpu_device{};
+    if (!device) {
+        close(fd);
+        return -ENOMEM;
+    }
+    if (exclusive) {
+        try {
+            std::lock_guard<std::mutex> guard(vendor_session_lock);
+            if (exclusive_sessions || shared_submits) {
+                delete device;
+                close(fd);
+                return -EWOULDBLOCK;
+            }
+            if (int rc = lock_fd(fd, LOCK_EX | LOCK_NB)) {
+                delete device;
+                close(fd);
+                return rc;
+            }
+            ++exclusive_sessions;
+        } catch (...) {
+            delete device;
+            close(fd);
+            return -EIO;
+        }
+    }
+    device->fd = fd;
+    device->use_rocket = use_rocket;
+    device->lock_per_submit = !use_rocket && !exclusive;
+    device->exclusive = exclusive;
+    *out = device;
+    return 0;
+}
+
+void freerknpu_close(freerknpu_device *device) {
+    if (!device)
+        return;
+    // close must not run concurrently with calls that use the device, so the
+    // weight list does not need the device lock here.
+    while (device->weights) {
+        freerknpu_weight *weight = device->weights;
+        device->weights = weight->next;
+        device->release(weight->packed);
+        delete weight;
+    }
+    for (buffer *buf : {&device->task_buf, &device->command_buf, &device->output_buf, &device->weight_buf,
+                        &device->input_buf}) {
+        device->release(*buf);
+    }
+    close(device->fd);
+    if (device->exclusive) {
+        try {
+            std::lock_guard<std::mutex> guard(vendor_session_lock);
+            --exclusive_sessions;
+        } catch (...) {
+            // Keep exceptions inside the C ABI.
+        }
+    }
+    delete device;
+}
+
+int freerknpu_matmul(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k, const uint16_t *a,
+                     const uint16_t *w, float *c) {
+    return !w || !valid_dimension(n) || !valid_dimension(k) ? -EINVAL
+                                                            : multiply(device, m, n, k, a, w, nullptr, c);
+}
+
+int freerknpu_matmul_prepared(freerknpu_device *device, uint32_t m, const uint16_t *a,
+                              const freerknpu_weight *w, float *c) {
+    return !w || w->dev != device ? -EINVAL : multiply(device, m, w->n, w->k, a, nullptr, &w->packed, c);
+}
+
+int freerknpu_weight_prepare(freerknpu_device *device, uint32_t n, uint32_t k, const uint16_t *w,
+                             freerknpu_weight **out) {
+    if (!out)
+        return -EINVAL;
+    *out = nullptr;
+    if (!device || !w || !valid_dimension(n) || !valid_dimension(k))
+        return -EINVAL;
+    try {
+        std::lock_guard<std::mutex> guard(device->lock);
+        if (device->failed)
+            return -EIO;
+        auto *weight = new (std::nothrow) freerknpu_weight{device, {}, n, k, device->weights};
+        if (!weight)
+            return -ENOMEM;
+        if (int rc = device->pack_weights(weight->packed, n, k, w)) {
+            device->failed = rc < 0;
+            device->release(weight->packed);
+            delete weight;
+            return rc == nonfinite_input ? -ERANGE : rc;
+        }
+        *out = device->weights = weight;
+        return 0;
+    } catch (...) {
+        // std::mutex::lock can throw; keep it inside the C ABI.
+        return -EIO;
+    }
+}
+
+void freerknpu_weight_free(freerknpu_device *device, freerknpu_weight *weight) {
+    if (!device || !weight) {
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> guard(device->lock);
+        for (auto **p = &device->weights; *p; p = &(*p)->next)
+            if (*p == weight) {
+                *p = weight->next;
+                device->release(weight->packed);
+                delete weight;
+                return;
+            }
+    } catch (...) {
+        // std::mutex::lock can throw; the device close path still frees the list.
+    }
+}

@@ -1,0 +1,48 @@
+#pragma once
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct freerknpu_device;
+struct freerknpu_weight;
+
+// Functions returning int report 0 on success or a negative errno on failure.
+// Discard the entire output of either matmul on failure. Invalid arguments
+// (-EINVAL) and nonfinite inputs (-ERANGE) do not retire the device. Buffer,
+// submission and synchronization failures retire it: subsequent valid calls
+// to prepare or multiply return -EIO. After a driver error, finish outstanding
+// calls, close, reopen and prepare weights again. Close frees all live weights.
+// While one device in the process holds an exclusive session, either matmul on
+// a shared vendor device returns -EBUSY without retiring it.
+// driver: "auto", "rknpu", "rknpu-exclusive" or "rocket". NULL uses FREERKNPU_DRIVER,
+// then "auto". "auto" tries rknpu first and falls back to rocket. "rknpu-exclusive"
+// holds the card lock until close.
+int freerknpu_open(struct freerknpu_device **out, const char *driver);
+// Finish all calls before closing the device.
+void freerknpu_close(struct freerknpu_device *device);
+
+// Synchronous C[M,N] = A[M,K] W[N,K]^T on finite binary16 inputs (M=1..512, N,K=32..4096 step 32).
+// Arrays must be contiguous and must not overlap.
+int freerknpu_matmul(struct freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k, const uint16_t *a,
+                     const uint16_t *w, float *c);
+
+// Preparation copies W and fixes N and K. Use the weight only on its original device
+// until free or device close. Finish all calls using the weight before freeing it.
+int freerknpu_weight_prepare(struct freerknpu_device *device, uint32_t n, uint32_t k, const uint16_t *w,
+                             struct freerknpu_weight **out);
+void freerknpu_weight_free(struct freerknpu_device *device, struct freerknpu_weight *weight);
+// Same input, output and shape requirements as freerknpu_matmul. N and K come from
+// weight; each call supplies M.
+int freerknpu_matmul_prepared(struct freerknpu_device *device, uint32_t m, const uint16_t *a,
+                              const struct freerknpu_weight *weight, float *c);
+
+// Thread safety: calls on one device are serialized by an internal lock, so one device
+// may be shared between threads but gains no parallelism. Different devices are
+// independent. close and weight_free must not run concurrently with calls that use
+// the device or weight.
+
+#ifdef __cplusplus
+}
+#endif

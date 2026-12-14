@@ -1,0 +1,247 @@
+// Exercise the real C entry points without opening a device or submitting work.
+#include "../src/freerknpu.cpp"
+#include <cstdarg>
+#include <vector>
+
+#define CHECK(expr)                                                                                          \
+    do {                                                                                                     \
+        if (!(expr)) {                                                                                       \
+            fprintf(stderr, "line %d: %s\n", __LINE__, #expr);                                               \
+            exit(1);                                                                                         \
+        }                                                                                                    \
+    } while (0)
+
+static bool available, vendor;
+static freerknpu_device *dev;
+static unsigned created, released, submitted, syncs;
+static unsigned open_eintr, ioctl_eintr;
+static unsigned rocket_weight_handle, rocket_weight_finis, rocket_weight_preps;
+enum class Fault { none, submit, wait };
+static Fault fault;
+
+extern "C" FILE *__wrap_fopen(const char *path, const char *) {
+    CHECK(!strcmp(path, "/proc/device-tree/compatible"));
+    FILE *f = tmpfile();
+    CHECK(f && fputs("rockchip,rk3588s", f) >= 0);
+    rewind(f);
+    return f;
+}
+
+extern "C" ssize_t __wrap_readlink(const char *path, char *buf, size_t size) {
+    CHECK(!strcmp(path, "/sys/class/drm/card0/device/driver") && size >= 5);
+    memcpy(buf, "rknpu", 5);
+    return 5;
+}
+
+// Fortified glibc can redirect readlink under sanitizer instrumentation.
+extern "C" ssize_t __wrap___readlink_chk(const char *path, char *buf, size_t size, size_t capacity) {
+    CHECK(size <= capacity);
+    return __wrap_readlink(path, buf, size);
+}
+
+extern "C" int __wrap_open(const char *path, int, ...) {
+    if (available && !strcmp(path, vendor ? "/dev/dri/card1" : "/dev/accel/accel1")) {
+        if (open_eintr) {
+            --open_eintr;
+            errno = EINTR;
+            return -1;
+        }
+        FILE *f = tmpfile();
+        CHECK(f && !ftruncate(fileno(f), 8 << 20));
+        int fd = dup(fileno(f));
+        fclose(f);
+        CHECK(fd >= 0);
+        return fd;
+    }
+    errno = !strcmp(path, "/dev/dri/card0") ? EACCES : ENOENT;
+    return -1;
+}
+
+// Fortified glibc can redirect 2-argument open to __open_2.
+extern "C" int __wrap___open_2(const char *path, int oflag) {
+    return __wrap_open(path, oflag);
+}
+
+extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
+    va_list args;
+    va_start(args, request);
+    void *data = va_arg(args, void *);
+    va_end(args);
+    if (ioctl_eintr) {
+        --ioctl_eintr;
+        errno = EINTR;
+        return -1;
+    }
+    if (request == DRM_IOCTL_VERSION) {
+        strcpy(static_cast<drm_version *>(data)->name, vendor ? "rknpu" : "rocket");
+        return 0;
+    }
+    CHECK(dev && dev->fd == fd);
+    switch (request) {
+    case _IOWR('d', 0x42, mem_create): {
+        auto &bo = *static_cast<mem_create *>(data);
+        bo.handle = ++created;
+        bo.obj_addr = bo.dma_addr = created << 20;
+        return 0;
+    }
+    case _IOWR('d', 0x43, mem_map): {
+        auto &map = *static_cast<mem_map *>(data);
+        map.offset = map.handle << 20;
+        return 0;
+    }
+    case _IOWR('d', 0x45, mem_sync):
+        ++syncs;
+        if (submitted && fault == Fault::wait) {
+            CHECK(static_cast<mem_sync *>(data)->flags == mem_sync_from_device);
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        return 0;
+    case _IOWR('d', 0x40, rocket_create): {
+        auto &bo = *static_cast<rocket_create *>(data);
+        CHECK(bo.size <= (1 << 20));
+        bo.offset = bo.dma_address = ++created << 20;
+        bo.handle = created;
+        return 0;
+    }
+    case _IOW('d', 0x43, rocket_fini):
+        if (static_cast<rocket_fini *>(data)->handle == rocket_weight_handle)
+            ++rocket_weight_finis;
+        return 0;
+    case _IOWR('d', 0x44, mem_destroy):
+    case DRM_IOCTL_GEM_CLOSE:
+        ++released;
+        return 0;
+    case _IOWR('d', 0x41, vendor_submit):
+    case _IOW('d', 0x41, rocket_submit): {
+        ++submitted;
+        if (fault == Fault::submit) {
+            // Driver ERANGE must not be mistaken for a rejected input.
+            errno = ERANGE;
+            return -1;
+        }
+        if (fault == Fault::none) {
+            if (vendor) {
+                auto *submit = static_cast<vendor_submit *>(data);
+                CHECK(submit->task_number == 2 && submit->timeout == 6000);
+            } else {
+                auto *job = reinterpret_cast<rocket_job *>(static_cast<rocket_submit *>(data)->jobs);
+                auto *tasks = reinterpret_cast<rocket_task *>(job->tasks);
+                CHECK(job->task_count == 2 && tasks[0].regcmd_count == 112);
+                CHECK(tasks[1].regcmd == tasks[0].regcmd + 896);
+            }
+            auto *out = static_cast<float *>(dev->output_buf.ptr);
+            // 113 rows: one full task and a one-row tail, four channels per group.
+            for (unsigned r = 0; r < 113; ++r)
+                for (unsigned c = 0; c < 32; ++c)
+                    out[r == 112 ? r * 32 + c : (c / 4 * 112 + r) * 4 + c % 4] = r * 32 + c;
+        }
+        return 0;
+    }
+    case _IOW('d', 0x42, rocket_prep): {
+        if (static_cast<rocket_prep *>(data)->handle == rocket_weight_handle)
+            ++rocket_weight_preps;
+        timespec now{};
+        CHECK(!clock_gettime(CLOCK_MONOTONIC, &now));
+        int64_t left = static_cast<rocket_prep *>(data)->timeout_ns - now.tv_sec * 1000000000LL - now.tv_nsec;
+        CHECK(left > 5000000000LL && left <= 6000000000LL);
+        if (submitted && fault == Fault::wait) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        return 0;
+    }
+    default:
+        CHECK(false);
+    }
+}
+
+static void exercise(Fault mode) {
+    created = released = submitted = syncs = 0;
+    rocket_weight_handle = rocket_weight_finis = rocket_weight_preps = 0;
+    open_eintr = mode == Fault::none ? 1 : 0;
+    ioctl_eintr = mode == Fault::none ? 1 : 0;
+    fault = mode;
+    CHECK(!freerknpu_open(&dev, "auto") && dev->use_rocket != vendor);
+    CHECK(open_eintr == 0 && ioctl_eintr == 0);
+    int fd = dev->fd;
+    std::vector<uint16_t> a(113 * 64), w(32 * 64);
+    std::vector<float> c(113 * 32);
+    for (unsigned i = 0; i < a.size(); ++i)
+        a[i] = i;
+    for (unsigned i = 0; i < w.size(); ++i)
+        w[i] = i + 1;
+    freerknpu_weight *weight = nullptr;
+    rocket_weight_handle = 1;
+    CHECK(!freerknpu_weight_prepare(dev, 32, 64, w.data(), &weight));
+    CHECK(weight->packed.handle == rocket_weight_handle);
+    if (!vendor)
+        CHECK(rocket_weight_preps == 1 && rocket_weight_finis == 1);
+    auto *packed = static_cast<uint16_t *>(weight->packed.ptr);
+    for (unsigned i = 0; i < w.size(); ++i) {
+        unsigned row = i / 64, col = i % 64;
+        CHECK(packed[row / 16 * 1024 + col / 32 * 512 + row % 16 * 32 + col % 32] == w[i]);
+    }
+    int rc = freerknpu_matmul_prepared(dev, 113, a.data(), weight, c.data());
+    CHECK(submitted == 1);
+    if (mode == Fault::none) {
+        CHECK(!rc);
+        auto *in = static_cast<uint16_t *>(dev->input_buf.ptr);
+        for (unsigned i = 0; i < a.size(); ++i) {
+            unsigned row = i / 64, col = i % 64;
+            CHECK(in[row == 112 ? i : (col / 8 * 112 + row) * 8 + col % 8] == a[i]);
+        }
+        for (unsigned i = 0; i < c.size(); ++i)
+            CHECK(c[i] == i);
+        auto *cmd = static_cast<uint64_t *>(dev->command_buf.ptr);
+        CHECK(cmd[8] == 0x0201007000011020ULL && cmd[112 + 8] == 0x0201000100011020ULL);
+        CHECK(cmd[108] ==
+              (0x0101000000000010ULL | (vendor ? uint64_t(dev->command_buf.dma + 896) << 16 : 0)));
+        CHECK(cmd[111] == 0x00810000000d0008ULL);
+        CHECK(syncs == (vendor && !fast_cache_enabled ? 6u : 0u));
+        if (!vendor) {
+            // Prepared weights stay device-owned across rocket calls.
+            CHECK(!freerknpu_matmul_prepared(dev, 113, a.data(), weight, c.data()));
+            CHECK(submitted == 2 && rocket_weight_finis == 1 && rocket_weight_preps == 1);
+            // Unprepared weight_buf must PREP before reuse after a non-finite A error.
+            a[0] = 0x7c00;
+            CHECK(freerknpu_matmul(dev, 113, 32, 64, a.data(), w.data(), c.data()) == -ERANGE);
+            a[0] = 0;
+            CHECK(!freerknpu_matmul(dev, 113, 32, 64, a.data(), w.data(), c.data()));
+            CHECK(submitted == 3);
+        }
+    } else {
+        CHECK(rc == (mode == Fault::submit ? -ERANGE : -ETIMEDOUT));
+        CHECK(freerknpu_matmul_prepared(dev, 113, a.data(), weight, c.data()) == -EIO);
+        freerknpu_weight *other = nullptr;
+        CHECK(freerknpu_weight_prepare(dev, 32, 64, w.data(), &other) == -EIO && !other);
+        CHECK(submitted == 1);
+    }
+    freerknpu_weight_free(dev, weight);
+    freerknpu_close(dev);
+    CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+    unsigned expected_created = vendor ? 5u : (mode == Fault::none ? 5u : 4u);
+    CHECK(created == expected_created && released == (mode == Fault::none ? created : 0));
+}
+
+int main() {
+    CHECK(freerknpu_open(&dev, "rknpu") == -EACCES && !dev);
+    CHECK(freerknpu_open(&dev, "rocket") == -ENODEV && !dev);
+    available = true;
+    for (Fault mode : {Fault::submit, Fault::wait, Fault::none})
+        exercise(mode);
+    vendor = true;
+    exercise(Fault::submit);
+    if (!fast_cache_enabled)
+        exercise(Fault::wait);
+    exercise(Fault::none);
+    uint64_t cmd[113] = {};
+    cmd[112] = 42;
+    CHECK(emit_task(cmd, 64, 32, 2048, 0, 0, 0, 0x1000, false));
+    CHECK(cmd[8] == 0x0201002000021020ULL && cmd[108] == 0x0101000010000010ULL);
+    CHECK(cmd[109] == 0x0101000000370014ULL && cmd[112] == 42);
+    CHECK(!emit_task(cmd, 49, 32, 4096, 0, 0, 0, 0, false));
+    CHECK(!emit_task(cmd, 0, 32, 32, 0, 0, 0, 0, false));
+    CHECK(!emit_task(cmd, 33, 32, 2048, 0, 0, 0, 0, false));
+    CHECK(!emit_task(cmd, 113, 32, 32, 0, 0, 0, 0, false));
+}

@@ -1,0 +1,4 @@
+# libgomp keeps its thread team allocated at process exit. This is not a
+# FreeRKNPU allocation. Apply it only to the runtime layout test; the real
+# NPU test remains unsuppressed.
+leak:libgomp.so

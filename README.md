@@ -1,0 +1,157 @@
+# FreeRKNPU
+
+FreeRKNPU runs matrix multiplication on the Rockchip RK3588/RK3588S NPU from C or
+C++. It supports both the vendor `rknpu` on Linux 6.1 and mainline `rocket` on Linux 6.18
+and needs no proprietary RKNN runtime or Mesa userspace.
+
+The C API may change.
+
+## Known issues
+
+- [ ] Stock Rocket has no NPU clock control. An unprivileged clock check uses
+  the fixed device-tree NPU rate; a root debugfs read provides the actual rate.
+- [ ] The patched `rocket_npu_clk_hz` module is an experimental performance
+  investigation, not part of the FreeRKNPU CI contract. The local 600 MHz /
+  1 GHz modules do not enforce the upstream power-domain rule that all three
+  NPU cores stay runtime-resumed while the shared clock is above 200 MHz, so
+  they are not safe general DVFS.
+
+## Quick start
+
+On Debian or Ubuntu:
+```sh
+sudo apt-get update && sudo apt-get install -y libdrm-dev
+# System-wide install: omit -DCMAKE_INSTALL_PREFIX and run install with sudo.
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+cmake --build build -j "$(nproc)"
+(cd build && ctest --output-on-failure)
+cmake --install build
+```
+
+On an RK3588/RK3588S NPU host:
+```bash
+build/test-matmul rknpu
+# Exit 0: the device passed.
+# Exit 77: the driver was unavailable.
+
+# Benchmark: selects the driver whose test passed
+sudo scripts/clock_pin.sh
+scripts/ci_hardware.sh
+# --save-baseline: first run or an intentional baseline update only.
+```
+
+Without `--driver`, the benchmark selects the driver whose correctness test
+passed. Pass `--driver rknpu` or `--driver rocket` to pin one, for example to
+compare a specific driver's baseline.
+
+The matmul rows are the vendor `rknpu` case from the environment table below,
+with clocks pinned by `scripts/clock_pin.sh`. `--weight-mode prepared` keeps
+preparation outside the timed call, and each row is the fastest of three runs.
+
+| Shape      | M   | N    | K    | us/call | GFLOPS |
+| ---------- | --- | ---- | ---- | ------- | ------ |
+| attn q/o   | 512 | 576  | 576  | 383.2   | 886.6  |
+| ffn up     | 512 | 1536 | 576  | 996.1   | 909.5  |
+| ffn down   | 512 | 576  | 1536 | 903.3   | 1003.0 |
+| vendor ref | 128 | 4096 | 1024 | 651.0   | 1649.4 |
+| attn q/o   | 1   | 576  | 576  | 40.3    | 16.5   |
+| attn k/v   | 1   | 192  | 576  | 26.3    | 8.4    |
+| ffn up     | 1   | 1536 | 576  | 77.2    | 22.9   |
+| ffn down   | 1   | 576  | 1536 | 75.8    | 23.3   |
+
+Inference llama.cpp:
+```sh
+# https://github.com/allbilly/llama.cpp/tree/freerknpu
+llama-bench -m SmolLM2-135M-Instruct-f16.gguf -p 512 -n 128 -r 3 -t 4 \
+  -dev FreeRKNPU -ngl 99
+llama-perplexity -m SmolLM2-135M-Instruct-f16.gguf -c 512 -t 4 \
+  -dev FreeRKNPU -ngl 99 -f wikitext-2-raw/wiki.test.raw
+```
+
+| Test                                        | Result            |
+| --------------------------------------------| ----------------- |
+| `llama-bench` pp512, FreeRKNPU              | 290.93 ± 0.87 t/s |
+| `llama-bench` pp512, CPU (`-ngl 0`)         | 640.09 ± 2.51 t/s |
+| `llama-bench` tg128, FreeRKNPU              | 51.03 ± 1.07 t/s  |
+| `llama-bench` tg128, CPU (`-ngl 0`)         | 63.75 ± 0.25 t/s  |
+| WikiText-2 pplx, 592 chunks, FreeRKNPU      | 18.6761 ± 0.14302 |
+| WikiText-2 pplx, 592 chunks, CPU (`-ngl 0`) | 18.6763 ± 0.14303 |
+
+| Board | Kernel | Driver | Status |
+| --- | --- | --- | --- |
+| Orange Pi 5 (RK3588S) | `6.1.99-rockchip-rk3588` | vendor `rknpu` | API and matmul pass |
+| Orange Pi 5 (RK3588S) | `6.18.67-current-rockchip64` | mainline `rocket` | API/matmul/llama pass |
+
+### Roofline
+
+![RK3588 NPU roofline: FreeRKNPU vs RKNN](docs/roofline-compare.png)
+
+*Prepared and unprepared weights; clocks verified. Not validated hardware ceilings.*
+
+## Use
+
+The [C API](include/freerknpu.h) computes `C = A W^T` synchronously.
+
+| Array | Dimensions | Element type        |
+| ----- | ---------- | ------------------- |
+| A     | M × K      | `uint16_t` binary16 |
+| W     | N × K      | `uint16_t` binary16 |
+| C     | M × N      | `float`             |
+
+`uint16_t` holds FP16 bit pattern, not an integer value.
+
+- M is 1 to 512. N and K are multiples of 32 from 32 to 4096.
+- Functions return 0 or a negative errno.
+- Invalid shapes return `-EINVAL`, nonfinite inputs `-ERANGE`.
+
+```c
+#include <freerknpu.h>
+#include <stdio.h>
+
+int main(void) {
+    struct freerknpu_device *device;
+    int rc = freerknpu_open(&device, "rknpu"); // or "rocket"
+    if (rc)
+        return 1;
+
+    uint16_t a[32] = {0x3c00};      // 1, then zeros
+    uint16_t w[32 * 32] = {0x3800}; // 0.5, then zeros
+    float c[32];
+    rc = freerknpu_matmul(device, 1, 32, 32, a, w, c);
+    if (!rc)
+        printf("%g\n", c[0]); // 0.5
+    freerknpu_close(device);
+    return rc != 0;
+}
+```
+
+To reuse `W`, call `freerknpu_weight_prepare` once, then
+`freerknpu_matmul_prepared` on the same device. Free it before closing.
+
+The runtime handles partial row tiles without scaling, quantization, or K
+splitting. On the vendor `rknpu` driver, the precision probe preserved
+`1 + 2^-23` and rounded `1 + 2^-24` to 1, but that tests the returned value
+only. The NPU's internal accumulator precision, reduction order, and subnormal
+handling are undocumented.
+
+## License and references
+
+See [LICENSE](LICENSE) for the project MIT license and register map notice.
+Third-party notices are under [LICENSES](LICENSES/).
+
+FreeRKNPU is a separate C++ implementation. The FP16 command sequence is
+adapted from the author's `allbilly/tinygrad-npu` fork's `_matmul_body` and
+`_encode_task_chain` (MIT).
+
+- Author repositories: [allbilly/tinygrad-npu](https://github.com/allbilly/tinygrad-npu)
+  (FP16 sequence and packing, Rocket command tail),
+  [allbilly/llama.cpp](https://github.com/allbilly/llama.cpp) (vendor DRM
+  interface), and `allbilly/rk3588` (behavior notes only).
+- Rocket ABI and register map: Linux `rocket_accel.h` and Mesa's
+  `registers.xml`.
+- Vendor DRM interface: Rockchip's `rknpu-ioctl.h`.
+- mtx512/rk3588-npu (GPL-3.0) was studied and consulted when the author first
+  learned about this NPU. No code was imported.
+- Sweep workflow and RKNN matmul setup:
+  [rk3588-matmul-bench](https://github.com/marty1885/rk3588-matmul-bench)
+  (ISC). The notice is in `LICENSES/rk3588-matmul-bench-ISC.txt`.
