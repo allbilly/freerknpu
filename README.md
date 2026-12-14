@@ -277,16 +277,19 @@ pinned A76 cores. The pplx runs use `-c 512 -t 4`; `llama-bench` uses
 
 | Test | Result |
 | ---- | ------ |
-| `llama-bench` pp512 | 290.93 ± 0.87 t/s |
-| `llama-bench` tg128 | 51.03 ± 1.07 t/s |
+| `llama-bench` pp512, FreeRKNPU | 290.93 ± 0.87 t/s |
+| `llama-bench` pp512, CPU | 640.09 ± 2.51 t/s |
+| `llama-bench` tg128, FreeRKNPU | 51.03 ± 1.07 t/s |
+| `llama-bench` tg128, CPU | 63.75 ± 0.25 t/s |
 | WikiText-2 pplx, 592 chunks, FreeRKNPU | 18.6761 ± 0.14302 |
 | WikiText-2 pplx, 592 chunks, CPU | 18.6763 ± 0.14303 |
 
-The CPU reference uses `-ngl 0`; the NPU run uses `-dev FreeRKNPU -ngl 99`.
-CPU and NPU pplx agree within 0.0002. Flash Attention runs on the CPU because
-FreeRKNPU does not implement it, so the NPU pplx run is not a pure-NPU
-measurement. The NPU pplx run took 20m22s and the CPU run 9m14s, so full-model
-pplx is not yet faster on the NPU.
+The CPU rows use `-ngl 0`; the NPU rows use `-dev FreeRKNPU -ngl 99`. CPU is
+faster for both prompt processing and generation on this model. CPU and NPU
+pplx agree within 0.0002. Flash Attention runs on the CPU because FreeRKNPU
+does not implement it, so the NPU pplx run is not a pure-NPU measurement. The
+NPU pplx run took 20m22s and the CPU run 9m14s, so full-model pplx is not yet
+faster on the NPU.
 
 ## Development and CI
 
