@@ -75,7 +75,7 @@ workflow execution, or persistent baseline transfer; those remain external.
 ## Downstream adapter review
 
 Reviewed `ggml/src/ggml-freerknpu/ggml-freerknpu.cpp` at pinned
-`6acb841bcb22cbacb5b5b4eecca30c427c9c2780` (313 lines). This section is
+`fc13fd2305e96a2323db146b36ae0e8346e7fc6b` (246 lines). This section is
 context for the separate MIT adapter repository; no item here blocks the
 FreeRKNPU v0.1.0 release.
 
@@ -89,21 +89,18 @@ FreeRKNPU v0.1.0 release.
   nine pinned `MUL_MAT` cases do this by passing `N=8192` with `M=2..16`, so
   the strip path is exercised, not only the direct path. The harness labels
   `m`/`n` opposite to the runtime, which makes the log easy to misread.
-- Prepared weights are keyed by data pointer, `N` and `K`, and re-prepared when
-  the first or last 8 bytes change. This is a heuristic that assumes weights
-  are immutable or updated at the edges. It is acceptable for GGUF inference
-  but must not be read as general cache coherence.
+- Weights are packed by `freerknpu_matmul` for each operation. No
+  prepared-weight cache is kept, so a mutated weight tensor cannot reuse stale
+  device state.
 - Graph context buffers are unsynchronized; correctness assumes one
   `graph_compute` per backend instance at a time, which matches the scheduler
   today. State it if that assumption is relied on elsewhere.
 - Any nonzero runtime result fails the graph, including the retired-device
   `-EIO`. That is safe but has no automatic reopen.
 
-No adapter defect was confirmed for the supported operation. The local fork
-working tree removes the stale `FREERKNPU_TRACE` claim, records the stock
-Rocket pass on `6.18.67-current-rockchip64`, and documents the immutable-weight
-cache assumption. Committing and pinning those documentation changes, plus
-human sign-off, remain.
+No adapter defect was confirmed for the supported operation. The fork at
+`fc13fd2` removes the cache, keeps `N` wide, and resolves the static package
+dependency. Human sign-off remains.
 
 ## Source provenance audit
 
