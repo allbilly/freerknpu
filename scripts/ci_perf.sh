@@ -155,7 +155,7 @@ perf_gate() { # rows baseline driver
     [ -f "$baseline_file" ] || { note "  [!] no baseline: $baseline_file (run with --save-baseline to create one)"; return 1; }
     local header
     header=$(head -1 "$baseline_file")
-    printf '%s\n' "$header" | grep -q "^# freerknpu-perf 3 $drv " \
+    printf '%s\n' "$header" | grep -q "^# freerknpu-perf 4 $drv " \
         || { note "  [!] baseline format changed: rerun with --save-baseline"; return 1; }
     [ "$(baseline_field "$header" clocks)" = verified ] \
         || { note "  [!] baseline clocks are not verified: rerun with --save-baseline"; return 1; }
@@ -164,8 +164,9 @@ perf_gate() { # rows baseline driver
     check_metadata compiler "$(baseline_field "$header" compiler)" "$compiler" || return 1
     check_metadata shared "$(baseline_field "$header" shared)" "$shared" || return 1
     check_metadata openmp "$(baseline_field "$header" openmp)" "$openmp" || return 1
-    # The NPU can drop to 800 MHz under thermal load; the measured cost is
-    # under 1%, so the latency tolerance covers it. Keep npu_hz for diagnostics.
+    # Compare the configured NPU rate. The actual rate remains recorded for
+    # diagnostics because thermal throttling can lower it.
+    check_metadata npu_cfg_hz "$(baseline_field "$header" npu_cfg_hz)" "$npu_cfg_hz" || return 1
     check_metadata cpu_khz "$(baseline_field "$header" cpu_khz)" "$cpu_khz" || return 1
     check_metadata affinity "$(baseline_field "$header" affinity)" "$affinity" || return 1
     awk -v tol="$tolerance" '
@@ -214,18 +215,21 @@ printf '  %-24s %4s %5s %5s %9s %8s\n' "mode" "M" "N" "K" "us" "GFLOPS"
 awk '$1 !~ /^#/ && NF >= 5 { printf "  %-24s %4s %5s %5s %9s %8.1f\n", $1, $2, $3, $4, $5, 2 * $2 * $3 * $4 / $5 / 1e3 }' "$rows"
 note ""
 
-npu_hz=$(cat /sys/class/devfreq/fdab0000.npu/cur_freq 2>/dev/null ||
-         awk '
-             $0 ~ /fdab0000\.npu/ && prev != "" { print prev_rate; exit }
-             NF >= 5 && $5 ~ /^[0-9]+$/ {
-                 prev = $0; prev_rate = $5
-                 if ($1 ~ /npu/ && $1 !~ /(aclk|hclk|pclk|dsu|root|qos)/) {
-                     print $5; exit
+npu_cur_hz=$(cat /sys/class/devfreq/fdab0000.npu/cur_freq 2>/dev/null ||
+             awk '
+                 $0 ~ /fdab0000\.npu/ && prev != "" { print prev_rate; exit }
+                 NF >= 5 && $5 ~ /^[0-9]+$/ {
+                     prev = $0; prev_rate = $5
+                     if ($1 ~ /npu/ && $1 !~ /(aclk|hclk|pclk|dsu|root|qos)/) {
+                         print $5; exit
+                     }
                  }
-             }
-         ' /sys/kernel/debug/clk/clk_summary 2>/dev/null ||
-         cat /sys/module/rocket/parameters/rocket_npu_clk_hz 2>/dev/null ||
-         dt_npu_hz || true)
+             ' /sys/kernel/debug/clk/clk_summary 2>/dev/null ||
+             cat /sys/module/rocket/parameters/rocket_npu_clk_hz 2>/dev/null ||
+             dt_npu_hz || true)
+npu_cfg_hz=$(cat /sys/class/devfreq/fdab0000.npu/max_freq 2>/dev/null ||
+             cat /sys/module/rocket/parameters/rocket_npu_clk_hz 2>/dev/null ||
+             dt_npu_hz || true)
 cpu_khz=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq 2>/dev/null || true)
 board=$(tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -m1 '^rockchip,rk3588' || true)
 [ -n "$board" ] || board=unknown
@@ -237,10 +241,10 @@ if [ "$save" = 1 ]; then
     if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
         commit=$commit-dirty
     fi
-    { printf '# freerknpu-perf 3 %s %s kernel=%s board=%s compiler=%s shared=%s openmp=%s clocks=verified npu_hz=%s cpu_khz=%s affinity=%s\n' \
+    { printf '# freerknpu-perf 4 %s %s kernel=%s board=%s compiler=%s shared=%s openmp=%s clocks=verified npu_cfg_hz=%s npu_cur_hz=%s cpu_khz=%s affinity=%s\n' \
         "$driver" "$commit" \
         "$(uname -r)" "$board" "$compiler" "$shared" "$openmp" \
-        "${npu_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity"
+        "${npu_cfg_hz:-unknown}" "${npu_cur_hz:-unknown}" "${cpu_khz:-unknown}" "$affinity"
       cat "$rows"; } > "$baseline.new" || exit 1
     mv "$baseline.new" "$baseline" || exit 1
     note "  [ok] baseline written: $baseline"
