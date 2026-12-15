@@ -6,9 +6,11 @@ permissions:
   contents: read
 
 on:
+  workflow_call:
   workflow_run:
     workflows: [build]
     types: [completed]
+    branches-ignore: [ci/approved-hardware]
   workflow_dispatch:
     inputs:
       save_baseline:
@@ -22,13 +24,16 @@ env:
 jobs:
   candidate:
     if: >-
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.path == '.github/workflows/build.yml' &&
-        github.event.workflow_run.head_repository.full_name == github.repository &&
-        github.event.workflow_run.head_branch != github.event.repository.default_branch))
+      (github.event_name == 'push' && github.repository == 'allbilly/freerknpu' &&
+       github.ref == 'refs/heads/ci/approved-hardware') ||
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+       (github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.event == 'push' &&
+         github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.path == '.github/workflows/build.yml' &&
+         github.event.workflow_run.head_repository.full_name == github.repository &&
+         github.event.workflow_run.head_branch != github.event.repository.default_branch)))
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -97,7 +102,7 @@ jobs:
             sha256sum ".ci/perf-baseline-${{ matrix.driver }}.tsv"
           fi
           bash scripts/ci_perf.sh --build-dir .ci/build --driver "${{ matrix.driver }}" \
-            ${{ inputs.save_baseline && '--save-baseline' || '' }} 2>&1 | tee .ci/perf-step.log
+            ${{ github.event_name == 'workflow_dispatch' && inputs.save_baseline && '--save-baseline' || '' }} 2>&1 | tee .ci/perf-step.log
       # Same key and path for both drivers, so rknpu and rocket reuse one file.
       - name: Cache F16 llama.cpp model
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -176,7 +181,7 @@ jobs:
             }
           } 2>&1 | tee .ci/sanitize-step.log
       - name: Save perf baseline
-        if: ${{ success() && inputs.save_baseline }}
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && inputs.save_baseline }}
         run: |
           mkdir -p "$HOME/.local/state/freerknpu"
           cp ".ci/perf-baseline-${{ matrix.driver }}.tsv" "$HOME/.local/state/freerknpu/${{ matrix.driver }}.tsv"
@@ -203,7 +208,7 @@ jobs:
 
   result:
     needs: [approve, rk3588]
-    if: always() && needs.approve.result == 'success' && github.event_name == 'workflow_run'
+    if: always() && needs.approve.result == 'success' && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
     permissions:
       statuses: write

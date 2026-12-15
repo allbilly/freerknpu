@@ -67,3 +67,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libdrm-dev
       - name: scripts/ci_llamacpp.sh --build-only
         run: bash scripts/ci_llamacpp.sh --build-only
+
+  # workflow_run cannot receive events until its controller lands on main.
+  hardware:
+    if: github.event_name == 'push' && github.repository == 'allbilly/freerknpu' && github.ref == 'refs/heads/ci/approved-hardware'
+    needs: [build, sanitizers, llama]
+    permissions:
+      actions: read
+      contents: read
+      statuses: write
+    uses: ./.github/workflows/hardware.yml
