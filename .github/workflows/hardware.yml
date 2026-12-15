@@ -124,9 +124,9 @@ jobs:
         run: |
           bash scripts/ci_llamacpp.sh --skip-build --driver "${{ matrix.driver }}" \
             --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
-      - name: CPU-only llama-bench
+      - name: Paired CPU and FreeRKNPU llama-bench
         run: |
-          bash scripts/ci_llamacpp.sh --cpu-only \
+          bash scripts/ci_llamacpp.sh --paired --driver "${{ matrix.driver }}" \
             --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
       - name: Require performance gate
         if: always() && steps.perf.outcome == 'failure'

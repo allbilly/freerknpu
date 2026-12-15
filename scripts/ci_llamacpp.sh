@@ -2,13 +2,14 @@
 # Build a pinned allbilly/llama.cpp fork against the current FreeRKNPU install
 # and run the downstream FreeRKNPU smoke tests.
 #
-# Usage: scripts/ci_llamacpp.sh [--driver rknpu|rocket] [--model PATH] [--llama-dir PATH] [--build-only] [--skip-build] [--cpu-only]
+# Usage: scripts/ci_llamacpp.sh [--driver rknpu|rocket] [--model PATH] [--llama-dir PATH] [--build-only] [--skip-build] [--cpu-only|--paired]
 #   --driver rknpu|rocket  driver for test-backend-ops and the model run
 #   --model PATH           F16 GGUF for the inference smoke (required unless --build-only)
 #   --llama-dir PATH       existing llama.cpp checkout at the pinned commit
 #   --build-only           compile the fork and test-backend-ops; run no hardware test
 #   --skip-build           use the existing FreeRKNPU install; skip its build and tests
 #   --cpu-only             build with GGML_FREERKNPU=OFF and run the CPU llama-bench
+#   --paired               build CPU and compare with the preceding integration build
 #
 # The llama.cpp commit is pinned below. The backend supports F16 weights only;
 # Q8_0 models do not offload to the NPU.
@@ -33,6 +34,7 @@ llama_dir=
 build_only=0
 skip_build=0
 cpu_only=0
+paired=0
 
 note() { printf '%s\n' "$*"; }
 die() { printf '[!] %s\n' "$*" >&2; exit 1; }
@@ -46,7 +48,8 @@ while [ $# -gt 0 ]; do
         --build-only) build_only=1; shift ;;
         --skip-build) skip_build=1; shift ;;
         --cpu-only) cpu_only=1; shift ;;
-        *) die "expected --driver, --model, --llama-dir, --build-only, --skip-build or --cpu-only" ;;
+        --paired) paired=1; shift ;;
+        *) die "unknown option: $1" ;;
     esac
 done
 
@@ -60,6 +63,10 @@ if [ "$build_only" = 0 ]; then
 fi
 if [ "$skip_build" = 1 ] && [ "$build_only" = 1 ]; then
     die "--skip-build cannot be combined with --build-only"
+fi
+if [ "$paired" = 1 ]; then
+    [ "$cpu_only" = 0 ] && [ "$build_only" = 0 ] || die "--paired requires a separate benchmark run"
+    cpu_only=1
 fi
 if [ "$cpu_only" = 1 ] && [ "$build_only" = 1 ]; then
     die "--cpu-only cannot be combined with --build-only"
@@ -121,6 +128,94 @@ if [ "$cpu_only" = 0 ]; then
         || die "freerknpu ${runtime:-unknown} does not match llama.cpp $llama_commit (requires ${adapter:-unknown} EXACT)"
 fi
 
+json_value() { # key, json text
+    local value
+    value=$(grep -m1 -o "\"$1\": *[^,}]*" <<< "$2") || return 1
+    tr -d ' \t"[]' <<< "${value#*:}"
+}
+
+bench_sample() {
+    local backend=$1 p=$2 n=$3 build=$llama_build layers=99 flag=ON
+    local temp peak attempt file output value avg stddev
+    local -a device=(-dev FreeRKNPU)
+    if [ "$backend" = CPU ]; then
+        build=$llama_build_cpu
+        layers=0
+        flag=OFF
+        device=()
+    fi
+    grep -Fxq "GGML_FREERKNPU:BOOL=$flag" "$build/CMakeCache.txt" || return 1
+    for attempt in {1..60}; do
+        sleep 2
+        peak=0
+        for file in /sys/class/thermal/thermal_zone*/temp; do
+            read -r temp < "$file" || return 1
+            [[ $temp =~ ^[0-9]+$ ]] || return 1
+            (( temp > peak )) && peak=$temp
+        done
+        (( peak <= 65000 )) && break
+    done
+    (( peak <= 65000 )) || { echo "Board still above 65 C" >&2; return 1; }
+    local -a cmd=(taskset -c 4-7 "$build/bin/llama-bench" -m "$model" -p "$p" -n "$n"
+                  -r 1 -t 4 -fa 1 -o json -ngl "$layers" "${device[@]}")
+    printf 'GGML_FREERKNPU=%s start_mC=%s %s\n' "$flag" "$peak" "${cmd[*]}" >> "$log"
+    scripts/clock_check.sh >> "$log" || return 1
+    output=$(FREERKNPU_DRIVER="$driver" LD_LIBRARY_PATH="$prefix/lib:$build/bin" "${cmd[@]}") || return 1
+    printf '%s\n' "$output" >> "$log"
+    scripts/clock_check.sh >> "$log" || return 1
+    [ "$(grep -c '"avg_ns"' <<< "$output")" = 1 ] || return 1
+    value=$(json_value build_commit "$output") || return 1
+    [[ ${#value} -ge 7 && $llama_commit == "$value"* ]] || return 1
+    [ "$(json_value backends "$output")" = "$backend" ] || return 1
+    [ "$(json_value n_gpu_layers "$output")" = "$layers" ] || return 1
+    [ "$(json_value n_threads "$output")" = 4 ] || return 1
+    [ "$(json_value n_prompt "$output")" = "$p" ] || return 1
+    [ "$(json_value n_gen "$output")" = "$n" ] || return 1
+    value=$(json_value flash_attn "$output") || return 1
+    [ "$value" = 1 ] || [ "$value" = true ] || return 1
+    [ "$backend" = CPU ] || [ "$(json_value devices "$output")" = FreeRKNPU ] || return 1
+    avg=$(json_value avg_ns "$output") || return 1
+    stddev=$(json_value stddev_ns "$output") || return 1
+    awk -v a="$avg" -v s="$stddev" 'BEGIN { exit !(a > 0 && s == 0) }' || return 1
+    awk -v t="$((p + n))" -v a="$avg" 'BEGIN { printf "%.4f\n", t * 1e9 / a }'
+}
+
+paired_bench() {
+    local log=.ci/llama-paired.log test p n trial backend rate summary stats
+    local -a order
+    local -A rates
+    git rev-parse HEAD > "$log" || exit 1
+    printf '%s %s\n' "$llama_commit" "$driver" >> "$log"
+    sha256sum "$model" >> "$log" || exit 1
+    summary="### ${model##*/} ($driver)
+
+llama-bench, tokens/s, median (range) of five runs per build
+
+| Test | FreeRKNPU | CPU-only |
+|---|---:|---:|"
+    for test in pp512 tg128; do
+        if [ "$test" = pp512 ]; then p=512; n=0; else p=0; n=128; fi
+        rates=()
+        for trial in {1..5}; do
+            order=(FreeRKNPU CPU)
+            (( trial % 2 == 0 )) && order=(CPU FreeRKNPU)
+            for backend in "${order[@]}"; do
+                note "  $test $trial/5 $backend"
+                rate=$(bench_sample "$backend" "$p" "$n") || die "invalid $backend $test run; see $log"
+                rates[$backend]+="$rate"$'\n'
+            done
+        done
+        summary+=$'\n'"| $test |"
+        for backend in FreeRKNPU CPU; do
+            stats=$(printf '%s' "${rates[$backend]}" | LC_ALL=C sort -n |
+                LC_ALL=C awk 'NR==1 {lo=$1} NR==3 {mid=$1}
+                    END {if (NR!=5) exit 1; printf "%.2f (%.2f-%.2f)", mid, lo, $1}') || exit 1
+            summary+=" $stats |"
+        done
+    done
+    printf '%s\n' "$summary" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1
+}
+
 if [ "$cpu_only" = 1 ]; then
     bench_value() { # test name
         awk -F'|' -v test="$1" '
@@ -155,6 +250,11 @@ if [ "$cpu_only" = 1 ]; then
         die "CPU test-backend-ops failed (exit $rc)"
     fi
     note "  [ok] CPU MUL_MAT"
+
+    if [ "$paired" = 1 ]; then
+        paired_bench
+        exit 0
+    fi
 
     step "CPU-only llama-bench"
     cpu_log=.ci/llama-bench-cpu.log
@@ -202,7 +302,7 @@ cmake -S "$llama_dir" -B "$llama_build" -DCMAKE_BUILD_TYPE=Release \
     -DGGML_FREERKNPU=ON -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF \
     -DCMAKE_PREFIX_PATH="$prefix" > .ci/llama-configure.log 2>&1 \
     || { tail -20 .ci/llama-configure.log; exit 1; }
-cmake --build "$llama_build" --target test-backend-ops llama-cli -j "$jobs" > .ci/llama-build.log 2>&1 \
+cmake --build "$llama_build" --target test-backend-ops llama-cli llama-bench -j "$jobs" > .ci/llama-build.log 2>&1 \
     || { tail -20 .ci/llama-build.log; exit 1; }
 note "  [ok] built"
 
@@ -260,19 +360,8 @@ grep -q 'assigned to device FreeRKNPU' "$model_log" \
     || { tail -5 "$model_log"; die "model did not offload layers"; }
 note "  [ok] F16 inference used FreeRKNPU"
 
-step "throughput"
-perf=$(grep -E 'print_timing:.*(prompt eval time|\| +eval time)' "$model_log" \
-    | sed -E 's/^.*\| +//')
-if ! printf '%s\n' "$perf" | grep -q '^prompt eval time' \
-    || ! printf '%s\n' "$perf" | grep -q '^eval time'; then
+if ! grep -q 'print_timing:.*prompt eval time' "$model_log" \
+    || ! grep -qE 'print_timing:.*\| +eval time' "$model_log"; then
     die "no throughput report in $model_log"
-fi
-printf '%s\n' "$perf" | while IFS= read -r line; do note "  $line"; done
-if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-    {
-        printf '### %s (%s)\n\n```text\n' "$(basename "$model")" "$driver"
-        printf '%s\n' "$perf"
-        printf '```\n'
-    } >> "$GITHUB_STEP_SUMMARY"
 fi
 note "  [ok] llama.cpp integration complete"
