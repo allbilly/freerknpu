@@ -21,8 +21,8 @@ cd "$(dirname "$0")/.." || exit 1
 
 llama_repo=https://github.com/allbilly/llama.cpp
 llama_branch=freerknpu
-llama_commit=1837c2c8d81c59c0c359af12cd6c42cb3bd60a44
-expected_mul_mat=9
+llama_commit=38c0618d879630ad105f0eb792e9e114df7a89d7
+expected_mul_mat=86
 llama_build=$PWD/.ci/llama-build
 llama_build_cpu=$PWD/.ci/llama-build-cpu
 prefix=$PWD/.ci/build/install
@@ -112,6 +112,14 @@ else
 fi
 changes=$(git -C "$llama_dir" status --porcelain --untracked-files=normal) || die "cannot check llama.cpp tree"
 [ -z "$changes" ] || die "dirty llama.cpp checkout: $llama_dir"
+
+if [ "$cpu_only" = 0 ]; then
+    runtime=$(sed -nE 's/^project\(freerknpu +VERSION +([0-9.]+).*/\1/p' CMakeLists.txt)
+    adapter=$(sed -nE 's/^find_package\(freerknpu +([0-9.]+) +EXACT .*/\1/p' \
+        "$llama_dir/ggml/src/ggml-freerknpu/CMakeLists.txt")
+    [ -n "$runtime" ] && [ "$runtime" = "$adapter" ] \
+        || die "freerknpu ${runtime:-unknown} does not match llama.cpp $llama_commit (requires ${adapter:-unknown} EXACT)"
+fi
 
 if [ "$cpu_only" = 1 ]; then
     bench_value() { # test name
@@ -215,6 +223,24 @@ if [ "$rc" != 0 ] || [ "$passes" -lt "$expected_mul_mat" ] \
     die "test-backend-ops failed (exit $rc, $passes MUL_MAT cases passed; expected at least $expected_mul_mat)"
 fi
 note "  [ok] FreeRKNPU MUL_MAT ($passes cases)"
+
+step "dynamic backend loading"
+dl_build=$PWD/.ci/llama-build-dl
+cmake -S "$llama_dir" -B "$dl_build" -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_FREERKNPU=ON -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON \
+    -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF -DCMAKE_PREFIX_PATH="$prefix" \
+    > .ci/llama-dl-configure.log 2>&1 \
+    || { tail -20 .ci/llama-dl-configure.log; exit 1; }
+cmake --build "$dl_build" --target ggml-freerknpu ggml-cpu test-backend-ops -j "$jobs" \
+    > .ci/llama-dl-build.log 2>&1 \
+    || { tail -20 .ci/llama-dl-build.log; exit 1; }
+dl_log=.ci/llama-dl-ops.log
+LD_LIBRARY_PATH="$prefix/lib:$dl_build/bin" FREERKNPU_DRIVER="$driver" \
+    "$dl_build/bin/test-backend-ops" test -b FreeRKNPU -o MUL_MAT > "$dl_log" 2>&1 \
+    || { tail -20 "$dl_log"; exit 1; }
+grep -q 'loaded FreeRKNPU backend' "$dl_log" && grep -q 'MUL_MAT.*OK' "$dl_log" \
+    && grep -q 'Backend FreeRKNPU:.*OK' "$dl_log" \
+    || { tail -20 "$dl_log"; die "dynamic FreeRKNPU did not load and execute MUL_MAT"; }
 
 step "model smoke"
 model_log=.ci/llama-model.log

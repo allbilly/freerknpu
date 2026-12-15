@@ -62,29 +62,28 @@ preparation outside the timed call, and each row is the fastest of three runs.
 Inference llama.cpp:
 ```sh
 # https://github.com/allbilly/llama.cpp/tree/freerknpu
-# https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/raw/main/SmolLM2-135M-Instruct-F16.gguf
-llama-bench -m SmolLM2-135M-Instruct-F16.gguf -p 512 -n 128 -r 3 -t 4 \
-  -dev FreeRKNPU -ngl 99
+# https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-F16.gguf
+taskset -c 4-7 llama-bench -m SmolLM2-135M-Instruct-F16.gguf -p 512 -n 0 -r 1 -t 4 \
+  -dev FreeRKNPU -ngl 99 -fa 1
 llama-perplexity -m SmolLM2-135M-Instruct-F16.gguf -c 512 -t 4 \
   -dev FreeRKNPU -ngl 99 -f wikitext-2-raw/wiki.test.raw
 ```
 
-| Test                                        | Result            |
-| --------------------------------------------| ----------------- |
-| `llama-bench` pp512, FreeRKNPU              | 283.69 ± 0.55 t/s |
-| `llama-bench` pp512, CPU-only build         | 89.77 ± 3.72 t/s  |
-| `llama-bench` tg128, FreeRKNPU              | 16.83 ± 0.91 t/s  |
-| `llama-bench` tg128, CPU-only build         | 49.00 ± 2.81 t/s  |
-| WikiText-2 pplx, 592 chunks, FreeRKNPU      | 18.6761 ± 0.14302 |
-| WikiText-2 pplx, 592 chunks, CPU-only build | 18.6763 ± 0.14303 |
+| Test (tokens/s)     | FreeRKNPU                 | CPU-only            |
+| ------------------- | ------------------------- | ------------------- |
+| `llama-bench` pp512 | 1127.56 (1122.23-1128.62) | 88.11 (81.76-88.40) |
+| `llama-bench` tg128 | 66.79 (62.44-66.83)       | 67.47 (66.23-67.79) |
 
-`llama-bench` rows use adapter `1837c2c` and `SmolLM2-135M-Instruct-F16`,
-clocks pinned, `-t 4`; CPU rows use `-DGGML_FREERKNPU=OFF`.
+Median (range) of five alternating runs per build at `38c0618d8`.
+Clocks were verified before and after each run.
+For tg128 use `-p 0 -n 128`. For CPU-only,
+build with `-DGGML_FREERKNPU=OFF` and replace `-dev FreeRKNPU -ngl 99` with `-ngl 0`.
+Vendor `rknpu` passed 86/86 `MUL_MAT` cases and F16 inference.
 
 | Board | Kernel | Driver | Status |
 | --- | --- | --- | --- |
-| Orange Pi 5 (RK3588S) | `6.1.99-rockchip-rk3588` | vendor `rknpu` | API and matmul pass |
-| Orange Pi 5 (RK3588S) | `6.18.67-current-rockchip64` | mainline `rocket` | API/matmul/llama pass |
+| Orange Pi 5 (RK3588S) | `6.1.99-rockchip-rk3588` | vendor `rknpu` | API, matmul and llama.cpp passed |
+| Orange Pi 5 (RK3588S) | `6.18.67-current-rockchip64` | mainline `rocket` | API, matmul and llama.cpp passed on v0.1.0; v0.2.0 hardware verification pending |
 
 ### Roofline
 

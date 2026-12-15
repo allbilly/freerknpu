@@ -1,35 +1,79 @@
 name: hardware
 
-# Self-hosted RK3588 runner with NPU access, selected by driver: each runner
-# carries `self-hosted`, `rk3588` and its driver label (`rknpu` or `rocket`).
-# Correctness runs without pinned clocks; the performance gate requires them.
-# This workflow never runs repository code as root.
+run-name: Hardware on ${{ github.event.workflow_run.head_branch || github.ref_name }} (${{ github.event.workflow_run.head_sha || github.sha }})
 
 permissions:
   contents: read
 
 on:
+  workflow_run:
+    workflows: [build]
+    types: [completed]
   workflow_dispatch:
     inputs:
-      driver:
-        description: NPU driver to exercise
-        type: choice
-        options: [rknpu, rocket]
-        default: rknpu
       save_baseline:
-        description: Record the perf baseline instead of comparing against it
+        description: Replace both performance baselines (default branch only)
         type: boolean
         default: false
 
+env:
+  TEST_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+
 jobs:
+  candidate:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.path == '.github/workflows/build.yml' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch != github.event.repository.default_branch))
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Verify required reviewers before requesting hardware
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/environments/hardware" \
+            --jq '.protection_rules[] | select(.type == "required_reviewers") | .reviewers | length' \
+            | grep -Eq '^[1-9][0-9]*$' || {
+              echo "::error::Configure required reviewers on the hardware environment first"
+              exit 1
+            }
+          echo "Review [$TEST_SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$TEST_SHA) before approving both boards." >> "$GITHUB_STEP_SUMMARY"
+
+  approve:
+    needs: candidate
+    runs-on: ubuntu-24.04
+    environment:
+      name: hardware
+      url: ${{ github.server_url }}/${{ github.repository }}/commit/${{ env.TEST_SHA }}
+    steps:
+      - run: echo "Approved $TEST_SHA for rknpu and rocket"
+
   rk3588:
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: [self-hosted, rk3588, "${{ inputs.driver }}"]
-    timeout-minutes: 30
+    needs: approve
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [rknpu, rocket]
+    runs-on: [self-hosted, rk3588, "${{ matrix.driver }}"]
+    concurrency:
+      group: hardware-${{ matrix.driver }}
+      cancel-in-progress: false
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ env.TEST_SHA }}
           persist-credentials: false
+      - name: Verify checkout
+        id: revision
+        run: test "$(git rev-parse HEAD)" = "$TEST_SHA"
       - name: Build and correctness
         run: |
           printf 'runner=%s account=%s HOME=%s kernel=%s\n' "$RUNNER_NAME" "$(id -un)" "$HOME" "$(uname -r)"
@@ -37,11 +81,23 @@ jobs:
           bash scripts/ci_build.sh
       - name: Verify selected driver correctness
         run: |
-          if ! grep -qE "Test #[0-9]+: ${{ inputs.driver }} .*Passed" .ci/build/test.log; then
-            echo "::error::selected driver ${{ inputs.driver }} did not pass CTest"
-            grep -E "Test #.*: ${{ inputs.driver }}" .ci/build/test.log || true
+          if ! grep -qE "Test #[0-9]+: ${{ matrix.driver }} .*Passed" .ci/build/test.log; then
+            echo "::error::selected driver ${{ matrix.driver }} did not pass CTest"
+            grep -E "Test #.*: ${{ matrix.driver }}" .ci/build/test.log || true
             exit 1
           fi
+      - name: Performance gate
+        id: perf
+        continue-on-error: true
+        run: |
+          set -eo pipefail
+          state="$HOME/.local/state/freerknpu/${{ matrix.driver }}.tsv"
+          if [ -f "$state" ]; then
+            cp "$state" ".ci/perf-baseline-${{ matrix.driver }}.tsv"
+            sha256sum ".ci/perf-baseline-${{ matrix.driver }}.tsv"
+          fi
+          bash scripts/ci_perf.sh --build-dir .ci/build --driver "${{ matrix.driver }}" \
+            ${{ inputs.save_baseline && '--save-baseline' || '' }} 2>&1 | tee .ci/perf-step.log
       # Same key and path for both drivers, so rknpu and rocket reuse one file.
       - name: Cache F16 llama.cpp model
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -61,29 +117,17 @@ jobs:
             | sha256sum -c -
       - name: scripts/ci_llamacpp.sh
         run: |
-          bash scripts/ci_llamacpp.sh --skip-build --driver "${{ inputs.driver }}" \
+          bash scripts/ci_llamacpp.sh --skip-build --driver "${{ matrix.driver }}" \
             --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
-      - name: Restore perf baseline
-        if: always()
-        run: |
-          mkdir -p .ci
-          state="$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
-          if [ -f "$state" ]; then
-            cp "$state" ".ci/perf-baseline-${{ inputs.driver }}.tsv"
-            sha256sum ".ci/perf-baseline-${{ inputs.driver }}.tsv"
-          fi
-      - name: Performance gate
-        run: |
-          mkdir -p .ci
-          set -o pipefail
-          bash scripts/ci_perf.sh --build-dir .ci/build --driver "${{ inputs.driver }}" \
-            ${{ inputs.save_baseline && '--save-baseline' || '' }} 2>&1 | tee .ci/perf-step.log
       - name: CPU-only llama-bench
         run: |
           bash scripts/ci_llamacpp.sh --cpu-only \
             --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
+      - name: Require performance gate
+        if: always() && steps.perf.outcome == 'failure'
+        run: exit 1
       - name: Collect diagnostics
-        if: always()
+        if: always() && steps.revision.outcome == 'success'
         run: |
           mkdir -p .ci/diagnostics
           {
@@ -94,10 +138,10 @@ jobs:
             dmesg 2>&1 | tail -100 || true
           } > .ci/diagnostics/system.txt 2>&1
       - name: Upload release artifacts
-        if: always()
+        if: always() && steps.revision.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: hardware-${{ inputs.driver }}-release
+          name: hardware-${{ matrix.driver }}-release
           path: |
             .ci/build/*.log
             .ci/build/bench-*.log
@@ -108,8 +152,9 @@ jobs:
             .ci/diagnostics
           if-no-files-found: warn
           include-hidden-files: true
+
       - name: Sanitized correctness
-        if: always()
+        if: always() && steps.revision.outcome == 'success'
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:allocator_may_return_null=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -124,9 +169,9 @@ jobs:
               -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
               -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" || exit 1
             bash scripts/ci_build.sh
-            grep -qE "Test #[0-9]+: ${{ inputs.driver }} .*Passed" .ci/build/test.log || {
-              echo "::error::sanitized ${{ inputs.driver }} did not pass CTest"
-              grep -E "Test #.*: ${{ inputs.driver }}" .ci/build/test.log || true
+            grep -qE "Test #[0-9]+: ${{ matrix.driver }} .*Passed" .ci/build/test.log || {
+              echo "::error::sanitized ${{ matrix.driver }} did not pass CTest"
+              grep -E "Test #.*: ${{ matrix.driver }}" .ci/build/test.log || true
               exit 1
             }
           } 2>&1 | tee .ci/sanitize-step.log
@@ -134,10 +179,10 @@ jobs:
         if: ${{ success() && inputs.save_baseline }}
         run: |
           mkdir -p "$HOME/.local/state/freerknpu"
-          cp ".ci/perf-baseline-${{ inputs.driver }}.tsv" "$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
-          sha256sum "$HOME/.local/state/freerknpu/${{ inputs.driver }}.tsv"
+          cp ".ci/perf-baseline-${{ matrix.driver }}.tsv" "$HOME/.local/state/freerknpu/${{ matrix.driver }}.tsv"
+          sha256sum "$HOME/.local/state/freerknpu/${{ matrix.driver }}.tsv"
       - name: Collect sanitizer diagnostics
-        if: always()
+        if: always() && steps.revision.outcome == 'success'
         run: |
           mkdir -p .ci/diagnostics
           {
@@ -145,13 +190,32 @@ jobs:
             dmesg 2>&1 | tail -100 || true
           } > .ci/diagnostics/sanitize.txt 2>&1
       - name: Upload sanitizer artifacts
-        if: always()
+        if: always() && steps.revision.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: hardware-${{ inputs.driver }}-sanitize
+          name: hardware-${{ matrix.driver }}-sanitize
           path: |
             .ci/build/*.log
             .ci/sanitize-step.log
             .ci/diagnostics
           if-no-files-found: warn
           include-hidden-files: true
+
+  result:
+    needs: [approve, rk3588]
+    if: always() && needs.approve.result == 'success' && github.event_name == 'workflow_run'
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: write
+    steps:
+      - name: Report both boards on the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.rk3588.result }}
+        run: |
+          state=failure
+          if [ "$RESULT" = success ]; then state=success; fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$TEST_SHA" \
+            -f context='hardware / both boards' -f state="$state" \
+            -f description="rknpu and rocket: $RESULT" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
