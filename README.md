@@ -104,7 +104,7 @@ The [C API](include/freerknpu.h) computes `C = A W^T` synchronously.
 
 `uint16_t` holds FP16 bit pattern, not an integer value.
 
-- M is 1 to 512. N and K are multiples of 32 from 32 to 4096.
+- M is 1 to 512. N is >= 1. K is 1 to 4096.
 - Functions return 0 or a negative errno.
 - Invalid shapes return `-EINVAL`, nonfinite inputs `-ERANGE`.
 

@@ -23,7 +23,8 @@ int freerknpu_open(struct freerknpu_device **out, const char *driver);
 // Finish all calls before closing the device.
 void freerknpu_close(struct freerknpu_device *device);
 
-// Synchronous C[M,N] = A[M,K] W[N,K]^T on finite binary16 inputs (M=1..512, N,K=32..4096 step 32).
+// Synchronous C[M,N] = A[M,K] W[N,K]^T on finite binary16 inputs
+// (M=1..512, N>=1, K=1..4096).
 // Arrays must be contiguous and must not overlap.
 int freerknpu_matmul(struct freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k, const uint16_t *a,
                      const uint16_t *w, float *c);

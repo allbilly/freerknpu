@@ -20,8 +20,7 @@ static bool rejects_invalid(freerknpu_device *dev) {
     uint16_t a[32]{}, w[32 * 32]{};
     float out[32]{};
     const Shape invalid[] = {
-        {0, 32, 32}, {513, 32, 32}, {1, 0, 32},    {1, 32, 0},
-        {1, 33, 32}, {1, 32, 33},   {1, 4128, 32}, {1, 32, 4128},
+        {0, 32, 32}, {513, 32, 32}, {1, 0, 32}, {1, 32, 0}, {1, 32, 4097},
     };
     for (auto [m, n, k] : invalid) {
         int rc = freerknpu_matmul(dev, m, n, k, a, w, out);
@@ -46,7 +45,8 @@ static bool rejects_invalid(freerknpu_device *dev) {
         return false;
 
     freerknpu_weight *weight = nullptr;
-    if (freerknpu_weight_prepare(dev, 31, 32, w, &weight) != -EINVAL || weight)
+    if (freerknpu_weight_prepare(dev, 0, 32, w, &weight) != -EINVAL || weight ||
+        freerknpu_weight_prepare(dev, 32, 4097, w, &weight) != -EINVAL || weight)
         return false;
     if (freerknpu_weight_prepare(dev, 32, 32, w, &weight) != -ERANGE || weight)
         return false;
@@ -391,7 +391,8 @@ int main(int argc, char **argv) {
         {1, 192, 576},    {43, 576, 1536}, {1, 1536, 576},   {337, 544, 576},  {144, 96, 1024},
         {176, 128, 1536}, {1, 192, 576},   {288, 512, 1536}, {304, 544, 1536}, {512, 576, 1536},
         {1, 576, 1536},   {512, 192, 576}, {257, 192, 576},  {511, 32, 4096},  {512, 32, 4096},
-        {17, 4096, 32},   {1, 32, 32},
+        {17, 4096, 32},   {1, 1, 1},       {1, 9, 9},        {5, 17, 13},      {17, 33, 49},
+        {1, 4128, 32},    {3, 4100, 37},   {1, 32, 32},
     };
     bool ok = rejects_invalid(dev) && precision(dev) && lifecycle(argv[1]);
     for (Shape shape : shapes) {

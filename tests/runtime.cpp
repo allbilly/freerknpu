@@ -11,7 +11,7 @@
         }                                                                                                    \
     } while (0)
 
-static bool available, vendor;
+static bool available, vendor, check_113;
 static freerknpu_device *dev;
 static unsigned created, released, submitted, syncs;
 static unsigned open_eintr, ioctl_eintr;
@@ -120,7 +120,7 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
             errno = ERANGE;
             return -1;
         }
-        if (fault == Fault::none) {
+        if (fault == Fault::none && check_113) {
             if (vendor) {
                 auto *submit = static_cast<vendor_submit *>(data);
                 CHECK(submit->task_number == 2 && submit->timeout == 6000);
@@ -162,6 +162,7 @@ static void exercise(Fault mode) {
     open_eintr = mode == Fault::none ? 1 : 0;
     ioctl_eintr = mode == Fault::none ? 1 : 0;
     fault = mode;
+    check_113 = true;
     CHECK(!freerknpu_open(&dev, "auto") && dev->use_rocket != vendor);
     CHECK(open_eintr == 0 && ioctl_eintr == 0);
     int fd = dev->fd;
@@ -174,10 +175,10 @@ static void exercise(Fault mode) {
     freerknpu_weight *weight = nullptr;
     rocket_weight_handle = 1;
     CHECK(!freerknpu_weight_prepare(dev, 32, 64, w.data(), &weight));
-    CHECK(weight->packed.handle == rocket_weight_handle);
+    CHECK(weight->strips.size() == 1 && weight->strips[0].handle == rocket_weight_handle);
     if (!vendor)
         CHECK(rocket_weight_preps == 1 && rocket_weight_finis == 1);
-    auto *packed = static_cast<uint16_t *>(weight->packed.ptr);
+    auto *packed = static_cast<uint16_t *>(weight->strips[0].ptr);
     for (unsigned i = 0; i < w.size(); ++i) {
         unsigned row = i / 64, col = i % 64;
         CHECK(packed[row / 16 * 1024 + col / 32 * 512 + row % 16 * 32 + col % 32] == w[i]);
@@ -217,10 +218,24 @@ static void exercise(Fault mode) {
         CHECK(freerknpu_weight_prepare(dev, 32, 64, w.data(), &other) == -EIO && !other);
         CHECK(submitted == 1);
     }
+    if (mode == Fault::none) {
+        // Multi-strip N > 4096 allocates two weight strips and submits twice.
+        check_113 = false;
+        std::vector<uint16_t> wide_w(4128 * 32, 0), wide_a(32, 0);
+        std::vector<float> wide_c(4128, 0.0f);
+        freerknpu_weight *wide = nullptr;
+        CHECK(!freerknpu_weight_prepare(dev, 4128, 32, wide_w.data(), &wide));
+        CHECK(wide->strips.size() == 2);
+        unsigned prev_submitted = submitted;
+        CHECK(!freerknpu_matmul_prepared(dev, 1, wide_a.data(), wide, wide_c.data()));
+        CHECK(submitted == prev_submitted + 2);
+        freerknpu_weight_free(dev, wide);
+    }
     freerknpu_weight_free(dev, weight);
     freerknpu_close(dev);
     CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
-    unsigned expected_created = vendor ? 5u : (mode == Fault::none ? 5u : 4u);
+    unsigned expected_created =
+        (vendor ? 5u : (mode == Fault::none ? 5u : 4u)) + (mode == Fault::none ? 2u : 0u);
     CHECK(created == expected_created && released == (mode == Fault::none ? created : 0));
 }
 
