@@ -62,20 +62,24 @@ preparation outside the timed call, and each row is the fastest of three runs.
 Inference llama.cpp:
 ```sh
 # https://github.com/allbilly/llama.cpp/tree/freerknpu
-llama-bench -m SmolLM2-135M-Instruct-f16.gguf -p 512 -n 128 -r 3 -t 4 \
+# https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/raw/main/SmolLM2-135M-Instruct-F16.gguf
+llama-bench -m SmolLM2-135M-Instruct-F16.gguf -p 512 -n 128 -r 3 -t 4 \
   -dev FreeRKNPU -ngl 99
-llama-perplexity -m SmolLM2-135M-Instruct-f16.gguf -c 512 -t 4 \
+llama-perplexity -m SmolLM2-135M-Instruct-F16.gguf -c 512 -t 4 \
   -dev FreeRKNPU -ngl 99 -f wikitext-2-raw/wiki.test.raw
 ```
 
 | Test                                        | Result            |
 | --------------------------------------------| ----------------- |
-| `llama-bench` pp512, FreeRKNPU              | 290.93 ± 0.87 t/s |
-| `llama-bench` pp512, CPU (`-ngl 0`)         | 640.09 ± 2.51 t/s |
-| `llama-bench` tg128, FreeRKNPU              | 51.03 ± 1.07 t/s  |
-| `llama-bench` tg128, CPU (`-ngl 0`)         | 63.75 ± 0.25 t/s  |
+| `llama-bench` pp512, FreeRKNPU              | 283.69 ± 0.55 t/s |
+| `llama-bench` pp512, CPU-only build         | 89.77 ± 3.72 t/s  |
+| `llama-bench` tg128, FreeRKNPU              | 16.83 ± 0.91 t/s  |
+| `llama-bench` tg128, CPU-only build         | 49.00 ± 2.81 t/s  |
 | WikiText-2 pplx, 592 chunks, FreeRKNPU      | 18.6761 ± 0.14302 |
-| WikiText-2 pplx, 592 chunks, CPU (`-ngl 0`) | 18.6763 ± 0.14303 |
+| WikiText-2 pplx, 592 chunks, CPU-only build | 18.6763 ± 0.14303 |
+
+`llama-bench` rows use adapter `1837c2c` and `SmolLM2-135M-Instruct-F16`,
+clocks pinned, `-t 4`; CPU rows use `-DGGML_FREERKNPU=OFF`.
 
 | Board | Kernel | Driver | Status |
 | --- | --- | --- | --- |

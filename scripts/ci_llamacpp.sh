@@ -2,12 +2,13 @@
 # Build a pinned allbilly/llama.cpp fork against the current FreeRKNPU install
 # and run the downstream FreeRKNPU smoke tests.
 #
-# Usage: scripts/ci_llamacpp.sh [--driver rknpu|rocket] [--model PATH] [--llama-dir PATH] [--build-only] [--skip-build]
+# Usage: scripts/ci_llamacpp.sh [--driver rknpu|rocket] [--model PATH] [--llama-dir PATH] [--build-only] [--skip-build] [--cpu-only]
 #   --driver rknpu|rocket  driver for test-backend-ops and the model run
 #   --model PATH           F16 GGUF for the inference smoke (required unless --build-only)
 #   --llama-dir PATH       existing llama.cpp checkout at the pinned commit
 #   --build-only           compile the fork and test-backend-ops; run no hardware test
 #   --skip-build           use the existing FreeRKNPU install; skip its build and tests
+#   --cpu-only             build with GGML_FREERKNPU=OFF and run the CPU llama-bench
 #
 # The llama.cpp commit is pinned below. The backend supports F16 weights only;
 # Q8_0 models do not offload to the NPU.
@@ -23,6 +24,7 @@ llama_branch=freerknpu
 llama_commit=1837c2c8d81c59c0c359af12cd6c42cb3bd60a44
 expected_mul_mat=9
 llama_build=$PWD/.ci/llama-build
+llama_build_cpu=$PWD/.ci/llama-build-cpu
 prefix=$PWD/.ci/build/install
 
 driver=rknpu
@@ -30,6 +32,7 @@ model=
 llama_dir=
 build_only=0
 skip_build=0
+cpu_only=0
 
 note() { printf '%s\n' "$*"; }
 die() { printf '[!] %s\n' "$*" >&2; exit 1; }
@@ -42,7 +45,8 @@ while [ $# -gt 0 ]; do
         --llama-dir) llama_dir=${2:?}; shift 2 ;;
         --build-only) build_only=1; shift ;;
         --skip-build) skip_build=1; shift ;;
-        *) die "expected --driver, --model, --llama-dir, --build-only or --skip-build" ;;
+        --cpu-only) cpu_only=1; shift ;;
+        *) die "expected --driver, --model, --llama-dir, --build-only, --skip-build or --cpu-only" ;;
     esac
 done
 
@@ -57,28 +61,33 @@ fi
 if [ "$skip_build" = 1 ] && [ "$build_only" = 1 ]; then
     die "--skip-build cannot be combined with --build-only"
 fi
+if [ "$cpu_only" = 1 ] && [ "$build_only" = 1 ]; then
+    die "--cpu-only cannot be combined with --build-only"
+fi
 
 mkdir -p .ci || exit 1
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}
 
-step "FreeRKNPU build"
-if [ "$skip_build" = 1 ]; then
-    [ -e "$prefix/lib/libfreerknpu.so" ] || [ -e "$prefix/lib/libfreerknpu.a" ] \
-        || die "missing FreeRKNPU install: $prefix (run scripts/ci_build.sh first)"
-    note "  [ok] using existing install"
-else
-    scripts/ci_build.sh || exit 1
+if [ "$cpu_only" = 0 ]; then
+    step "FreeRKNPU build"
+    if [ "$skip_build" = 1 ]; then
+        [ -e "$prefix/lib/libfreerknpu.so" ] || [ -e "$prefix/lib/libfreerknpu.a" ] \
+            || die "missing FreeRKNPU install: $prefix (run scripts/ci_build.sh first)"
+        note "  [ok] using existing install"
+    else
+        scripts/ci_build.sh || exit 1
 
-    if [ "$build_only" = 0 ]; then
-        step "driver check ($driver)"
-        driver_log=.ci/llama-driver-$driver.log
-        .ci/build/test-matmul "$driver" > "$driver_log" 2>&1
-        rc=$?
-        case $rc in
-            0) note "  [ok] $driver: passed" ;;
-            77) note "  [?] $driver: unavailable (exit 77), not verified"; exit 77 ;;
-            *) note "  [!] $driver: failed (exit $rc), see $driver_log"; exit 1 ;;
-        esac
+        if [ "$build_only" = 0 ]; then
+            step "driver check ($driver)"
+            driver_log=.ci/llama-driver-$driver.log
+            .ci/build/test-matmul "$driver" > "$driver_log" 2>&1
+            rc=$?
+            case $rc in
+                0) note "  [ok] $driver: passed" ;;
+                77) note "  [?] $driver: unavailable (exit 77), not verified"; exit 77 ;;
+                *) note "  [!] $driver: failed (exit $rc), see $driver_log"; exit 1 ;;
+            esac
+        fi
     fi
 fi
 
@@ -103,6 +112,79 @@ else
 fi
 changes=$(git -C "$llama_dir" status --porcelain --untracked-files=normal) || die "cannot check llama.cpp tree"
 [ -z "$changes" ] || die "dirty llama.cpp checkout: $llama_dir"
+
+if [ "$cpu_only" = 1 ]; then
+    bench_value() { # test name
+        awk -F'|' -v test="$1" '
+            $0 ~ ("\\| *" test " *\\|") && $0 ~ "\\| *CPU *\\|" {
+                split($(NF-1), a, "±");
+                gsub(/[ \t]/, "", a[1]);
+                print a[1];
+                exit
+            }' "$cpu_log"
+    }
+
+    if [ -f "$llama_build_cpu/CMakeCache.txt" ] && \
+        ! grep -qF "CMAKE_HOME_DIRECTORY:INTERNAL=$llama_dir" "$llama_build_cpu/CMakeCache.txt"; then
+        rm -rf "$llama_build_cpu"
+    fi
+    step "CPU-only build"
+    cmake -S "$llama_dir" -B "$llama_build_cpu" -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_FREERKNPU=OFF -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF \
+        > .ci/llama-cpu-configure.log 2>&1 \
+        || { tail -20 .ci/llama-cpu-configure.log; exit 1; }
+    cmake --build "$llama_build_cpu" --target test-backend-ops llama-bench -j "$jobs" \
+        > .ci/llama-cpu-build.log 2>&1 \
+        || { tail -20 .ci/llama-cpu-build.log; exit 1; }
+    note "  [ok] built with GGML_FREERKNPU=OFF"
+
+    step "CPU-only test-backend-ops"
+    cpu_ops_log=.ci/llama-test-backend-ops-cpu.log
+    "$llama_build_cpu/bin/test-backend-ops" test -b CPU -o MUL_MAT > "$cpu_ops_log" 2>&1
+    rc=$?
+    if [ "$rc" != 0 ] || ! grep -q 'MUL_MAT.*OK' "$cpu_ops_log"; then
+        tail -20 "$cpu_ops_log"
+        die "CPU test-backend-ops failed (exit $rc)"
+    fi
+    note "  [ok] CPU MUL_MAT"
+
+    step "CPU-only llama-bench"
+    cpu_log=.ci/llama-bench-cpu.log
+    bench_cmd=("$llama_build_cpu/bin/llama-bench" -m "$model" -p 512 -n 128 -r 3 -t 4)
+    if command -v taskset > /dev/null; then
+        bench_cmd=(taskset -c 4-7 "${bench_cmd[@]}")
+    fi
+    "${bench_cmd[@]}" > "$cpu_log" 2>&1
+    rc=$?
+    if [ "$rc" != 0 ]; then
+        tail -20 "$cpu_log"
+        die "CPU llama-bench failed (exit $rc)"
+    fi
+    if grep -q 'FreeRKNPU' "$cpu_log"; then
+        tail -20 "$cpu_log"
+        die "CPU bench used FreeRKNPU"
+    fi
+    cpu_pp=$(bench_value pp512)
+    cpu_tg=$(bench_value tg128)
+    if [ -z "$cpu_pp" ] || [ -z "$cpu_tg" ]; then
+        tail -20 "$cpu_log"
+        die "no CPU pp512/tg128 rows in $cpu_log"
+    fi
+    awk -v a="$cpu_pp" -v b="$cpu_tg" 'BEGIN { exit !(a > 0 && b > 0) }' \
+        || die "CPU bench reported zero throughput (pp512=$cpu_pp tg128=$cpu_tg)"
+    note "  pp512  $cpu_pp t/s"
+    note "  tg128  $cpu_tg t/s"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        {
+            printf '### CPU-only llama-bench\n\n```text\n'
+            printf 'pp512  %s t/s\ntg128  %s t/s\n' "$cpu_pp" "$cpu_tg"
+            printf '```\n'
+        } >> "$GITHUB_STEP_SUMMARY"
+    fi
+    note "  [ok] CPU-only bench complete"
+    exit 0
+fi
+
 if [ -f "$llama_build/CMakeCache.txt" ] && \
     ! grep -qF "CMAKE_HOME_DIRECTORY:INTERNAL=$llama_dir" "$llama_build/CMakeCache.txt"; then
     # Switching between --llama-dir and the default clone invalidates the cache.

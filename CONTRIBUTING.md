@@ -32,12 +32,16 @@ installed library, runs `test-backend-ops` and an F16 GGUF model:
 ```sh
 ./scripts/ci_llamacpp.sh --driver rknpu \
   --llama-dir ../freerknpu-llama \
-  --model ../models/SmolLM2-135M-Instruct-f16.gguf
+  --model ../models/SmolLM2-135M-Instruct-F16.gguf
 ```
 
 Omit `--llama-dir` to clone the pinned fork; `--build-only` skips hardware. The
 backend supports F16 weights only; BF16, F32 and quantized models fall back to
 CPU. It requires a clean checkout and at least nine passing `MUL_MAT` cases.
+`--cpu-only` builds the same fork with `GGML_FREERKNPU=OFF` and records CPU
+`llama-bench` numbers (pp512 and tg128); the hardware workflow runs it after the
+performance gate.
 
 Hardware CI runs build and correctness, llama.cpp, the clock-checked
-performance gate and sanitized correctness, and uploads the logs as artifacts.
+performance gate, a CPU-only llama-bench and sanitized correctness, and uploads
+the logs as artifacts.

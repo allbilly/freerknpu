@@ -47,22 +47,22 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/freerknpu/models
-          key: smollm2-135m-instruct-f16-f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57
+          key: smollm2-135m-instruct-f16-5157ca60744d21631818364854ac8e4452e1b8022d2ab4c8a2f9cda2344afb30
       - name: Download F16 llama.cpp model
         run: |
-          model="$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-f16.gguf"
+          model="$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
           if [ ! -f "$model" ]; then
             mkdir -p "$(dirname "$model")"
             curl -fL --retry 3 --retry-delay 2 -o "$model.part" \
-              "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-f16.gguf"
+              "https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/resolve/9e6855bc4be717fca1ef21360a1db4b29d5c559a/SmolLM2-135M-Instruct-F16.gguf"
             mv "$model.part" "$model"
           fi
-          echo "f535f83ec568d040f88ddc04a199fa6da90923bbb41d4dcaed02caa924d6ef57  $model" \
+          echo "5157ca60744d21631818364854ac8e4452e1b8022d2ab4c8a2f9cda2344afb30  $model" \
             | sha256sum -c -
       - name: scripts/ci_llamacpp.sh
         run: |
           bash scripts/ci_llamacpp.sh --skip-build --driver "${{ inputs.driver }}" \
-            --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-f16.gguf"
+            --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
       - name: Restore perf baseline
         if: always()
         run: |
@@ -78,6 +78,10 @@ jobs:
           set -o pipefail
           bash scripts/ci_perf.sh --build-dir .ci/build --driver "${{ inputs.driver }}" \
             ${{ inputs.save_baseline && '--save-baseline' || '' }} 2>&1 | tee .ci/perf-step.log
+      - name: CPU-only llama-bench
+        run: |
+          bash scripts/ci_llamacpp.sh --cpu-only \
+            --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
       - name: Collect diagnostics
         if: always()
         run: |
