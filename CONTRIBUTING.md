@@ -60,11 +60,9 @@ Review all submitted code yourself.
 
 ## After you open the pull request
 
-Hosted CI runs on pushes and pull requests. Hardware testing on both boards
-starts only after the maintainer approves it for the exact commit under
-review, so a pull request does not run hardware tests by itself. Pull
-requests from a fork do not reach the boards at all. The maintainer pushes
-the reviewed commit to a non-default branch in this repository first.
+Hosted CI runs on pushes and pull requests. Pushes to any branch in
+`allbilly/freerknpu`, including `main`, are eligible for hardware testing.
+Pull requests, fork pushes, tags and branch deletions do not request hardware.
 
 After the build, sanitizers and llama.cpp checks pass, the same Actions run
 requests one approval for both boards. The hosted build passes the tested
@@ -72,8 +70,7 @@ llama.cpp SHA directly to the hardware jobs, even if the adapter branch
 advances. Review both commit links in the candidate summary and any changes
 to the pushed branch's workflows and scripts before approving.
 
-Pull requests, tags, branch deletions and default-branch pushes do not
-request hardware. A push to llama.cpp alone does not trigger FreeRKNPU CI.
+A push to llama.cpp alone does not trigger FreeRKNPU CI.
 For manual hardware runs on the default branch, the maintainer can supply
 `llama_commit` or let the candidate resolve the branch tip before approval.
 
