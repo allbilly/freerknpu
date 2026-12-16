@@ -120,13 +120,9 @@ jobs:
           fi
           echo "5157ca60744d21631818364854ac8e4452e1b8022d2ab4c8a2f9cda2344afb30  $model" \
             | sha256sum -c -
-      - name: scripts/ci_llamacpp.sh
+      - name: llama.cpp integration and paired CPU/FreeRKNPU smoke benchmark
         run: |
-          bash scripts/ci_llamacpp.sh --skip-build --driver "${{ matrix.driver }}" \
-            --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
-      - name: Paired CPU and FreeRKNPU llama-bench
-        run: |
-          bash scripts/ci_llamacpp.sh --paired --driver "${{ matrix.driver }}" \
+          bash scripts/ci_llamacpp.sh --skip-build --paired --driver "${{ matrix.driver }}" \
             --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
       - name: Require performance gate
         if: always() && steps.perf.outcome == 'failure'

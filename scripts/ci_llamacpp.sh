@@ -9,7 +9,7 @@
 #   --build-only           compile the fork and test-backend-ops; run no hardware test
 #   --skip-build           use the existing FreeRKNPU install; skip its build and tests
 #   --cpu-only             build with GGML_FREERKNPU=OFF and run the CPU llama-bench
-#   --paired               build CPU and compare with the preceding integration build
+#   --paired               run integration and compare CPU and FreeRKNPU plugins
 #
 # The llama.cpp commit is pinned below. The backend supports F16 weights only;
 # Q8_0 models do not offload to the NPU.
@@ -65,8 +65,7 @@ if [ "$skip_build" = 1 ] && [ "$build_only" = 1 ]; then
     die "--skip-build cannot be combined with --build-only"
 fi
 if [ "$paired" = 1 ]; then
-    [ "$cpu_only" = 0 ] && [ "$build_only" = 0 ] || die "--paired requires a separate benchmark run"
-    cpu_only=1
+    [ "$cpu_only" = 0 ] && [ "$build_only" = 0 ] || die "--paired requires an integration run"
 fi
 if [ "$cpu_only" = 1 ] && [ "$build_only" = 1 ]; then
     die "--cpu-only cannot be combined with --build-only"
@@ -134,83 +133,89 @@ json_value() { # key, json text
     tr -d ' \t"[]' <<< "${value#*:}"
 }
 
-bench_sample() {
-    local backend=$1 p=$2 n=$3 build=$llama_build layers=99 flag=ON
-    local temp peak attempt file output value avg stddev
-    local -a device=(-dev FreeRKNPU)
-    if [ "$backend" = CPU ]; then
-        build=$llama_build_cpu
-        layers=0
-        flag=OFF
-        device=()
-    fi
-    grep -Fxq "GGML_FREERKNPU:BOOL=$flag" "$build/CMakeCache.txt" || return 1
+cool_board() {
+    local limit=$1 attempt peak temp file
     for attempt in {1..60}; do
-        sleep 2
         peak=0
         for file in /sys/class/thermal/thermal_zone*/temp; do
-            read -r temp < "$file" || return 1
-            [[ $temp =~ ^[0-9]+$ ]] || return 1
+            read -r temp < "$file" && [[ $temp =~ ^[0-9]+$ ]] || die "invalid temperature in $file"
             (( temp > peak )) && peak=$temp
         done
-        (( peak <= 65000 )) && break
+        if (( peak <= limit )); then
+            printf 'start_mC=%s\n' "$peak" >> "$log"
+            return 0
+        fi
+        sleep 2
     done
-    (( peak <= 65000 )) || { echo "Board still above 65 C" >&2; return 1; }
-    local -a cmd=(taskset -c 4-7 "$build/bin/llama-bench" -m "$model" -p "$p" -n "$n"
-                  -r 1 -t 4 -fa 1 -o json -ngl "$layers" "${device[@]}")
-    printf 'GGML_FREERKNPU=%s start_mC=%s %s\n' "$flag" "$peak" "${cmd[*]}" >> "$log"
-    scripts/clock_check.sh >> "$log" || return 1
-    output=$(FREERKNPU_DRIVER="$driver" LD_LIBRARY_PATH="$prefix/lib:$build/bin" "${cmd[@]}") || return 1
-    printf '%s\n' "$output" >> "$log"
-    scripts/clock_check.sh >> "$log" || return 1
-    [ "$(grep -c '"avg_ns"' <<< "$output")" = 1 ] || return 1
-    value=$(json_value build_commit "$output") || return 1
-    [[ ${#value} -ge 7 && $llama_commit == "$value"* ]] || return 1
-    [ "$(json_value backends "$output")" = "$backend" ] || return 1
-    [ "$(json_value n_gpu_layers "$output")" = "$layers" ] || return 1
-    [ "$(json_value n_threads "$output")" = 4 ] || return 1
-    [ "$(json_value n_prompt "$output")" = "$p" ] || return 1
-    [ "$(json_value n_gen "$output")" = "$n" ] || return 1
-    value=$(json_value flash_attn "$output") || return 1
-    [ "$value" = 1 ] || [ "$value" = true ] || return 1
-    [ "$backend" = CPU ] || [ "$(json_value devices "$output")" = FreeRKNPU ] || return 1
-    avg=$(json_value avg_ns "$output") || return 1
-    stddev=$(json_value stddev_ns "$output") || return 1
-    awk -v a="$avg" -v s="$stddev" 'BEGIN { exit !(a > 0 && s == 0) }' || return 1
-    awk -v t="$((p + n))" -v a="$avg" 'BEGIN { printf "%.4f\n", t * 1e9 / a }'
+    die "board still at $peak mC, expected <= $limit mC"
+}
+
+bench_sample() {
+    local backend=$1 p=$2 n=$3 bin=$dl_build/bin layers=99 device=FreeRKNPU
+    local limit output field value avg
+    if [ "$backend" = CPU ]; then
+        bin=$cpu_bin
+        layers=0
+        device=none
+    fi
+    local -a cmd=(taskset -c 4-7 "$bin/llama-bench" -m "$model" -p "$p" -n "$n"
+                  -r 1 -t 4 -fa 1 -o json -ngl "$layers" -dev "$device")
+    printf '%s\n' "${cmd[*]}" >> "$log"
+    for limit in 63000 61000; do
+        cool_board "$limit"
+        scripts/clock_check.sh 2>&1 | tee -a "$log" >&2 || die "clock check failed before $backend"
+        output=$(FREERKNPU_DRIVER="$driver" LD_LIBRARY_PATH="$prefix/lib:$dl_build/bin" "${cmd[@]}") \
+            || die "$backend llama-bench failed"
+        printf '%s\n' "$output" >> "$log"
+        if scripts/clock_check.sh 2>&1 | tee -a "$log" >&2; then break; fi
+        [ "$limit" = 63000 ] || die "clock check failed after $backend retry"
+        echo "Discarding $backend sample after clock change; cooling and retrying once" | tee -a "$log" >&2
+    done
+    [ "$(grep -o '"avg_ns"' <<< "$output" | wc -l)" = 1 ] || die "expected one llama-bench row"
+    value=$(json_value build_commit "$output")
+    [[ ${#value} -ge 7 && $llama_commit == "$value"* ]] || die "build_commit=$value expected $llama_commit"
+    for field in backends="$backend" devices="$device" n_gpu_layers="$layers" n_threads=4 \
+                 n_prompt="$p" n_gen="$n" flash_attn=1 stddev_ns=0; do
+        value=$(json_value "${field%%=*}" "$output")
+        [ "$field" = "flash_attn=1" ] && [ "$value" = true ] && continue
+        [ "$value" = "${field#*=}" ] || die "expected $field, got ${value:-missing}"
+    done
+    avg=$(json_value avg_ns "$output")
+    [[ $avg =~ ^[1-9][0-9]*$ ]] || die "expected positive avg_ns, got ${avg:-missing}"
+    LC_ALL=C awk -v t="$((p + n))" -v a="$avg" 'BEGIN { printf "%.2f\n", t * 1e9 / a }'
 }
 
 paired_bench() {
-    local log=.ci/llama-paired.log test p n trial backend rate summary stats
-    local -a order
-    local -A rates
+    local log=.ci/llama-paired.log test p n backend rate summary
+    local cpu_bin=$dl_build/cpu-only cpu_ops_log=.ci/llama-test-backend-ops-cpu.log
+    # ggml discovers plugins beside the executable. Give CPU its own directory.
+    mkdir -p "$cpu_bin" || exit 1
+    cp "$dl_build/bin/"{test-backend-ops,llama-bench,libggml-cpu.so} "$cpu_bin/" || exit 1
+    if ! LD_LIBRARY_PATH="$dl_build/bin" "$cpu_bin/test-backend-ops" test -b CPU -o MUL_MAT \
+        -p 'type_a=f16,type_b=f32,' > "$cpu_ops_log" 2>&1 \
+        || ! grep -q 'MUL_MAT.*OK' "$cpu_ops_log" || ! grep -q 'Backend CPU:.*OK' "$cpu_ops_log"; then
+        tail -20 "$cpu_ops_log"
+        die "CPU F16 MUL_MAT failed"
+    fi
+    note "  [ok] CPU F16 MUL_MAT"
     git rev-parse HEAD > "$log" || exit 1
     printf '%s %s\n' "$llama_commit" "$driver" >> "$log"
+    grep -Fx 'GGML_BACKEND_DL:BOOL=ON' "$dl_build/CMakeCache.txt" >> "$log" || die "expected dynamic build"
+    grep -Fx 'GGML_FREERKNPU:BOOL=ON' "$dl_build/CMakeCache.txt" >> "$log" || die "missing FreeRKNPU"
     sha256sum "$model" >> "$log" || exit 1
     summary="### ${model##*/} ($driver)
 
-llama-bench, tokens/s, median (range) of five runs per build
+llama-bench, tokens/s, one measured run per backend after warmup
 
 | Test | FreeRKNPU | CPU-only |
 |---|---:|---:|"
     for test in pp512 tg128; do
         if [ "$test" = pp512 ]; then p=512; n=0; else p=0; n=128; fi
-        rates=()
-        for trial in {1..5}; do
-            order=(FreeRKNPU CPU)
-            (( trial % 2 == 0 )) && order=(CPU FreeRKNPU)
-            for backend in "${order[@]}"; do
-                note "  $test $trial/5 $backend"
-                rate=$(bench_sample "$backend" "$p" "$n") || die "invalid $backend $test run; see $log"
-                rates[$backend]+="$rate"$'\n'
-            done
-        done
         summary+=$'\n'"| $test |"
         for backend in FreeRKNPU CPU; do
-            stats=$(printf '%s' "${rates[$backend]}" | LC_ALL=C sort -n |
-                LC_ALL=C awk 'NR==1 {lo=$1} NR==3 {mid=$1}
-                    END {if (NR!=5) exit 1; printf "%.2f (%.2f-%.2f)", mid, lo, $1}') || exit 1
-            summary+=" $stats |"
+            note "  $test $backend"
+            rate=$(bench_sample "$backend" "$p" "$n") || die "invalid $backend $test run; see $log"
+            summary+=" $rate |"
         done
     done
     printf '%s\n' "$summary" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1
@@ -250,11 +255,6 @@ if [ "$cpu_only" = 1 ]; then
         die "CPU test-backend-ops failed (exit $rc)"
     fi
     note "  [ok] CPU MUL_MAT"
-
-    if [ "$paired" = 1 ]; then
-        paired_bench
-        exit 0
-    fi
 
     step "CPU-only llama-bench"
     cpu_log=.ci/llama-bench-cpu.log
@@ -302,7 +302,9 @@ cmake -S "$llama_dir" -B "$llama_build" -DCMAKE_BUILD_TYPE=Release \
     -DGGML_FREERKNPU=ON -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF \
     -DCMAKE_PREFIX_PATH="$prefix" > .ci/llama-configure.log 2>&1 \
     || { tail -20 .ci/llama-configure.log; exit 1; }
-cmake --build "$llama_build" --target test-backend-ops llama-cli llama-bench -j "$jobs" > .ci/llama-build.log 2>&1 \
+targets=(test-backend-ops)
+if [ "$paired" = 0 ]; then targets+=(llama-cli llama-bench); fi
+cmake --build "$llama_build" --target "${targets[@]}" -j "$jobs" > .ci/llama-build.log 2>&1 \
     || { tail -20 .ci/llama-build.log; exit 1; }
 note "  [ok] built"
 
@@ -331,7 +333,13 @@ cmake -S "$llama_dir" -B "$dl_build" -DCMAKE_BUILD_TYPE=Release \
     -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF -DCMAKE_PREFIX_PATH="$prefix" \
     > .ci/llama-dl-configure.log 2>&1 \
     || { tail -20 .ci/llama-dl-configure.log; exit 1; }
-cmake --build "$dl_build" --target ggml-freerknpu ggml-cpu test-backend-ops -j "$jobs" \
+targets=(ggml-freerknpu ggml-cpu test-backend-ops)
+model_bin=$llama_build/bin
+if [ "$paired" = 1 ]; then
+    targets+=(llama-cli llama-bench)
+    model_bin=$dl_build/bin
+fi
+cmake --build "$dl_build" --target "${targets[@]}" -j "$jobs" \
     > .ci/llama-dl-build.log 2>&1 \
     || { tail -20 .ci/llama-dl-build.log; exit 1; }
 dl_log=.ci/llama-dl-ops.log
@@ -344,8 +352,8 @@ grep -q 'loaded FreeRKNPU backend' "$dl_log" && grep -q 'MUL_MAT.*OK' "$dl_log" 
 
 step "model smoke"
 model_log=.ci/llama-model.log
-GGML_SCHED_DEBUG=2 LD_LIBRARY_PATH="$prefix/lib:$llama_build/bin" FREERKNPU_DRIVER="$driver" \
-    "$llama_build/bin/llama-cli" -v -m "$model" -dev FreeRKNPU -ngl 99 \
+GGML_SCHED_DEBUG=2 LD_LIBRARY_PATH="$prefix/lib:$model_bin" FREERKNPU_DRIVER="$driver" \
+    "$model_bin/llama-cli" -v -m "$model" -dev FreeRKNPU -ngl 99 \
     -p "Hello" -n 8 --no-display-prompt -st > "$model_log" 2>&1
 rc=$?
 if [ "$rc" != 0 ]; then
@@ -365,3 +373,8 @@ if ! grep -q 'print_timing:.*prompt eval time' "$model_log" \
     die "no throughput report in $model_log"
 fi
 note "  [ok] llama.cpp integration complete"
+
+if [ "$paired" = 1 ]; then
+    step "paired CPU and FreeRKNPU llama-bench"
+    paired_bench
+fi
