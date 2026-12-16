@@ -1,16 +1,17 @@
 name: hardware
 
-run-name: Hardware on ${{ github.event.workflow_run.head_branch || github.ref_name }} (${{ github.event.workflow_run.head_sha || github.sha }})
+run-name: Hardware on ${{ github.ref_name }} (${{ github.sha }})
 
 permissions:
   contents: read
 
 on:
   workflow_call:
-  workflow_run:
-    workflows: [build]
-    types: [completed]
-    branches-ignore: [ci/approved-hardware]
+    inputs:
+      llama_commit:
+        description: Exact llama.cpp commit tested by the hosted build
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       llama_commit:
@@ -23,21 +24,16 @@ on:
         default: false
 
 env:
-  TEST_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+  TEST_SHA: ${{ github.sha }}
 
 jobs:
   candidate:
     if: >-
-      (github.event_name == 'push' && github.repository == 'allbilly/freerknpu' &&
-       github.ref == 'refs/heads/ci/approved-hardware') ||
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-       (github.event_name == 'workflow_dispatch' ||
-        (github.event_name == 'workflow_run' &&
-         github.event.workflow_run.event == 'push' &&
-         github.event.workflow_run.conclusion == 'success' &&
-         github.event.workflow_run.path == '.github/workflows/build.yml' &&
-         github.event.workflow_run.head_repository.full_name == github.repository &&
-         github.event.workflow_run.head_branch != github.event.repository.default_branch)))
+      github.repository == 'allbilly/freerknpu' && github.ref_type == 'branch' &&
+      ((github.event_name == 'push' && !github.event.deleted &&
+        github.ref_name != github.event.repository.default_branch) ||
+       (github.event_name == 'workflow_dispatch' &&
+        github.ref_name == github.event.repository.default_branch))
     runs-on: ubuntu-24.04
     outputs:
       llama_commit: ${{ steps.adapter.outputs.sha }}
@@ -59,17 +55,11 @@ jobs:
         id: adapter
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_RUN: ${{ github.event.workflow_run.id || github.run_id }}
           REQUESTED_SHA: ${{ inputs.llama_commit }}
         run: |
-          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
-            sha=$REQUESTED_SHA
-            if [[ -z $sha ]]; then
-              sha=$(gh api repos/allbilly/llama.cpp/commits/freerknpu --jq .sha)
-            fi
-          else
-            gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name llama-revision --dir adapter
-            sha=$(cat adapter/llama-revision.log)
+          sha=$REQUESTED_SHA
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch && -z $sha ]]; then
+            sha=$(gh api repos/allbilly/llama.cpp/commits/freerknpu --jq .sha)
           fi
           [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid llama.cpp SHA"; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"

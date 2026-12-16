@@ -66,16 +66,16 @@ review, so a pull request does not run hardware tests by itself. Pull
 requests from a fork do not reach the boards at all. The maintainer pushes
 the reviewed commit to a non-default branch in this repository first.
 
-The hosted build records the llama.cpp SHA in the `llama-revision` artifact.
-Check both commit links in the hardware candidate summary before approval.
-Both boards use that SHA even if the adapter branch advances. A push to
-llama.cpp alone does not trigger FreeRKNPU CI. For a manual hardware run,
-the maintainer can supply `llama_commit` or let the candidate resolve the
-branch tip before approval.
+After the build, sanitizers and llama.cpp checks pass, the same Actions run
+requests one approval for both boards. The hosted build passes the tested
+llama.cpp SHA directly to the hardware jobs, even if the adapter branch
+advances. Review both commit links in the candidate summary and any changes
+to the pushed branch's workflows and scripts before approving.
 
-Changes to the hardware controller itself must first be tested on
-`ci/approved-hardware`. That branch calls its own workflow; other branches
-use the controller from the default branch.
+Pull requests, tags, branch deletions and default-branch pushes do not
+request hardware. A push to llama.cpp alone does not trigger FreeRKNPU CI.
+For manual hardware runs on the default branch, the maintainer can supply
+`llama_commit` or let the candidate resolve the branch tip before approval.
 
 The maintainer merges only the commit that passed both boards. If you rebase
 your branch, tell the maintainer, because the approval covers the old SHA.
