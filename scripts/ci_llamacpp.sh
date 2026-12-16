@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# Build a pinned allbilly/llama.cpp fork against the current FreeRKNPU install
+# Build the allbilly/llama.cpp fork against the current FreeRKNPU install
 # and run the downstream FreeRKNPU smoke tests.
 #
 # Usage: scripts/ci_llamacpp.sh [--driver rknpu|rocket] [--model PATH] [--llama-dir PATH] [--build-only] [--skip-build] [--cpu-only|--paired]
 #   --driver rknpu|rocket  driver for test-backend-ops and the model run
 #   --model PATH           F16 GGUF for the inference smoke (required unless --build-only)
-#   --llama-dir PATH       existing llama.cpp checkout at the pinned commit
+#   --llama-dir PATH       existing llama.cpp checkout at the selected commit
 #   --build-only           compile the fork and test-backend-ops; run no hardware test
 #   --skip-build           use the existing FreeRKNPU install; skip its build and tests
 #   --cpu-only             build with GGML_FREERKNPU=OFF and run the CPU llama-bench
 #   --paired               run integration and compare CPU and FreeRKNPU plugins
 #
-# The llama.cpp commit is pinned below. The backend supports F16 weights only;
+# Set LLAMA_COMMIT to a full SHA to override the freerknpu branch tip.
+# The backend supports F16 weights only;
 # Q8_0 models do not offload to the NPU.
 #
 # This script is independent of ci_build.sh and the unit tests.
@@ -22,7 +23,6 @@ cd "$(dirname "$0")/.." || exit 1
 
 llama_repo=https://github.com/allbilly/llama.cpp
 llama_branch=freerknpu
-llama_commit=38c0618d879630ad105f0eb792e9e114df7a89d7
 expected_mul_mat=86
 llama_build=$PWD/.ci/llama-build
 llama_build_cpu=$PWD/.ci/llama-build-cpu
@@ -72,6 +72,19 @@ if [ "$cpu_only" = 1 ] && [ "$build_only" = 1 ]; then
 fi
 
 mkdir -p .ci || exit 1
+if [[ ${GITHUB_ACTIONS:-} == true && $build_only == 0 && -z ${LLAMA_COMMIT:-} ]]; then
+    die "hardware CI requires the llama.cpp SHA selected before approval"
+fi
+if [[ ${LLAMA_COMMIT+x} ]]; then
+    llama_commit=$LLAMA_COMMIT
+else
+    ref=$(git ls-remote --exit-code "$llama_repo" "refs/heads/$llama_branch") \
+        || die "cannot resolve $llama_repo $llama_branch"
+    llama_commit=${ref%%$'\t'*}
+fi
+[[ $llama_commit =~ ^[0-9a-f]{40}$ ]] || die "expected a full llama.cpp commit SHA"
+printf '%s\n' "$llama_commit" > .ci/llama-revision.log || exit 1
+note "llama.cpp revision: $llama_commit"
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}
 
 if [ "$cpu_only" = 0 ]; then
@@ -99,10 +112,8 @@ fi
 
 step "llama.cpp $llama_commit"
 if [ -n "$llama_dir" ]; then
-    [ -d "$llama_dir/.git" ] || die "missing llama checkout: $llama_dir"
+    [ -e "$llama_dir/.git" ] || die "missing llama checkout: $llama_dir"
     llama_dir=$(cd "$llama_dir" && pwd) || die "cannot resolve $llama_dir"
-    head=$(git -C "$llama_dir" rev-parse HEAD 2>/dev/null) || die "cannot read $llama_dir"
-    [ "$head" = "$llama_commit" ] || die "$llama_dir is at $head, expected $llama_commit"
 else
     llama_dir=$PWD/.ci/llama.cpp
     if [ ! -d "$llama_dir/.git" ]; then
@@ -116,6 +127,8 @@ else
     fi
     git -C "$llama_dir" checkout -q --detach "$llama_commit" || die "cannot check out $llama_commit"
 fi
+head=$(git -C "$llama_dir" rev-parse HEAD) || die "cannot read $llama_dir"
+[ "$head" = "$llama_commit" ] || die "$llama_dir is at $head, expected $llama_commit"
 changes=$(git -C "$llama_dir" status --porcelain --untracked-files=normal) || die "cannot check llama.cpp tree"
 [ -z "$changes" ] || die "dirty llama.cpp checkout: $llama_dir"
 

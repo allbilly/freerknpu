@@ -32,23 +32,25 @@ For performance changes, compare against the existing baseline.
 
 ## Test llama.cpp integration
 
-Run `./scripts/ci_llamacpp.sh --build-only` to check the pinned adapter
+Run `./scripts/ci_llamacpp.sh --build-only` to check the latest `freerknpu` branch of `allbilly/llama.cpp`
 without hardware. On a board, use an F16 model to test native and dynamic
 backend loading, matrix multiplication and inference:
 
 ```sh
-./scripts/ci_llamacpp.sh --driver rknpu \
+LLAMA_COMMIT=$(git -C ../freerknpu-llama rev-parse HEAD) \
+  ./scripts/ci_llamacpp.sh --driver rknpu \
   --llama-dir ../freerknpu-llama \
   --model ../models/SmolLM2-135M-Instruct-F16.gguf
 ```
 
-Use a clean checkout at the pinned commit or omit `--llama-dir` to fetch it.
+Use a clean checkout or omit `--llama-dir` to fetch the selected commit.
+Set `LLAMA_COMMIT` to a full 40-character SHA to reproduce an earlier run.
 For a CPU-only comparison, replace `--driver rknpu` with `--cpu-only`.
 
 If the adapter needs a change, test and publish it in
 [allbilly/llama.cpp](https://github.com/allbilly/llama.cpp) first.
-Match its exact `find_package` version to the runtime version. Update
-`llama_commit` and the README measurements in the same commit.
+Match its exact `find_package` version to the runtime version. Keep README
+measurements tied to the revision that produced them.
 
 ## Open a pull request
 
@@ -62,7 +64,18 @@ Hosted CI runs on pushes and pull requests. Hardware testing on both boards
 starts only after the maintainer approves it for the exact commit under
 review, so a pull request does not run hardware tests by itself. Pull
 requests from a fork do not reach the boards at all. The maintainer pushes
-the reviewed commit to a branch in this repository first.
+the reviewed commit to a non-default branch in this repository first.
+
+The hosted build records the llama.cpp SHA in the `llama-revision` artifact.
+Check both commit links in the hardware candidate summary before approval.
+Both boards use that SHA even if the adapter branch advances. A push to
+llama.cpp alone does not trigger FreeRKNPU CI. For a manual hardware run,
+the maintainer can supply `llama_commit` or let the candidate resolve the
+branch tip before approval.
+
+Changes to the hardware controller itself must first be tested on
+`ci/approved-hardware`. That branch calls its own workflow; other branches
+use the controller from the default branch.
 
 The maintainer merges only the commit that passed both boards. If you rebase
 your branch, tell the maintainer, because the approval covers the old SHA.

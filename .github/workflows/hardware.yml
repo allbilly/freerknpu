@@ -13,6 +13,10 @@ on:
     branches-ignore: [ci/approved-hardware]
   workflow_dispatch:
     inputs:
+      llama_commit:
+        description: Full llama.cpp commit SHA (defaults to the freerknpu branch tip)
+        type: string
+        required: false
       save_baseline:
         description: Replace both performance baselines (default branch only)
         type: boolean
@@ -35,6 +39,8 @@ jobs:
          github.event.workflow_run.head_repository.full_name == github.repository &&
          github.event.workflow_run.head_branch != github.event.repository.default_branch)))
     runs-on: ubuntu-24.04
+    outputs:
+      llama_commit: ${{ steps.adapter.outputs.sha }}
     permissions:
       actions: read
       contents: read
@@ -49,7 +55,25 @@ jobs:
               echo "::error::Configure required reviewers on the hardware environment first"
               exit 1
             }
-          echo "Review [$TEST_SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$TEST_SHA) before approving both boards." >> "$GITHUB_STEP_SUMMARY"
+      - name: Identify the llama.cpp commit for both boards
+        id: adapter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ github.event.workflow_run.id || github.run_id }}
+          REQUESTED_SHA: ${{ inputs.llama_commit }}
+        run: |
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            sha=$REQUESTED_SHA
+            if [[ -z $sha ]]; then
+              sha=$(gh api repos/allbilly/llama.cpp/commits/freerknpu --jq .sha)
+            fi
+          else
+            gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name llama-revision --dir adapter
+            sha=$(cat adapter/llama-revision.log)
+          fi
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid llama.cpp SHA"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Review [FreeRKNPU $TEST_SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$TEST_SHA) and [llama.cpp $sha]($GITHUB_SERVER_URL/allbilly/llama.cpp/commit/$sha) before approving both boards." >> "$GITHUB_STEP_SUMMARY"
 
   approve:
     needs: candidate
@@ -58,10 +82,12 @@ jobs:
       name: hardware
       url: ${{ github.server_url }}/${{ github.repository }}/commit/${{ env.TEST_SHA }}
     steps:
-      - run: echo "Approved $TEST_SHA for rknpu and rocket"
+      - run: echo "Approved $TEST_SHA with llama.cpp ${{ needs.candidate.outputs.llama_commit }} for rknpu and rocket"
 
   rk3588:
-    needs: approve
+    needs: [candidate, approve]
+    env:
+      LLAMA_COMMIT: ${{ needs.candidate.outputs.llama_commit }}
     strategy:
       fail-fast: false
       matrix:
@@ -78,7 +104,10 @@ jobs:
           persist-credentials: false
       - name: Verify checkout
         id: revision
-        run: test "$(git rev-parse HEAD)" = "$TEST_SHA"
+        run: |
+          test "$(git rev-parse HEAD)" = "$TEST_SHA"
+          [[ $LLAMA_COMMIT =~ ^[0-9a-f]{40}$ ]]
+          echo "Testing $TEST_SHA with llama.cpp $LLAMA_COMMIT"
       - name: Build and correctness
         run: |
           printf 'runner=%s account=%s HOME=%s kernel=%s\n' "$RUNNER_NAME" "$(id -un)" "$HOME" "$(uname -r)"
@@ -124,6 +153,7 @@ jobs:
         run: |
           bash scripts/ci_llamacpp.sh --skip-build --paired --driver "${{ matrix.driver }}" \
             --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
+          test "$(cat .ci/llama-revision.log)" = "$LLAMA_COMMIT"
       - name: Require performance gate
         if: always() && steps.perf.outcome == 'failure'
         run: exit 1
