@@ -70,9 +70,6 @@ static constexpr uint32_t parallel_pack_elements = 65536;
 [[maybe_unused]] static constexpr uint32_t parallel_output_elements = 16384;
 // CNA weights are laid out in 32-column banks.
 static constexpr uint32_t cna_weight_bank = 32;
-// One core below N=64, two below N=96, three above.
-static constexpr uint32_t two_core_min_n = 64;
-static constexpr uint32_t three_core_min_n = 96;
 static constexpr uint32_t tile_row_alignment = 16;
 
 static constexpr uint32_t mem_non_contiguous = 1;
@@ -272,11 +269,11 @@ static task_layout plan_task(uint32_t rows, uint32_t kp) {
     return {data, passes};
 }
 
-static row_plan plan_rows(uint32_t m, uint32_t kp, bool rocket) {
+static row_plan plan_rows(uint32_t m, uint32_t kp) {
     const uint32_t limit = min_u32(max_task_rows, task_element_limit / kp);
     const uint32_t rows = min_u32(m, min_u32(512, max_rocket_tasks * limit));
     uint32_t tile = min_u32(rows, limit);
-    if (!rocket && rows >= 128 && rows % tile_row_alignment == 0 && kp >= 576 && kp <= 2048)
+    if (rows >= 128 && rows % tile_row_alignment == 0 && kp >= 576 && kp <= 2048)
         tile = min_u32(rows, (tile_element_budget / kp) & ~(tile_row_alignment - 1));
     if (!plan_task(tile, kp).passes || (rows % tile && !plan_task(rows % tile, kp).passes))
         return {};
@@ -288,13 +285,11 @@ bool freerknpu_supports_matmul(uint32_t m, uint32_t n, uint32_t k) {
         return false;
     for (uint32_t k0 = 0; k0 < k; k0 += max_slice_k) {
         const uint32_t kp = align_up(min_u32(max_slice_k, k - k0));
-        for (bool rocket : {false, true}) {
-            for (uint32_t left = m; left;) {
-                const auto plan = plan_rows(left, kp, rocket);
-                if (!plan.rows || (rocket && plan.tiles > max_rocket_tasks))
-                    return false;
-                left -= plan.rows;
-            }
+        for (uint32_t left = m; left;) {
+            const auto plan = plan_rows(left, kp);
+            if (!plan.rows || plan.tiles > max_rocket_tasks)
+                return false;
+            left -= plan.rows;
         }
     }
     return true;
@@ -436,19 +431,37 @@ struct freerknpu_weight {
     freerknpu_weight *next;
 };
 
+static uint32_t core_count(uint32_t n) {
+    return min_u32(3, 1 + (n - 1) / cna_weight_bank);
+}
+
+struct column_range {
+    uint32_t start, width;
+};
+
+static column_range split_columns(uint32_t n, uint32_t i, uint32_t lanes) {
+    const uint32_t banks = align_up(n) / cna_weight_bank;
+    const uint32_t start = banks * i / lanes * cna_weight_bank;
+    const uint32_t end = banks * (i + 1) / lanes * cna_weight_bank;
+    return {start, min_u32(n, end) - start};
+}
+
 struct submit_context {
     int fd = -1;
     bool use_rocket = false, submit_failed = false;
     bool profile = false;
     unsigned long long submissions = 0;
     buffer input_buf{}, weight_buf{}, output_buf{}, command_buf{}, task_buf{};
+    buffer spare_input{}, spare_output{};
     uint32_t cached_key[6] = {};
     vendor_submit cached_submit{};
+    rocket_task cached_tasks[max_rocket_tasks]{};
 
     void shutdown() {
         if (fd < 0)
             return;
-        for (buffer *buf : {&task_buf, &command_buf, &output_buf, &weight_buf, &input_buf})
+        for (buffer *buf : {&task_buf, &command_buf, &output_buf, &weight_buf, &input_buf, &spare_input,
+                            &spare_output})
             release(*buf);
         close(fd);
         fd = -1;
@@ -488,6 +501,13 @@ struct submit_context {
     }
 
     int reserve(buffer &buf, uint32_t bytes) {
+        // Rocket PREP/FINI sync the entire allocation, even for smaller projections.
+        if (use_rocket && (&buf == &input_buf || &buf == &output_buf)) {
+            auto &spare = &buf == &input_buf ? spare_input : spare_output;
+            if ((bytes > buf.size && spare.size > buf.size) ||
+                (buf.size >= cache_parallel_bytes && bytes <= buf.size / 2 && spare.size < buf.size))
+                std::swap(buf, spare);
+        }
         buf.active = bytes;
         if (bytes <= buf.size)
             return 0;
@@ -593,17 +613,19 @@ struct submit_context {
         return drm_ioctl(fd, _IOWR('d', 0x45, mem_sync), &sync_args);
     }
 
+    int prepare_write(buffer &buf, uint32_t bytes) {
+        if (int rc = reserve(buf, bytes))
+            return rc;
+        return buf.device_owned ? sync(buf, false) : 0;
+    }
+
     int pack_weights(buffer &buf, uint32_t n, uint32_t k, uint32_t stride, const uint16_t *src) {
         uint32_t np = align_up(n), kp = align_up(k);
-        if (int rc = reserve(buf, np * kp * 2))
+        if (int rc = prepare_write(buf, np * kp * 2))
             return rc;
-        if (use_rocket && buf.device_owned) {
-            if (int rc = sync(buf, false))
-                return rc;
-        }
         auto *dst = static_cast<uint16_t *>(buf.ptr);
         int bad = 0;
-        [[maybe_unused]] bool parallel = !use_rocket && np * kp >= parallel_pack_elements;
+        [[maybe_unused]] bool parallel = np * kp >= parallel_pack_elements;
         // Cache maintenance runs on the thread that wrote the block, so each
         // thread must execute its own dsb after its share of the loop.
         FAST_OMP(omp parallel num_threads(transfer_threads) if (parallel)) {
@@ -642,44 +664,43 @@ struct submit_context {
         return 0;
     }
 
-    int pack_input(uint32_t m, uint32_t k, uint32_t kp, uint32_t tile, uint32_t stride, const uint16_t *src) {
-        if (int rc = reserve(input_buf, m * kp * 2))
-            return rc;
-        if (use_rocket && input_buf.device_owned) {
-            if (int rc = sync(input_buf, false))
-                return rc;
-        }
-        auto *in = static_cast<uint16_t *>(input_buf.ptr);
+    static int pack_input(uint16_t *const inputs[], uint32_t count, uint32_t m, uint32_t k, uint32_t kp,
+                          uint32_t tile, uint32_t stride, const uint16_t *src) {
+        auto *in = inputs[0];
         int bad = 0;
         FAST_OMP(omp parallel for num_threads(transfer_threads) reduction(|:bad) if(m > 1 && m * kp >= parallel_input_elements))
         for (uint32_t p = 0; p < kp / 8; ++p) {
             u16x8 max_abs_bits = {};
-            if ((p + 1) * 8 <= k) {
-                for (uint32_t r = 0; r < m; r += tile)
-                    for (uint32_t i = 0, rows = min_u32(tile, m - r); i < rows; ++i)
-                        copy_fp16x8(in + r * kp + 8 * (p * rows + i), src + size_t(r + i) * stride + p * 8,
-                                    max_abs_bits);
-            } else {
-                for (uint32_t r = 0; r < m; r += tile)
-                    for (uint32_t i = 0, rows = min_u32(tile, m - r); i < rows; ++i) {
+            for (uint32_t r = 0; r < m; r += tile) {
+                const uint32_t rows = min_u32(tile, m - r);
+                const uint32_t offset = r * kp + 8 * p * rows;
+                if ((p + 1) * 8 <= k) {
+                    for (uint32_t i = 0; i < rows; ++i)
+                        copy_fp16x8(in + offset + 8 * i, src + size_t(r + i) * stride + p * 8, max_abs_bits);
+                } else {
+                    for (uint32_t i = 0; i < rows; ++i) {
                         uint16_t tmp[8] = {};
                         if (p * 8 < k)
                             memcpy(tmp, src + size_t(r + i) * stride + p * 8, (k - p * 8) * sizeof(uint16_t));
-                        copy_fp16x8(in + r * kp + 8 * (p * rows + i), tmp, max_abs_bits);
+                        copy_fp16x8(in + offset + 8 * i, tmp, max_abs_bits);
                     }
+                }
+                // Each DRM context needs the same packed block in its own address space.
+                for (uint32_t lane = 1; lane < count; ++lane)
+                    memcpy(inputs[lane] + offset, in + offset, rows * 8 * sizeof(uint16_t));
             }
             bad |= has_nonfinite_fp16(max_abs_bits);
         }
-        if (bad)
-            return nonfinite_input;
-        return sync(input_buf, true);
+        return bad ? nonfinite_input : 0;
     }
 
     int submit_strip(uint32_t m, uint32_t n, uint32_t kp, uint32_t tile, uint32_t tiles,
                      const buffer &weight) {
         uint32_t np = align_up(n);
-        uint32_t cores = (use_rocket || np < two_core_min_n) ? 1 : (np < three_core_min_n ? 2 : 3);
+        uint32_t cores = use_rocket ? 1 : core_count(np);
         uint32_t total = cores * tiles;
+        if (use_rocket && tiles > max_rocket_tasks)
+            return -EINVAL;
         if (int rc = reserve(output_buf, m * np * 4))
             return rc;
         if (int rc = reserve(command_buf, total * command_bytes))
@@ -693,14 +714,15 @@ struct submit_context {
             return rc;
 
         uint32_t current_key[6] = {m, np, kp, input_buf.dma, weight.dma, output_buf.dma};
-        if (use_rocket || memcmp(current_key, cached_key, sizeof(current_key))) {
+        if (memcmp(current_key, cached_key, sizeof(current_key))) {
+            if (command_buf.device_owned)
+                if (int rc = sync(command_buf, false))
+                    return rc;
             auto *words = static_cast<uint64_t *>(command_buf.ptr);
             auto *task_descs = static_cast<vendor_task *>(task_buf.ptr);
-            uint32_t weight_banks = np / cna_weight_bank;
-            for (uint32_t core = 0; core < cores; ++core)
-                for (uint32_t t = 0, bank_start = weight_banks * core / cores * cna_weight_bank,
-                              bank_width = weight_banks * (core + 1) / cores * cna_weight_bank - bank_start;
-                     t < tiles; ++t) {
+            for (uint32_t core = 0; core < cores; ++core) {
+                const auto [bank_start, bank_width] = split_columns(np, core, cores);
+                for (uint32_t t = 0; t < tiles; ++t) {
                     uint32_t row = t * tile, rows = min_u32(tile, m - row), idx = core * tiles + t;
                     uint32_t command_address = command_buf.dma + idx * command_bytes;
                     uint32_t next_command =
@@ -710,7 +732,10 @@ struct submit_context {
                                    output_buf.dma + row * np * 4 + bank_start * rows * 4, next_command,
                                    use_rocket))
                         return -EOVERFLOW;
-                    if (!use_rocket) {
+                    if (use_rocket) {
+                        cached_tasks[idx].regcmd = command_address;
+                        cached_tasks[idx].regcmd_count = command_words;
+                    } else {
                         vendor_task &desc = task_descs[idx];
                         desc.flags = 0;
                         desc.op_idx = 0;
@@ -723,6 +748,7 @@ struct submit_context {
                         desc.regcmd_addr = command_address;
                     }
                 }
+            }
             if (int rc = sync(command_buf, true))
                 return rc;
             if (!use_rocket) {
@@ -742,24 +768,17 @@ struct submit_context {
                     cached_submit.subcore_task[slot].task_start = core * tiles;
                     cached_submit.subcore_task[slot].task_number = tiles;
                 }
-                memcpy(cached_key, current_key, sizeof(current_key));
             }
+            memcpy(cached_key, current_key, sizeof(current_key));
         }
         if (use_rocket) {
-            if (tiles > max_rocket_tasks)
-                return -EINVAL;
-            rocket_task task_descs[max_rocket_tasks] = {};
-            for (uint32_t t = 0; t < tiles; ++t) {
-                task_descs[t].regcmd = command_buf.dma + t * command_bytes;
-                task_descs[t].regcmd_count = command_words;
-            }
             uint32_t input_handles[] = {command_buf.handle, input_buf.handle, weight.handle};
             rocket_job job = {};
-            job.tasks = uintptr_t(task_descs);
+            job.tasks = uintptr_t(cached_tasks);
             job.in_bo_handles = uintptr_t(input_handles);
             job.out_bo_handles = uintptr_t(&output_buf.handle);
             job.task_count = tiles;
-            job.task_struct_size = sizeof(task_descs[0]);
+            job.task_struct_size = sizeof(rocket_task);
             job.in_bo_handle_count = 3;
             job.out_bo_handle_count = 1;
             rocket_submit submit = {};
@@ -793,11 +812,9 @@ struct submit_context {
     int finish_strip(uint32_t m, uint32_t n, uint32_t dst_stride, uint32_t n0, uint32_t tile, uint32_t tiles,
                      float *dst, bool accumulate) {
         if (use_rocket) {
-            for (buffer *buf : {&output_buf, &command_buf}) {
-                if (int rc = sync(*buf, false)) {
-                    submit_failed = true;
-                    return rc;
-                }
+            if (int rc = sync(output_buf, false)) {
+                submit_failed = true;
+                return rc;
             }
         }
         const uint32_t np = align_up(n), strips = np / 16;
@@ -849,7 +866,7 @@ struct freerknpu_device : submit_context {
     }
 
     uint32_t lanes(uint32_t n) const {
-        return extra ? min_u32(3, 1 + (n - 1) / cna_weight_bank) : 1;
+        return extra ? core_count(n) : 1;
     }
 
     void release_weight(freerknpu_weight *weight) {
@@ -888,25 +905,20 @@ static uint32_t strip_count(uint32_t n) {
     return 1 + (n - 1) / max_strip_n;
 }
 
-struct column_range {
-    uint32_t start, width;
-};
-
-static column_range split_columns(uint32_t n, uint32_t i, uint32_t lanes) {
-    const uint32_t banks = align_up(n) / cna_weight_bank;
-    const uint32_t start = banks * i / lanes * cna_weight_bank;
-    const uint32_t end = banks * (i + 1) / lanes * cna_weight_bank;
-    return {start, min_u32(n, end) - start};
-}
-
 static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32_t k, uint32_t k0,
                      const uint16_t *a, const uint16_t *w, const freerknpu_weight *packed, float *c) {
     const uint32_t width = min_u32(max_slice_k, k - k0);
     const uint32_t kp = align_up(width);
     const uint32_t stride = device->lanes(n);
-    for (uint32_t i = 0; i < stride; ++i)
-        if (int rc = device->lane(i).pack_input(plan.rows, width, kp, plan.tile, k, a + k0))
+    uint16_t *inputs[3];
+    for (uint32_t i = 0; i < stride; ++i) {
+        auto &ctx = device->lane(i);
+        if (int rc = ctx.prepare_write(ctx.input_buf, plan.rows * kp * 2))
             return rc;
+        inputs[i] = static_cast<uint16_t *>(ctx.input_buf.ptr);
+    }
+    if (int rc = device->pack_input(inputs, stride, plan.rows, width, kp, plan.tile, k, a + k0))
+        return rc;
     const uint32_t count = strip_count(n);
     for (uint32_t s = 0; s < count; ++s) {
         const uint32_t n0 = s * max_strip_n;
@@ -927,6 +939,11 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
         int rc = 0;
         for (; queued < lanes; ++queued) {
             auto &ctx = device->lane(queued);
+            if (s == 0) {
+                rc = ctx.sync(ctx.input_buf, true);
+                if (rc)
+                    break;
+            }
             const auto &weight = packed ? packed->strips[base + queued] : ctx.weight_buf;
             rc = ctx.submit_strip(plan.rows, columns[queued].width, kp, plan.tile, plan.tiles, weight);
             if (rc)
@@ -971,7 +988,7 @@ static int multiply(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k
         for (uint32_t k0 = 0; k0 < k && !rc; k0 += max_slice_k) {
             const uint32_t kp = align_up(min_u32(max_slice_k, k - k0));
             for (uint32_t row = 0; row < m && !rc;) {
-                const auto plan = plan_rows(m - row, kp, device->use_rocket);
+                const auto plan = plan_rows(m - row, kp);
                 rc = run_batch(device, plan, n, k, k0, a + size_t(row) * k, w, packed, c + size_t(row) * n);
                 row += plan.rows;
             }

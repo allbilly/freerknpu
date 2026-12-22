@@ -16,6 +16,7 @@ static freerknpu_device *dev;
 static unsigned created, released, submitted, syncs;
 static unsigned open_eintr, ioctl_eintr;
 static unsigned rocket_weight_handle, rocket_weight_finis, rocket_weight_preps;
+static unsigned command_finis, command_preps;
 enum class Fault { none, submit, wait };
 static Fault fault;
 static bool multi;
@@ -115,6 +116,8 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
         return 0;
     }
     case _IOW('d', 0x43, rocket_fini):
+        if (static_cast<rocket_fini *>(data)->handle == dev->lane(index).command_buf.handle)
+            ++command_finis;
         if (static_cast<rocket_fini *>(data)->handle == rocket_weight_handle)
             ++rocket_weight_finis;
         return 0;
@@ -140,7 +143,9 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
             CHECK(pread(fd, packed, sizeof(packed), off_t(in[2]) << 20) == sizeof(packed));
             for (unsigned c = 0; c < 32; ++c)
                 CHECK(packed[c * 32] == (index * 32 + c < 95 ? index * 32 + c + 1 : 0));
-            CHECK(static_cast<uint16_t *>(lane.input_buf.ptr)[0] == 42);
+            auto *input = static_cast<uint16_t *>(lane.input_buf.ptr);
+            for (unsigned i = 0; i < 64; ++i)
+                CHECK(input[(i % 32 / 8 * 2 + i / 32) * 8 + i % 8] == i + 1);
             started |= 1u << index;
         }
         if (fault == Fault::submit && (!multi || submitted == 2)) {
@@ -167,6 +172,8 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
         return 0;
     }
     case _IOW('d', 0x42, rocket_prep): {
+        if (static_cast<rocket_prep *>(data)->handle == dev->lane(index).command_buf.handle)
+            ++command_preps;
         if (multi && (started & (1u << index))) {
             CHECK(started == 7 || fault == Fault::submit);
             auto &lane = dev->lane(index);
@@ -220,6 +227,7 @@ static void exercise(Fault mode) {
     CHECK(!setenv("FREERKNPU_ROCKET_CORES", "1", 1));
     created = released = submitted = syncs = 0;
     rocket_weight_handle = rocket_weight_finis = rocket_weight_preps = 0;
+    command_finis = command_preps = 0;
     open_eintr = mode == Fault::none ? 1 : 0;
     ioctl_eintr = mode == Fault::none ? 1 : 0;
     fault = mode;
@@ -262,15 +270,17 @@ static void exercise(Fault mode) {
         CHECK(cmd[111] == 0x00810000000d0008ULL);
         CHECK(syncs == (vendor && !fast_cache_enabled ? 6u : 0u));
         if (!vendor) {
-            // Prepared weights stay device-owned across rocket calls.
+            // Repeated shapes and addresses reuse the device-owned commands.
             CHECK(!freerknpu_matmul_prepared(dev, 113, a.data(), weight, c.data()));
             CHECK(submitted == 2 && rocket_weight_finis == 1 && rocket_weight_preps == 1);
+            CHECK(command_preps == 1 && command_finis == 1);
             // Unprepared weight_buf must PREP before reuse after a non-finite A error.
             a[0] = 0x7c00;
             CHECK(freerknpu_matmul(dev, 113, 32, 64, a.data(), w.data(), c.data()) == -ERANGE);
             a[0] = 0;
             CHECK(!freerknpu_matmul(dev, 113, 32, 64, a.data(), w.data(), c.data()));
             CHECK(submitted == 3);
+            CHECK(command_preps == 2 && command_finis == 2);
         }
     } else {
         CHECK(rc == (mode == Fault::submit ? -ERANGE : -ETIMEDOUT));
@@ -315,13 +325,21 @@ static void exercise_multi(bool prepared, Fault mode) {
     created = released = submitted = started = waited = 0;
     CHECK(!freerknpu_open(&dev, "rocket"));
     CHECK(dev->lanes(32) == 1 && dev->lanes(33) == 2 && dev->lanes(64) == 2 && dev->lanes(65) == 3);
-    std::vector<uint16_t> a(2 * 32, 42), w(95 * 32);
+    std::vector<uint16_t> a(2 * 32), w(95 * 32);
+    for (unsigned i = 0; i < a.size(); ++i)
+        a[i] = i + 1;
     for (unsigned c = 0; c < 95; ++c)
         w[c * 32] = c + 1;
     std::vector<float> dst(2 * 95 + 1, -1);
     freerknpu_weight *weight = nullptr;
     if (prepared)
         CHECK(!freerknpu_weight_prepare(dev, 95, 32, w.data(), &weight));
+    if (mode == Fault::none) {
+        a.back() = 0x7c00;
+        CHECK(freerknpu_matmul(dev, 2, 95, 32, a.data(), w.data(), dst.data()) == -ERANGE);
+        CHECK(!submitted);
+        a.back() = 64;
+    }
     int rc = prepared ? freerknpu_matmul_prepared(dev, 2, a.data(), weight, dst.data())
                       : freerknpu_matmul(dev, 2, 95, 32, a.data(), w.data(), dst.data());
     if (mode == Fault::none) {
@@ -385,18 +403,18 @@ int main() {
     CHECK(!freerknpu_supports_matmul(1, 32, UINT32_MAX));
     CHECK(freerknpu_supports_matmul(max_m, max_strip_n + 1, max_k));
     CHECK(strip_count(UINT32_MAX) == UINT32_MAX / max_strip_n + 1);
+    CHECK(plan_rows(512, 576).tiles == 3);
+    CHECK(plan_rows(512, 1536).tiles == 7);
     for (uint32_t kp = 32; kp <= max_slice_k; kp += 32) {
         for (uint32_t m = 1; m <= 512; ++m) {
             CHECK(freerknpu_supports_matmul(m, 33, kp - 1));
-            for (bool rocket : {false, true}) {
-                const auto p = plan_rows(m, kp, rocket);
-                CHECK(p.rows <= m && p.tile && p.tiles <= max_rocket_tasks);
-                for (uint32_t r = 0; r < p.rows; r += p.tile) {
-                    const auto rows = min_u32(p.rows - r, p.tile);
-                    CHECK(rows * kp <= 131072 && rows <= 224);
-                    CHECK(rows * kp <= 65536 ? rows <= 112 : rows % 2 == 0);
-                    CHECK((rows * kp + 16383) / 16384 + (kp + 1023) / 1024 <= 12);
-                }
+            const auto p = plan_rows(m, kp);
+            CHECK(p.rows <= m && p.tile && p.tiles <= max_rocket_tasks);
+            for (uint32_t r = 0; r < p.rows; r += p.tile) {
+                const auto rows = min_u32(p.rows - r, p.tile);
+                CHECK(rows * kp <= 131072 && rows <= 224);
+                CHECK(rows * kp <= 65536 ? rows <= 112 : rows % 2 == 0);
+                CHECK((rows * kp + 16383) / 16384 + (kp + 1023) / 1024 <= 12);
             }
         }
     }
@@ -405,8 +423,18 @@ int main() {
     available = true;
     CHECK(!unsetenv("FREERKNPU_PROFILE"));
     CHECK(!freerknpu_open(&dev, "rocket"));
+    for (buffer *buf : {&dev->input_buf, &dev->output_buf}) {
+        CHECK(!dev->reserve(*buf, 262144));
+        const auto large = buf->handle;
+        CHECK(!dev->reserve(*buf, 65536));
+        const auto small = buf->handle;
+        CHECK(small != large && buf->size < 262144);
+        CHECK(!dev->reserve(*buf, 262144) && buf->handle == large);
+        CHECK(!dev->reserve(*buf, 65536) && buf->handle == small);
+    }
     CHECK(!setenv("FREERKNPU_PROFILE", "1", 1));
     check_close("");
+    CHECK(released == created);
     for (Fault mode : {Fault::submit, Fault::wait, Fault::none})
         exercise(mode);
     for (bool prepared : {false, true})
