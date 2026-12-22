@@ -22,10 +22,6 @@ on:
         description: Full llama.cpp commit SHA (defaults to the freerknpu-pr1 branch tip)
         type: string
         required: false
-      full_ppl:
-        description: Run 100 WikiText-2 chunks for release or upstream PR validation
-        type: boolean
-        default: false
       save_baseline:
         description: Replace both performance baselines (default branch only)
         type: boolean
@@ -169,8 +165,7 @@ jobs:
           test "$(cat .ci/llama-revision.log)" = "$LLAMA_COMMIT"
       - name: Compare CPU and FreeRKNPU perplexity
         run: |
-          bash scripts/ci_ppl.sh "${{ matrix.driver }}" "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf" \
-            "${{ inputs.full_ppl && '100' || '4' }}"
+          bash scripts/ci_ppl.sh "${{ matrix.driver }}" "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf" 100
       - name: Verify extended runtime with the same ggml adapter
         env:
           FREERKNPU_DRIVER: ${{ matrix.driver }}
