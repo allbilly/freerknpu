@@ -101,7 +101,7 @@ An isolated ggml build based on `8455b412187592e15cb8f66692451852cd37b9d9` raise
 
 ## Implementation checks
 
-Local working trees based on `be91d45487c7941a61db634d2558efe6870cdfcf` (runtime) and `8455b412187592e15cb8f66692451852cd37b9d9` (adapter). Release CTest passed API, C API, discovery, simulated runtime and vendor hardware in both configurations. Rocket hardware skipped. The extended offline suite also passed ASan/UBSan. Hardware tests check one-shot and prepared outputs, including M, K and N tails. The planner loop covers all padded K slices and M=1..512; tests sample larger logical shapes. Exhaustive N, all mixed tails, Rocket hardware and model scheduler validation remain open.
+[CI #74](https://github.com/allbilly/freerknpu/actions/runs/51018490412) passed default and extended hardware checks on `rknpu` and `rocket` with runtime `73e634f` and adapter `3688d7f62`. Hardware tests check one-shot and prepared outputs, including M, K and N tails. The planner loop covers all padded K slices and M=1..512; tests sample larger logical shapes. Exhaustive N, all mixed tails and extended model scheduler validation remain open.
 
 The existing `test-backend-ops` executable loaded the rebuilt adapter and passed 116/116 default and 131/131 extended vendor `MUL_MAT` tests. A separate SmolLM2-135M F16 smoke test completed pp128 and tg8 with both libraries using an existing `llama-bench` at `c33d34dae`. See `../freerknpu-llama/build-capacity/{ops-default,ops-wide,smoke-plan,smoke-wide}.log`. This smoke test did not trace individual model nodes.
 

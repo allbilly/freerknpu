@@ -83,7 +83,7 @@ Vendor `rknpu` passed 86/86 `MUL_MAT` cases and F16 inference.
 | Board | Kernel | Driver | Status |
 | --- | --- | --- | --- |
 | Orange Pi 5 (RK3588S) | `6.1.99-rockchip-rk3588` | vendor `rknpu` | API, matmul and llama.cpp passed |
-| Orange Pi 5 (RK3588S) | `6.18.67-current-rockchip64` | mainline `rocket` | API, matmul and llama.cpp passed on v0.1.0; v0.2.0 hardware verification pending |
+| Orange Pi 5 (RK3588S) | `6.18.67-current-rockchip64` | mainline `rocket` | API, matmul and llama.cpp passed in [CI #74](https://github.com/allbilly/freerknpu/actions/runs/51018490412) |
 
 ### Roofline
 
@@ -109,7 +109,9 @@ The [C API](include/freerknpu.h) computes `C = A W^T` synchronously.
 - Functions returning `int` return 0 or a negative errno.
 - Invalid shapes return `-EINVAL`, nonfinite inputs `-ERANGE`.
 
-The experimental CMake option `-DFREERKNPU_EXTENDED=ON` permits M up to 4096 and K up to 16384. It batches rows, uses N strips and K slices up to 8192, and adds the second K slice to the first in FP32. This can change rounding. Keep the default for production until both drivers pass the [capacity tests](docs/matmul-capacity.md).
+The experimental CMake option `-DFREERKNPU_EXTENDED=ON` permits M up to 4096 and K up to 16384. It batches rows, uses N strips and K slices up to 8192, and adds the second K slice to the first in FP32. This can change rounding. Both drivers passed the sampled [capacity tests](docs/matmul-capacity.md). Extended dimensions remain opt-in.
+
+See [Lessons from the RK3588 INT8 backend](docs/rknpu-branch-review.md) for the observed llama.cpp graph and proposed FP16 experiments.
 
 ```c
 #include <freerknpu.h>

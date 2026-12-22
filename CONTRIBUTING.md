@@ -29,6 +29,15 @@ sudo scripts/clock_pin.sh
 
 Include the board, kernel, driver, OpenMP setting and test results in your PR.
 For performance changes, compare against the existing baseline.
+The gate compares the minimum of three runs with the baseline plus 10%.
+Each over-limit shape gets one more set of three runs in the same weight mode.
+The initial results and retry logs are retained. Clock, coverage, metadata and
+execution failures stop the check immediately. Baseline saves never retry.
+
+The board scripts share an advisory lock at `/run/lock/freerknpu-board`.
+For other local builds or benchmarks on the same board, run
+`source scripts/board_lock.sh` inside a subshell with the command.
+The lock is released when the subshell and its children exit.
 
 ## Test llama.cpp integration
 
@@ -73,14 +82,27 @@ pushed branch's workflows and scripts before approving. Both boards run full
 integration on the baseline and `--ops-only` on a distinct tip. That smoke
 test reuses the runtime install and has separate build and log paths.
 
-A push to llama.cpp alone does not trigger FreeRKNPU CI.
+A push to llama.cpp alone does not trigger FreeRKNPU CI. A daily hosted job
+builds the latest adapter against the default runtime branch, including a
+consumer of installed static ggml. It does not occupy either board.
+On approved hardware runs, the paired benchmark uses SmolLM2-135M-Instruct-F16
+for pp512 and tg128. A separate perplexity check runs the first four 512-token
+chunks of the checksum-verified WikiText-2 raw test split on CPU and FreeRKNPU.
+It requires `curl` and `unzip` and reports both finite estimates without imposing
+a quality threshold. For release or upstream PR validation, select `full_ppl`
+in the manual hardware workflow to run 100 chunks on both boards. After the
+paired build, reproduce that check locally with:
+
+```sh
+bash scripts/ci_ppl.sh rknpu /path/to/SmolLM2-135M-Instruct-F16.gguf 100
+```
 For manual hardware runs on the default branch, the maintainer can supply
 `llama_commit` or let the candidate resolve the branch tip before approval.
 
 After the backend merges upstream, set the `FREERKNPU_RELEASE_SHA` repository
 variable to the full commit of a compatible release containing the integration
-script. This enables the separate daily hosted build against `ggml-org/llama.cpp`
-master. Update the variable on release. Clear it to disable the job.
+script. This switches the daily hosted build to `ggml-org/llama.cpp`
+master. Update the variable on release. Clear it to resume fork checks.
 
 The maintainer merges only the commit that passed both boards. If you rebase
 your branch, tell the maintainer, because the approval covers the old SHA.

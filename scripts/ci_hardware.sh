@@ -10,6 +10,7 @@
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
+source scripts/board_lock.sh
 
 driver=auto
 save=0

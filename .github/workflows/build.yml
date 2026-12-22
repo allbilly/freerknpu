@@ -19,7 +19,7 @@ jobs:
       CC: ${{ matrix.compiler == 'g++' && 'gcc' || 'clang' }}
       CXX: ${{ matrix.compiler }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install build dependencies
@@ -44,7 +44,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install build dependencies
@@ -92,7 +92,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install build dependencies
@@ -103,6 +103,9 @@ jobs:
         run: |
           bash scripts/ci_llamacpp.sh --build-only
           test "$(cat .ci/llama-revision.log)" = "$LLAMA_COMMIT"
+      - name: Install static ggml and link a downstream consumer
+        if: matrix.revision == needs.adapters.outputs.rolling
+        run: bash scripts/ci_static_ggml.sh
 
   hardware:
     if: >-

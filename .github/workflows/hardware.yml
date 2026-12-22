@@ -22,6 +22,10 @@ on:
         description: Full llama.cpp commit SHA (defaults to the freerknpu-pr1 branch tip)
         type: string
         required: false
+      full_ppl:
+        description: Run 100 WikiText-2 chunks for release or upstream PR validation
+        type: boolean
+        default: false
       save_baseline:
         description: Replace both performance baselines (default branch only)
         type: boolean
@@ -100,7 +104,7 @@ jobs:
       cancel-in-progress: false
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TEST_SHA }}
           persist-credentials: false
@@ -124,6 +128,7 @@ jobs:
           fi
       - name: Extended capacity and split reductions
         run: |
+          source scripts/board_lock.sh
           cmake -S . -B .ci/extended -DCMAKE_BUILD_TYPE=Release -DFREERKNPU_EXTENDED=ON -DFREERKNPU_WERROR=ON
           cmake --build .ci/extended --target test-runtime test-matmul -j2
           .ci/extended/test-runtime
@@ -142,7 +147,7 @@ jobs:
             ${{ github.event_name == 'workflow_dispatch' && inputs.save_baseline && '--save-baseline' || '' }} 2>&1 | tee .ci/perf-step.log
       # Same key and path for both drivers, so rknpu and rocket reuse one file.
       - name: Cache F16 llama.cpp model
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/freerknpu/models
           key: smollm2-135m-instruct-f16-5157ca60744d21631818364854ac8e4452e1b8022d2ab4c8a2f9cda2344afb30
@@ -162,16 +167,22 @@ jobs:
           bash scripts/ci_llamacpp.sh --skip-build --paired --driver "${{ matrix.driver }}" \
             --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
           test "$(cat .ci/llama-revision.log)" = "$LLAMA_COMMIT"
+      - name: Compare CPU and FreeRKNPU perplexity
+        run: |
+          bash scripts/ci_ppl.sh "${{ matrix.driver }}" "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf" \
+            "${{ inputs.full_ppl && '100' || '4' }}"
       - name: Verify extended runtime with the same ggml adapter
         env:
           FREERKNPU_DRIVER: ${{ matrix.driver }}
         run: |
+          source scripts/board_lock.sh
           export LD_LIBRARY_PATH="$PWD/.ci/extended:$PWD/.ci/llama-build/bin"
           ops=.ci/llama-build/bin/test-backend-ops
           ldd "$ops" > .ci/llama-extended-libs.log
           grep -F "=> $PWD/.ci/extended/libfreerknpu.so" .ci/llama-extended-libs.log
           "$ops" test -b FreeRKNPU -o MUL_MAT > .ci/llama-extended.log 2>&1
           grep -E 'Backend FreeRKNPU:.*OK' .ci/llama-extended.log
+          grep -E 'MUL_MAT\(type_a=f16,type_b=f32,m=1,n=3072,k=8,.*OK' .ci/llama-extended.log
           test "$(grep -c 'MUL_MAT.*OK' .ci/llama-extended.log)" -gt "$(grep -c 'MUL_MAT.*OK' .ci/llama-test-backend-ops.log)"
       - name: Rolling adapter MUL_MAT smoke test
         if: env.ROLLING_COMMIT != env.LLAMA_COMMIT
@@ -194,7 +205,7 @@ jobs:
           } > .ci/diagnostics/system.txt 2>&1
       - name: Upload release artifacts
         if: always() && steps.revision.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hardware-${{ matrix.driver }}-release
           path: |
@@ -246,7 +257,7 @@ jobs:
           } > .ci/diagnostics/sanitize.txt 2>&1
       - name: Upload sanitizer artifacts
         if: always() && steps.revision.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hardware-${{ matrix.driver }}-sanitize
           path: |

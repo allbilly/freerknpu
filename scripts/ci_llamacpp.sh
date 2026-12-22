@@ -21,6 +21,7 @@
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
+source scripts/board_lock.sh
 
 llama_repo=https://github.com/allbilly/llama.cpp
 llama_branch=freerknpu-pr1
@@ -390,7 +391,7 @@ cmake -S "$llama_dir" -B "$dl_build" -DCMAKE_BUILD_TYPE=Release \
 targets=(ggml-freerknpu ggml-cpu test-backend-ops)
 model_bin=$llama_build/bin
 if [ "$paired" = 1 ]; then
-    targets+=(llama-cli llama-bench)
+    targets+=(llama-cli llama-bench llama-perplexity)
     model_bin=$dl_build/bin
 fi
 cmake --build "$dl_build" --target "${targets[@]}" -j "$jobs" \

@@ -84,7 +84,7 @@ static bool valid_shape(const shape &s) {
 
 static void usage(const char *prog) {
     std::fprintf(stderr, "usage: %s [--driver NAME] [--weight-mode prepared|unprepared|both]\n", prog);
-    std::fprintf(stderr, "       [--output PATH] [--repeats N]\n");
+    std::fprintf(stderr, "       [--output PATH] [--repeats N] [--m M --n N --k K]\n");
     std::fprintf(stderr, "       %s --sweep [--m LIST] [--n LIST] [--k LIST] [options]\n", prog);
 }
 
@@ -326,7 +326,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!sweep && shapes_set) {
+    if (!sweep && shapes_set && (m_vals.size() != 1 || n_vals.size() != 1 || k_vals.size() != 1)) {
         usage(argv[0]);
         return 2;
     }
@@ -341,18 +341,20 @@ int main(int argc, char **argv) {
     const bool do_prepared = mode != weight_mode::unprepared;
 
     std::vector<shape> sweep_shapes;
-    if (sweep) {
+    if (sweep || shapes_set) {
         for (uint32_t m : m_vals)
             for (uint32_t n : n_vals)
                 for (uint32_t k : k_vals) {
-                    shape s{m, n, k, "sweep"};
+                    shape s{m, n, k, sweep ? "sweep" : "single op"};
                     if (!valid_shape(s)) {
                         std::fprintf(stderr, "invalid shape M=%u N=%u K=%u\n", m, n, k);
                         return 2;
                     }
                     sweep_shapes.push_back(s);
                 }
-        std::fprintf(stderr, "sweep: %zu shapes, %d repeats\n", sweep_shapes.size(), repeats ? repeats : 3);
+        if (sweep)
+            std::fprintf(stderr, "sweep: %zu shapes, %d repeats\n", sweep_shapes.size(),
+                         repeats ? repeats : 3);
     }
 
     FILE *csv = nullptr;
@@ -385,8 +387,8 @@ int main(int argc, char **argv) {
     if (do_unprepared) {
         if (both && !sweep)
             std::printf("== unprepared ==\n");
-        const shape *shapes = sweep ? sweep_shapes.data() : unprepared_shapes;
-        const size_t count = sweep ? sweep_shapes.size() : std::size(unprepared_shapes);
+        const shape *shapes = sweep_shapes.empty() ? unprepared_shapes : sweep_shapes.data();
+        const size_t count = sweep_shapes.empty() ? std::size(unprepared_shapes) : sweep_shapes.size();
         rc = run_unprepared(dev, shapes, count, out);
         if (rc) {
             freerknpu_close(dev);
@@ -398,8 +400,8 @@ int main(int argc, char **argv) {
     if (do_prepared) {
         if (both && !sweep)
             std::printf("\n== prepared ==\n");
-        const shape *shapes = sweep ? sweep_shapes.data() : prepared_shapes;
-        const size_t count = sweep ? sweep_shapes.size() : std::size(prepared_shapes);
+        const shape *shapes = sweep_shapes.empty() ? prepared_shapes : sweep_shapes.data();
+        const size_t count = sweep_shapes.empty() ? std::size(prepared_shapes) : sweep_shapes.size();
         rc = run_prepared(dev, shapes, count, out);
         if (rc) {
             freerknpu_close(dev);

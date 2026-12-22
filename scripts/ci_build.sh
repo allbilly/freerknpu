@@ -12,6 +12,7 @@
 set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
+source scripts/board_lock.sh
 
 [ $# -eq 0 ] || { printf '[!] ci_build.sh takes no arguments\n' >&2; exit 2; }
 

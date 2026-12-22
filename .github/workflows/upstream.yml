@@ -1,4 +1,4 @@
-name: Upstream llama.cpp compatibility
+name: llama.cpp compatibility
 
 on:
   schedule:
@@ -9,6 +9,21 @@ permissions:
   contents: read
 
 jobs:
+  rolling:
+    if: github.repository == 'allbilly/freerknpu' && vars.FREERKNPU_RELEASE_SHA == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build current adapter with the default runtime branch
+        run: |
+          sudo apt-get update && sudo apt-get install -y libdrm-dev
+          bash scripts/ci_llamacpp.sh --build-only
+          echo "Runtime $(git rev-parse HEAD), adapter $(cat .ci/llama-revision.log)" >> "$GITHUB_STEP_SUMMARY"
+          bash scripts/ci_static_ggml.sh
+
   upstream:
     if: github.repository == 'allbilly/freerknpu' && vars.FREERKNPU_RELEASE_SHA != ''
     runs-on: ubuntu-24.04
@@ -18,11 +33,11 @@ jobs:
         env:
           RELEASE: ${{ vars.FREERKNPU_RELEASE_SHA }}
         run: '[[ $RELEASE =~ ^[0-9a-f]{40}$ ]]'
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ vars.FREERKNPU_RELEASE_SHA }}
           persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ggml-org/llama.cpp
           ref: master
