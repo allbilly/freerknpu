@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <initializer_list>
 #include <libdrm/drm.h>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <sys/file.h>
@@ -435,16 +436,27 @@ struct freerknpu_weight {
     freerknpu_weight *next;
 };
 
-struct freerknpu_device {
-    int fd;
-    bool use_rocket, lock_per_submit, exclusive = false, failed = false, submit_failed = false;
+struct submit_context {
+    int fd = -1;
+    bool use_rocket = false, submit_failed = false;
     bool profile = false;
-    unsigned long long matmuls = 0, submissions = 0;
-    std::mutex lock{};
+    unsigned long long submissions = 0;
     buffer input_buf{}, weight_buf{}, output_buf{}, command_buf{}, task_buf{};
     uint32_t cached_key[6] = {};
     vendor_submit cached_submit{};
-    freerknpu_weight *weights = nullptr;
+
+    void shutdown() {
+        if (fd < 0)
+            return;
+        for (buffer *buf : {&task_buf, &command_buf, &output_buf, &weight_buf, &input_buf})
+            release(*buf);
+        close(fd);
+        fd = -1;
+    }
+
+    ~submit_context() {
+        shutdown();
+    }
 
     // A failed submit can leave the kernel owning the GEM objects.
     // Unmap the CPU view and drop the handle without closing it; the fd
@@ -630,12 +642,6 @@ struct freerknpu_device {
         return 0;
     }
 
-    void release_weight(freerknpu_weight *weight) {
-        for (buffer &strip : weight->strips)
-            release(strip);
-        delete weight;
-    }
-
     int pack_input(uint32_t m, uint32_t k, uint32_t kp, uint32_t tile, uint32_t stride, const uint16_t *src) {
         if (int rc = reserve(input_buf, m * kp * 2))
             return rc;
@@ -669,12 +675,11 @@ struct freerknpu_device {
         return sync(input_buf, true);
     }
 
-    int run_strip(uint32_t m, uint32_t n, uint32_t kp, uint32_t dst_stride, uint32_t n0, uint32_t tile,
-                  uint32_t tiles, const buffer &weight, float *dst, bool accumulate) {
+    int submit_strip(uint32_t m, uint32_t n, uint32_t kp, uint32_t tile, uint32_t tiles,
+                     const buffer &weight) {
         uint32_t np = align_up(n);
         uint32_t cores = (use_rocket || np < two_core_min_n) ? 1 : (np < three_core_min_n ? 2 : 3);
         uint32_t total = cores * tiles;
-        uint32_t strips = np / 16;
         if (int rc = reserve(output_buf, m * np * 4))
             return rc;
         if (int rc = reserve(command_buf, total * command_bytes))
@@ -684,7 +689,6 @@ struct freerknpu_device {
                 return rc;
         }
 
-        auto *out = static_cast<float *>(output_buf.ptr);
         if (int rc = sync(output_buf, true))
             return rc;
 
@@ -768,15 +772,6 @@ struct freerknpu_device {
             }
             if (profile)
                 ++submissions;
-            // Prepared weights and input_buf stay device-owned across strips;
-            // output and command buffers prep back to CPU ownership per strip.
-            for (buffer *buf : {&output_buf, &command_buf}) {
-                if (int rc = sync(*buf, false)) {
-                    // The job was submitted, so the kernel may still own the BOs.
-                    submit_failed = true;
-                    return rc;
-                }
-            }
         } else {
             vendor_submit submit = cached_submit;
             if (int rc = drm_ioctl(fd, _IOWR('d', 0x41, vendor_submit), &submit)) {
@@ -792,6 +787,21 @@ struct freerknpu_device {
                     return rc;
                 }
         }
+        return 0;
+    }
+
+    int finish_strip(uint32_t m, uint32_t n, uint32_t dst_stride, uint32_t n0, uint32_t tile, uint32_t tiles,
+                     float *dst, bool accumulate) {
+        if (use_rocket) {
+            for (buffer *buf : {&output_buf, &command_buf}) {
+                if (int rc = sync(*buf, false)) {
+                    submit_failed = true;
+                    return rc;
+                }
+            }
+        }
+        const uint32_t np = align_up(n), strips = np / 16;
+        auto *out = static_cast<float *>(output_buf.ptr);
         if (m == 1) {
             if (accumulate) {
                 for (uint32_t j = 0; j < n; ++j)
@@ -826,6 +836,30 @@ struct freerknpu_device {
     }
 };
 
+struct freerknpu_device : submit_context {
+    std::mutex lock{};
+    bool lock_per_submit = false, exclusive = false, failed = false;
+    unsigned long long matmuls = 0;
+    freerknpu_weight *weights = nullptr;
+    // Each Rocket open has its own DRM scheduler entity and IOMMU address space.
+    std::unique_ptr<submit_context[]> extra;
+
+    submit_context &lane(uint32_t i) {
+        return i ? extra[i - 1] : static_cast<submit_context &>(*this);
+    }
+
+    uint32_t lanes(uint32_t n) const {
+        return extra ? min_u32(3, 1 + (n - 1) / cna_weight_bank) : 1;
+    }
+
+    void release_weight(freerknpu_weight *weight) {
+        const uint32_t count = lanes(weight->n);
+        for (size_t i = 0; i < weight->strips.size(); ++i)
+            lane(i % count).release(weight->strips[i]);
+        delete weight;
+    }
+};
+
 struct shared_submit_guard {
     bool active = false;
 
@@ -854,23 +888,58 @@ static uint32_t strip_count(uint32_t n) {
     return 1 + (n - 1) / max_strip_n;
 }
 
+struct column_range {
+    uint32_t start, width;
+};
+
+static column_range split_columns(uint32_t n, uint32_t i, uint32_t lanes) {
+    const uint32_t banks = align_up(n) / cna_weight_bank;
+    const uint32_t start = banks * i / lanes * cna_weight_bank;
+    const uint32_t end = banks * (i + 1) / lanes * cna_weight_bank;
+    return {start, min_u32(n, end) - start};
+}
+
 static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32_t k, uint32_t k0,
                      const uint16_t *a, const uint16_t *w, const freerknpu_weight *packed, float *c) {
     const uint32_t width = min_u32(max_slice_k, k - k0);
     const uint32_t kp = align_up(width);
-    if (int rc = device->pack_input(plan.rows, width, kp, plan.tile, k, a + k0))
-        return rc;
+    const uint32_t stride = device->lanes(n);
+    for (uint32_t i = 0; i < stride; ++i)
+        if (int rc = device->lane(i).pack_input(plan.rows, width, kp, plan.tile, k, a + k0))
+            return rc;
     const uint32_t count = strip_count(n);
     for (uint32_t s = 0; s < count; ++s) {
         const uint32_t n0 = s * max_strip_n;
         const uint32_t chunk = min_u32(max_strip_n, n - n0);
-        if (w) {
-            if (int rc = device->pack_weights(device->weight_buf, chunk, width, k, w + size_t(n0) * k + k0))
-                return rc;
+        const uint32_t lanes = device->lanes(chunk);
+        const uint32_t base = (k0 / max_slice_k * count + s) * stride;
+        column_range columns[3];
+        for (uint32_t i = 0; i < lanes; ++i) {
+            auto &ctx = device->lane(i);
+            columns[i] = split_columns(chunk, i, lanes);
+            if (w) {
+                const auto *src = w + size_t(n0 + columns[i].start) * k + k0;
+                if (int rc = ctx.pack_weights(ctx.weight_buf, columns[i].width, width, k, src))
+                    return rc;
+            }
         }
-        const auto &weight = packed ? packed->strips[k0 / max_slice_k * count + s] : device->weight_buf;
-        if (int rc =
-                device->run_strip(plan.rows, chunk, kp, n, n0, plan.tile, plan.tiles, weight, c, k0 != 0))
+        uint32_t queued = 0;
+        int rc = 0;
+        for (; queued < lanes; ++queued) {
+            auto &ctx = device->lane(queued);
+            const auto &weight = packed ? packed->strips[base + queued] : ctx.weight_buf;
+            rc = ctx.submit_strip(plan.rows, columns[queued].width, kp, plan.tile, plan.tiles, weight);
+            if (rc)
+                break;
+        }
+        // Drain earlier jobs even when a later submission or wait fails.
+        for (uint32_t i = 0; i < queued; ++i) {
+            int result = device->lane(i).finish_strip(plan.rows, columns[i].width, n, n0 + columns[i].start,
+                                                      plan.tile, plan.tiles, c, k0 != 0);
+            if (!rc)
+                rc = result;
+        }
+        if (rc)
             return rc;
     }
     return 0;
@@ -907,11 +976,14 @@ static int multiply(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k
                 row += plan.rows;
             }
         }
-        if (device->use_rocket && !device->submit_failed && device->input_buf.device_owned) {
-            int sync_rc = device->sync(device->input_buf, false);
+        for (uint32_t i = 0; i < device->lanes(n); ++i) {
+            auto &ctx = device->lane(i);
+            if (!ctx.use_rocket || ctx.submit_failed || !ctx.input_buf.device_owned)
+                continue;
+            int sync_rc = ctx.sync(ctx.input_buf, false);
             if (sync_rc) {
-                device->submit_failed = true;
-                if (!rc)
+                ctx.submit_failed = true;
+                if (rc >= 0)
                     rc = sync_rc;
             }
         }
@@ -1072,6 +1144,28 @@ int freerknpu_open(freerknpu_device **out, const char *drv) {
     device->exclusive = exclusive;
     const char *profile = getenv("FREERKNPU_PROFILE");
     device->profile = profile && !strcmp(profile, "1");
+    const char *cores = getenv("FREERKNPU_ROCKET_CORES");
+    if (use_rocket && (!cores || strcmp(cores, "1"))) {
+        if (cores && strcmp(cores, "3")) {
+            delete device;
+            return -EINVAL;
+        }
+        device->extra.reset(new (std::nothrow) submit_context[2]{});
+        if (!device->extra) {
+            delete device;
+            return -ENOMEM;
+        }
+        for (uint32_t i = 1; i < 3; ++i) {
+            auto &ctx = device->lane(i);
+            ctx.fd = open_node("rocket", ctx.use_rocket, exclusive);
+            if (ctx.fd < 0) {
+                int rc = ctx.fd;
+                delete device;
+                return rc;
+            }
+            ctx.profile = device->profile;
+        }
+    }
     *out = device;
     return 0;
 }
@@ -1086,11 +1180,15 @@ void freerknpu_close(freerknpu_device *device) {
         device->weights = weight->next;
         device->release_weight(weight);
     }
-    for (buffer *buf : {&device->task_buf, &device->command_buf, &device->output_buf, &device->weight_buf,
-                        &device->input_buf}) {
-        device->release(*buf);
+    if (device->extra) {
+        if (device->profile)
+            fprintf(stderr, "FreeRKNPU: rocket_context_submissions=%llu,%llu,%llu\n", device->submissions,
+                    device->lane(1).submissions, device->lane(2).submissions);
+        device->submissions += device->lane(1).submissions + device->lane(2).submissions;
+        device->lane(1).shutdown();
+        device->lane(2).shutdown();
     }
-    close(device->fd);
+    device->shutdown();
     if (device->exclusive) {
         try {
             std::lock_guard<std::mutex> guard(vendor_session_lock);
@@ -1127,7 +1225,8 @@ int freerknpu_weight_prepare(freerknpu_device *device, uint32_t n, uint32_t k, c
         if (device->failed)
             return -EIO;
         uint32_t num_strips = strip_count(n) * (1 + (k - 1) / max_slice_k);
-        std::vector<buffer> strips(num_strips);
+        const uint32_t stride = device->lanes(n);
+        std::vector<buffer> strips(num_strips * stride);
         auto *weight = new (std::nothrow) freerknpu_weight{device, std::move(strips), n, k, device->weights};
         if (!weight)
             return -ENOMEM;
@@ -1136,10 +1235,16 @@ int freerknpu_weight_prepare(freerknpu_device *device, uint32_t n, uint32_t k, c
             const uint32_t k0 = s / strip_count(n) * max_slice_k;
             const uint32_t chunk = min_u32(max_strip_n, n - n0);
             const uint32_t width = min_u32(max_slice_k, k - k0);
-            if (int rc = device->pack_weights(weight->strips[s], chunk, width, k, w + size_t(n0) * k + k0)) {
-                device->failed = rc < 0;
-                device->release_weight(weight);
-                return rc == nonfinite_input ? -ERANGE : rc;
+            const uint32_t lanes = device->lanes(chunk);
+            for (uint32_t i = 0; i < lanes; ++i) {
+                const auto part = split_columns(chunk, i, lanes);
+                const auto *src = w + size_t(n0 + part.start) * k + k0;
+                if (int rc = device->lane(i).pack_weights(weight->strips[s * stride + i], part.width, width,
+                                                          k, src)) {
+                    device->failed = rc < 0;
+                    device->release_weight(weight);
+                    return rc == nonfinite_input ? -ERANGE : rc;
+                }
             }
         }
         *out = device->weights = weight;

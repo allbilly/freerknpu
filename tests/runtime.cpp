@@ -18,6 +18,9 @@ static unsigned open_eintr, ioctl_eintr;
 static unsigned rocket_weight_handle, rocket_weight_finis, rocket_weight_preps;
 enum class Fault { none, submit, wait };
 static Fault fault;
+static bool multi;
+static unsigned started, waited;
+static int owner[32];
 
 extern "C" FILE *__wrap_fopen(const char *path, const char *) {
     CHECK(!strcmp(path, "/proc/device-tree/compatible"));
@@ -47,7 +50,7 @@ extern "C" int __wrap_open(const char *path, int, ...) {
             return -1;
         }
         FILE *f = tmpfile();
-        CHECK(f && !ftruncate(fileno(f), 9 << 20));
+        CHECK(f && !ftruncate(fileno(f), 32 << 20));
         int fd = dup(fileno(f));
         fclose(f);
         CHECK(fd >= 0);
@@ -76,7 +79,12 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
         strcpy(static_cast<drm_version *>(data)->name, vendor ? "rknpu" : "rocket");
         return 0;
     }
-    CHECK(dev && dev->fd == fd);
+    CHECK(dev);
+    unsigned index = 0;
+    if (multi)
+        while (index < 3 && dev->lane(index).fd != fd)
+            ++index;
+    CHECK(index < 3 && dev->lane(index).fd == fd);
     switch (request) {
     case _IOWR('d', 0x42, mem_create): {
         auto &bo = *static_cast<mem_create *>(data);
@@ -102,6 +110,8 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
         CHECK(bo.size <= (1 << 20));
         bo.offset = bo.dma_address = ++created << 20;
         bo.handle = created;
+        CHECK(created < 32);
+        owner[created] = fd;
         return 0;
     }
     case _IOW('d', 0x43, rocket_fini):
@@ -115,7 +125,25 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
     case _IOWR('d', 0x41, vendor_submit):
     case _IOW('d', 0x41, rocket_submit): {
         ++submitted;
-        if (fault == Fault::submit) {
+        if (multi) {
+            auto &lane = dev->lane(index);
+            auto *submit = static_cast<rocket_submit *>(data);
+            CHECK(submit->job_count == 1 && !(started & (1u << index)));
+            auto *job = reinterpret_cast<rocket_job *>(submit->jobs);
+            CHECK(job->in_bo_handle_count == 3 && job->out_bo_handle_count == 1);
+            auto *in = reinterpret_cast<uint32_t *>(job->in_bo_handles);
+            CHECK(in[0] == lane.command_buf.handle && in[1] == lane.input_buf.handle);
+            CHECK(*reinterpret_cast<uint32_t *>(job->out_bo_handles) == lane.output_buf.handle);
+            for (unsigned h : {in[0], in[1], in[2], lane.output_buf.handle})
+                CHECK(h && h <= created && owner[h] == fd);
+            uint16_t packed[32 * 32];
+            CHECK(pread(fd, packed, sizeof(packed), off_t(in[2]) << 20) == sizeof(packed));
+            for (unsigned c = 0; c < 32; ++c)
+                CHECK(packed[c * 32] == (index * 32 + c < 95 ? index * 32 + c + 1 : 0));
+            CHECK(static_cast<uint16_t *>(lane.input_buf.ptr)[0] == 42);
+            started |= 1u << index;
+        }
+        if (fault == Fault::submit && (!multi || submitted == 2)) {
             // Driver ERANGE must not be mistaken for a rejected input.
             errno = ERANGE;
             return -1;
@@ -139,13 +167,29 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
         return 0;
     }
     case _IOW('d', 0x42, rocket_prep): {
+        if (multi && (started & (1u << index))) {
+            CHECK(started == 7 || fault == Fault::submit);
+            auto &lane = dev->lane(index);
+            if (static_cast<rocket_prep *>(data)->handle == lane.output_buf.handle) {
+                CHECK(!(waited & (1u << index)));
+                waited |= 1u << index;
+                if (fault == Fault::wait && index == 1) {
+                    errno = ETIMEDOUT;
+                    return -1;
+                }
+                auto *out = static_cast<float *>(lane.output_buf.ptr);
+                for (unsigned r = 0; r < 2; ++r)
+                    for (unsigned c = 0; c < 32; ++c)
+                        out[(c / 4 * 2 + r) * 4 + c % 4] = 100 * r + index * 32 + c + 1;
+            }
+        }
         if (static_cast<rocket_prep *>(data)->handle == rocket_weight_handle)
             ++rocket_weight_preps;
         timespec now{};
         CHECK(!clock_gettime(CLOCK_MONOTONIC, &now));
         int64_t left = static_cast<rocket_prep *>(data)->timeout_ns - now.tv_sec * 1000000000LL - now.tv_nsec;
         CHECK(left > 5000000000LL && left <= 6000000000LL);
-        if (submitted && fault == Fault::wait) {
+        if (!multi && submitted && fault == Fault::wait) {
             errno = ETIMEDOUT;
             return -1;
         }
@@ -173,6 +217,7 @@ static void check_close(const char *expected) {
 }
 
 static void exercise(Fault mode) {
+    CHECK(!setenv("FREERKNPU_ROCKET_CORES", "1", 1));
     created = released = submitted = syncs = 0;
     rocket_weight_handle = rocket_weight_finis = rocket_weight_preps = 0;
     open_eintr = mode == Fault::none ? 1 : 0;
@@ -261,6 +306,51 @@ static void exercise(Fault mode) {
     CHECK(created == expected_created && released == (mode == Fault::none ? created : 0));
 }
 
+static void exercise_multi(bool prepared, Fault mode) {
+    CHECK(!unsetenv("FREERKNPU_ROCKET_CORES"));
+    CHECK(!setenv("FREERKNPU_PROFILE", "1", 1));
+    multi = true;
+    check_113 = false;
+    fault = mode;
+    created = released = submitted = started = waited = 0;
+    CHECK(!freerknpu_open(&dev, "rocket"));
+    CHECK(dev->lanes(32) == 1 && dev->lanes(33) == 2 && dev->lanes(64) == 2 && dev->lanes(65) == 3);
+    std::vector<uint16_t> a(2 * 32, 42), w(95 * 32);
+    for (unsigned c = 0; c < 95; ++c)
+        w[c * 32] = c + 1;
+    std::vector<float> dst(2 * 95 + 1, -1);
+    freerknpu_weight *weight = nullptr;
+    if (prepared)
+        CHECK(!freerknpu_weight_prepare(dev, 95, 32, w.data(), &weight));
+    int rc = prepared ? freerknpu_matmul_prepared(dev, 2, a.data(), weight, dst.data())
+                      : freerknpu_matmul(dev, 2, 95, 32, a.data(), w.data(), dst.data());
+    if (mode == Fault::none) {
+        CHECK(!rc && submitted == 3 && waited == 7);
+        for (unsigned i = 0; i < 190; ++i)
+            CHECK(dst[i] == 100 * (i / 95) + i % 95 + 1);
+        CHECK(dst.back() == -1);
+    } else {
+        CHECK(rc == (mode == Fault::submit ? -ERANGE : -ETIMEDOUT));
+        CHECK(freerknpu_matmul(dev, 2, 95, 32, a.data(), w.data(), dst.data()) == -EIO);
+        CHECK(submitted == (mode == Fault::submit ? 2u : 3u));
+        CHECK(waited == (mode == Fault::submit ? 1u : 7u));
+    }
+    if (weight)
+        freerknpu_weight_free(dev, weight);
+    if (mode == Fault::none) {
+        check_close("FreeRKNPU: rocket_context_submissions=1,1,1\n"
+                    "FreeRKNPU: driver=rocket matmuls=1 submissions=3\n");
+        CHECK(released == created);
+    } else if (mode == Fault::submit) {
+        check_close("FreeRKNPU: rocket_context_submissions=1,0,0\n"
+                    "FreeRKNPU: driver=rocket matmuls=0 submissions=1\n");
+    } else {
+        check_close("FreeRKNPU: rocket_context_submissions=1,1,1\n"
+                    "FreeRKNPU: driver=rocket matmuls=0 submissions=3\n");
+    }
+    multi = false;
+}
+
 int main() {
     CHECK(!unsetenv("FREERKNPU_FORCE_MATMUL"));
     CHECK(!setenv("FREERKNPU_DRIVER", "rocket", 1));
@@ -319,6 +409,9 @@ int main() {
     check_close("");
     for (Fault mode : {Fault::submit, Fault::wait, Fault::none})
         exercise(mode);
+    for (bool prepared : {false, true})
+        for (Fault mode : {Fault::none, Fault::submit, Fault::wait})
+            exercise_multi(prepared, mode);
     vendor = true;
     exercise(Fault::submit);
     if (!fast_cache_enabled)

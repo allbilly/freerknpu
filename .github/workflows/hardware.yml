@@ -90,6 +90,7 @@ jobs:
     env:
       LLAMA_COMMIT: ${{ needs.candidate.outputs.llama_commit }}
       BASELINE_COMMIT: ${{ needs.candidate.outputs.baseline_commit }}
+      FREERKNPU_ROCKET_CORES: '3'
     strategy:
       fail-fast: false
       matrix:

@@ -175,6 +175,12 @@ cool_board() {
     die "board still at $peak mC, expected <= $limit mC"
 }
 
+log_rocket_irqs() {
+    [ "$driver" = rocket ] || return 0
+    printf 'Rocket IRQs %s sample:\n' "$1" >> "$log"
+    grep -Ei 'fda[bcd]0000\.npu' /proc/interrupts >> "$log" 2>/dev/null || echo 'unavailable' >> "$log"
+}
+
 bench_sample() {
     local backend=$1 p=$2 n=$3 bin=$dl_build/bin layers=99 device=FreeRKNPU
     local limit output field value avg strict=1 force=${4:-0} expected=${5:-npu}
@@ -198,9 +204,11 @@ bench_sample() {
                 : > .ci/llama-cpu-limited
             fi
         fi
+        log_rocket_irqs before
         output=$(FREERKNPU_PROFILE=1 FREERKNPU_FORCE_MATMUL="$force" FREERKNPU_DRIVER="$driver" \
             LD_LIBRARY_PATH="$prefix/lib:$dl_build/bin" "${cmd[@]}" 2>"$stderr") \
             || { tail -20 "$stderr" >&2; die "$backend llama-bench failed"; }
+        log_rocket_irqs after
         cat "$stderr" >> "$log"
         if [ "$backend" = FreeRKNPU ]; then
             check_profile "$stderr" "$driver" "$expected" || die "expected $expected execution; see $stderr"
@@ -264,6 +272,9 @@ paired_bench() {
     rm -f .ci/llama-cpu-limited
     git rev-parse HEAD > "$log" || exit 1
     printf '%s %s\n' "$llama_commit" "$driver" >> "$log"
+    if [ "$driver" = rocket ]; then
+        printf 'FREERKNPU_ROCKET_CORES=%s\n' "${FREERKNPU_ROCKET_CORES:-3}" >> "$log"
+    fi
     grep -Fx 'GGML_BACKEND_DL:BOOL=ON' "$dl_build/CMakeCache.txt" >> "$log" || die "expected dynamic build"
     grep -Fx 'GGML_FREERKNPU:BOOL=ON' "$dl_build/CMakeCache.txt" >> "$log" || die "missing FreeRKNPU"
     sha256sum "$model" >> "$log" || exit 1
