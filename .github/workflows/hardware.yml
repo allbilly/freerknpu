@@ -187,7 +187,12 @@ jobs:
           test "$(cat .ci/llama-baseline-revision.log)" = "$BASELINE_COMMIT"
       - name: Require performance gate
         if: always() && steps.perf.outcome == 'failure'
-        run: exit 1
+        run: |
+          echo "::error::Performance gate failed on ${{ matrix.driver }}. See the Performance gate step for details."
+          if [ -f .ci/perf-step.log ]; then
+            tail -20 .ci/perf-step.log
+          fi
+          exit 1
       - name: Collect diagnostics
         if: always() && steps.revision.outcome == 'success'
         run: |
