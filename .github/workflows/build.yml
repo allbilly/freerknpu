@@ -75,6 +75,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libdrm-dev
       - name: scripts/ci_llamacpp.sh --build-only
         id: adapter
+        env:
+          LLAMA_COMMIT: ed7c501e80debd67c10a1f0dbac7b60f40579e3b
         run: |
           bash scripts/ci_llamacpp.sh --build-only
           sha=$(cat .ci/llama-revision.log)
