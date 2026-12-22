@@ -44,7 +44,7 @@ configure_package_config_file(cmake/freerknpuConfig.cmake.in freerknpuConfig.cma
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/freerknpuConfigVersion.cmake
     VERSION ${PROJECT_VERSION}
-    COMPATIBILITY ExactVersion)
+    COMPATIBILITY SameMinorVersion)
 install(TARGETS freerknpu EXPORT freerknpuTargets)
 install(EXPORT freerknpuTargets NAMESPACE freerknpu:: DESTINATION ${pkg})
 install(FILES

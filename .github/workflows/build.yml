@@ -62,11 +62,35 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: bash scripts/ci_build.sh
 
+  adapters:
+    runs-on: ubuntu-24.04
+    outputs:
+      baseline: ${{ steps.resolve.outputs.baseline }}
+      rolling: ${{ steps.resolve.outputs.rolling }}
+      revisions: ${{ steps.resolve.outputs.revisions }}
+    steps:
+      - name: Resolve adapter revisions once
+        id: resolve
+        env:
+          BASELINE: 3688d7f62ea1a9aaa145dc78fa22491c15787018
+        run: |
+          ref=$(git ls-remote --exit-code https://github.com/allbilly/llama.cpp refs/heads/freerknpu-pr1)
+          rolling=${ref%%$'\t'*}
+          [[ $BASELINE =~ ^[0-9a-f]{40}$ && $rolling =~ ^[0-9a-f]{40}$ ]]
+          echo "baseline=$BASELINE" >> "$GITHUB_OUTPUT"
+          echo "rolling=$rolling" >> "$GITHUB_OUTPUT"
+          revisions=$(printf '%s\n' "$BASELINE" "$rolling" | sort -u | jq -Rc . | jq -sc .)
+          echo "revisions=$revisions" >> "$GITHUB_OUTPUT"
+          echo "Adapter baseline: $BASELINE; freerknpu-pr1: $rolling" >> "$GITHUB_STEP_SUMMARY"
+
   llama:
+    needs: adapters
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: ${{ fromJSON(needs.adapters.outputs.revisions) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    outputs:
-      llama_commit: ${{ steps.adapter.outputs.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -74,24 +98,22 @@ jobs:
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y libdrm-dev
       - name: scripts/ci_llamacpp.sh --build-only
-        id: adapter
         env:
-          LLAMA_COMMIT: ed7c501e80debd67c10a1f0dbac7b60f40579e3b
+          LLAMA_COMMIT: ${{ matrix.revision }}
         run: |
           bash scripts/ci_llamacpp.sh --build-only
-          sha=$(cat .ci/llama-revision.log)
-          [[ $sha =~ ^[0-9a-f]{40}$ ]]
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          test "$(cat .ci/llama-revision.log)" = "$LLAMA_COMMIT"
 
   hardware:
     if: >-
       github.event_name == 'push' && github.repository == 'allbilly/freerknpu' &&
       github.ref_type == 'branch' && !github.event.deleted
-    needs: [build, sanitizers, llama]
+    needs: [build, sanitizers, adapters, llama]
     permissions:
       actions: read
       contents: read
       statuses: write
     uses: ./.github/workflows/hardware.yml
     with:
-      llama_commit: ${{ needs.llama.outputs.llama_commit }}
+      llama_commit: ${{ needs.adapters.outputs.baseline }}
+      rolling_commit: ${{ needs.adapters.outputs.rolling }}

@@ -2,16 +2,17 @@
 # Build the allbilly/llama.cpp fork against the current FreeRKNPU install
 # and run the downstream FreeRKNPU smoke tests.
 #
-# Usage: scripts/ci_llamacpp.sh [--driver rknpu|rocket] [--model PATH] [--llama-dir PATH] [--build-only] [--skip-build] [--cpu-only|--paired]
+# Usage: scripts/ci_llamacpp.sh [--driver rknpu|rocket] [--model PATH] [--llama-dir PATH] [--build-only|--ops-only] [--skip-build] [--cpu-only|--paired]
 #   --driver rknpu|rocket  driver for test-backend-ops and the model run
-#   --model PATH           F16 GGUF for the inference smoke (required unless --build-only)
+#   --model PATH           F16 GGUF for the inference smoke
 #   --llama-dir PATH       existing llama.cpp checkout at the selected commit
 #   --build-only           compile the fork and test-backend-ops; run no hardware test
+#   --ops-only             run just the rolling adapter's FreeRKNPU MUL_MAT tests
 #   --skip-build           use the existing FreeRKNPU install; skip its build and tests
 #   --cpu-only             build with GGML_FREERKNPU=OFF and run the CPU llama-bench
 #   --paired               run integration and compare CPU and FreeRKNPU plugins
 #
-# Set LLAMA_COMMIT to a full SHA to override the freerknpu branch tip.
+# Set LLAMA_COMMIT to a full SHA to override the freerknpu-pr1 branch tip.
 # The backend supports F16 weights only;
 # Q8_0 models do not offload to the NPU.
 #
@@ -22,7 +23,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
 llama_repo=https://github.com/allbilly/llama.cpp
-llama_branch=freerknpu
+llama_branch=freerknpu-pr1
 expected_mul_mat=86
 llama_build=$PWD/.ci/llama-build
 llama_build_cpu=$PWD/.ci/llama-build-cpu
@@ -32,6 +33,8 @@ driver=rknpu
 model=
 llama_dir=
 build_only=0
+ops_only=0
+log_base=.ci/llama
 skip_build=0
 cpu_only=0
 paired=0
@@ -46,6 +49,7 @@ while [ $# -gt 0 ]; do
         --model) model=${2:?}; shift 2 ;;
         --llama-dir) llama_dir=${2:?}; shift 2 ;;
         --build-only) build_only=1; shift ;;
+        --ops-only) ops_only=1; shift ;;
         --skip-build) skip_build=1; shift ;;
         --cpu-only) cpu_only=1; shift ;;
         --paired) paired=1; shift ;;
@@ -57,7 +61,11 @@ case $driver in
     rknpu|rocket) ;;
     *) die "driver must be rknpu or rocket" ;;
 esac
-if [ "$build_only" = 0 ]; then
+if [ "$ops_only" = 1 ]; then
+    (( build_only || paired || cpu_only )) && die "--ops-only requires a standalone adapter run"
+    llama_build=$PWD/.ci/llama-build-rolling
+    log_base=.ci/llama-rolling
+elif [ "$build_only" = 0 ]; then
     [ -n "$model" ] || die "pass --model PATH for an F16 GGUF, or --build-only"
     [ -f "$model" ] || die "missing model: $model"
 fi
@@ -83,7 +91,7 @@ else
     llama_commit=${ref%%$'\t'*}
 fi
 [[ $llama_commit =~ ^[0-9a-f]{40}$ ]] || die "expected a full llama.cpp commit SHA"
-printf '%s\n' "$llama_commit" > .ci/llama-revision.log || exit 1
+printf '%s\n' "$llama_commit" > "$log_base-revision.log" || exit 1
 note "llama.cpp revision: $llama_commit"
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}
 
@@ -115,7 +123,7 @@ if [ -n "$llama_dir" ]; then
     [ -e "$llama_dir/.git" ] || die "missing llama checkout: $llama_dir"
     llama_dir=$(cd "$llama_dir" && pwd) || die "cannot resolve $llama_dir"
 else
-    llama_dir=$PWD/.ci/llama.cpp
+    llama_dir=$PWD/$log_base.cpp
     if [ ! -d "$llama_dir/.git" ]; then
         mkdir -p "$llama_dir" || exit 1
         git -C "$llama_dir" init -q || exit 1
@@ -132,13 +140,15 @@ head=$(git -C "$llama_dir" rev-parse HEAD) || die "cannot read $llama_dir"
 changes=$(git -C "$llama_dir" status --porcelain --untracked-files=normal) || die "cannot check llama.cpp tree"
 [ -z "$changes" ] || die "dirty llama.cpp checkout: $llama_dir"
 
-if [ "$cpu_only" = 0 ]; then
-    runtime=$(sed -nE 's/^project\(freerknpu +VERSION +([0-9.]+).*/\1/p' CMakeLists.txt)
-    adapter=$(sed -nE 's/^find_package\(freerknpu +([0-9.]+) +EXACT .*/\1/p' \
-        "$llama_dir/ggml/src/ggml-freerknpu/CMakeLists.txt")
-    [ -n "$runtime" ] && [ "$runtime" = "$adapter" ] \
-        || die "freerknpu ${runtime:-unknown} does not match llama.cpp $llama_commit (requires ${adapter:-unknown} EXACT)"
-fi
+verify_runtime() {
+    local build=$1 binary=$2 log=$3 linked
+    grep -Fxq "freerknpu_DIR:PATH=$prefix/lib/cmake/freerknpu" "$build/CMakeCache.txt" \
+        || die "CMake did not select the current FreeRKNPU install"
+    LD_LIBRARY_PATH="$prefix/lib:$build/bin" ldd "$binary" > "$log" || die "cannot inspect $binary"
+    linked=$(awk '$1 ~ /^libfreerknpu\.so(\.|$)/ {print $3}' "$log")
+    [[ -n $linked && $linked -ef $prefix/lib/libfreerknpu.so ]] \
+        || die "$binary did not load $prefix/lib/libfreerknpu.so (see $log)"
+}
 
 json_value() { # key, json text
     local value
@@ -342,12 +352,13 @@ if [ -f "$llama_build/CMakeCache.txt" ] && \
 fi
 cmake -S "$llama_dir" -B "$llama_build" -DCMAKE_BUILD_TYPE=Release \
     -DGGML_FREERKNPU=ON -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF \
-    -DCMAKE_PREFIX_PATH="$prefix" > .ci/llama-configure.log 2>&1 \
-    || { tail -20 .ci/llama-configure.log; exit 1; }
+    -Dfreerknpu_DIR:PATH="$prefix/lib/cmake/freerknpu" > "$log_base-configure.log" 2>&1 \
+    || { tail -20 "$log_base-configure.log"; exit 1; }
 targets=(test-backend-ops)
-if [ "$paired" = 0 ]; then targets+=(llama-cli llama-bench); fi
-cmake --build "$llama_build" --target "${targets[@]}" -j "$jobs" > .ci/llama-build.log 2>&1 \
-    || { tail -20 .ci/llama-build.log; exit 1; }
+if [ "$paired" = 0 ] && [ "$ops_only" = 0 ]; then targets+=(llama-cli llama-bench); fi
+cmake --build "$llama_build" --target "${targets[@]}" -j "$jobs" > "$log_base-build.log" 2>&1 \
+    || { tail -20 "$log_base-build.log"; exit 1; }
+verify_runtime "$llama_build" "$llama_build/bin/test-backend-ops" "$log_base-libs.log"
 note "  [ok] built"
 
 if [ "$build_only" = 1 ]; then
@@ -356,7 +367,7 @@ if [ "$build_only" = 1 ]; then
 fi
 
 step "test-backend-ops"
-backend_log=.ci/llama-test-backend-ops.log
+backend_log=$log_base-test-backend-ops.log
 LD_LIBRARY_PATH="$prefix/lib:$llama_build/bin" FREERKNPU_DRIVER="$driver" \
     "$llama_build/bin/test-backend-ops" test -b FreeRKNPU -o MUL_MAT > "$backend_log" 2>&1
 rc=$?
@@ -367,12 +378,13 @@ if [ "$rc" != 0 ] || [ "$passes" -lt "$expected_mul_mat" ] \
     die "test-backend-ops failed (exit $rc, $passes MUL_MAT cases passed; expected at least $expected_mul_mat)"
 fi
 note "  [ok] FreeRKNPU MUL_MAT ($passes cases)"
+if [ "$ops_only" = 1 ]; then exit 0; fi
 
 step "dynamic backend loading"
 dl_build=$PWD/.ci/llama-build-dl
 cmake -S "$llama_dir" -B "$dl_build" -DCMAKE_BUILD_TYPE=Release \
     -DGGML_FREERKNPU=ON -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON \
-    -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF -DCMAKE_PREFIX_PATH="$prefix" \
+    -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF -Dfreerknpu_DIR:PATH="$prefix/lib/cmake/freerknpu" \
     > .ci/llama-dl-configure.log 2>&1 \
     || { tail -20 .ci/llama-dl-configure.log; exit 1; }
 targets=(ggml-freerknpu ggml-cpu test-backend-ops)
@@ -384,6 +396,7 @@ fi
 cmake --build "$dl_build" --target "${targets[@]}" -j "$jobs" \
     > .ci/llama-dl-build.log 2>&1 \
     || { tail -20 .ci/llama-dl-build.log; exit 1; }
+verify_runtime "$dl_build" "$dl_build/bin/libggml-freerknpu.so" .ci/llama-dl-libs.log
 dl_log=.ci/llama-dl-ops.log
 LD_LIBRARY_PATH="$prefix/lib:$dl_build/bin" FREERKNPU_DRIVER="$driver" \
     "$dl_build/bin/test-backend-ops" test -b FreeRKNPU -o MUL_MAT > "$dl_log" 2>&1 \

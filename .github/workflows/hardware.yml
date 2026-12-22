@@ -12,10 +12,14 @@ on:
         description: Exact llama.cpp commit tested by the hosted build
         type: string
         required: true
+      rolling_commit:
+        description: Exact adapter branch tip tested by the hosted build
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       llama_commit:
-        description: Full llama.cpp commit SHA (defaults to the freerknpu branch tip)
+        description: Full llama.cpp commit SHA (defaults to the freerknpu-pr1 branch tip)
         type: string
         required: false
       save_baseline:
@@ -36,6 +40,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       llama_commit: ${{ steps.adapter.outputs.sha }}
+      rolling_commit: ${{ steps.adapter.outputs.rolling }}
     permissions:
       actions: read
       contents: read
@@ -55,14 +60,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_SHA: ${{ inputs.llama_commit }}
+          ROLLING_SHA: ${{ inputs.rolling_commit }}
         run: |
           sha=$REQUESTED_SHA
           if [[ $GITHUB_EVENT_NAME == workflow_dispatch && -z $sha ]]; then
-            sha=$(gh api repos/allbilly/llama.cpp/commits/freerknpu --jq .sha)
+            sha=$(gh api repos/allbilly/llama.cpp/commits/freerknpu-pr1 --jq .sha)
           fi
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then ROLLING_SHA=$sha; fi
+          [[ $ROLLING_SHA =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid rolling SHA"; exit 1; }
           [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid llama.cpp SHA"; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "rolling=$ROLLING_SHA" >> "$GITHUB_OUTPUT"
           echo "Review [FreeRKNPU $TEST_SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$TEST_SHA) and [llama.cpp $sha]($GITHUB_SERVER_URL/allbilly/llama.cpp/commit/$sha) before approving both boards." >> "$GITHUB_STEP_SUMMARY"
+          if [[ $ROLLING_SHA != "$sha" ]]; then
+            echo "Also review [rolling adapter $ROLLING_SHA]($GITHUB_SERVER_URL/allbilly/llama.cpp/commit/$ROLLING_SHA) for both boards." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   approve:
     needs: candidate
@@ -77,6 +89,7 @@ jobs:
     needs: [candidate, approve]
     env:
       LLAMA_COMMIT: ${{ needs.candidate.outputs.llama_commit }}
+      ROLLING_COMMIT: ${{ needs.candidate.outputs.rolling_commit }}
     strategy:
       fail-fast: false
       matrix:
@@ -160,6 +173,11 @@ jobs:
           "$ops" test -b FreeRKNPU -o MUL_MAT > .ci/llama-extended.log 2>&1
           grep -E 'Backend FreeRKNPU:.*OK' .ci/llama-extended.log
           test "$(grep -c 'MUL_MAT.*OK' .ci/llama-extended.log)" -gt "$(grep -c 'MUL_MAT.*OK' .ci/llama-test-backend-ops.log)"
+      - name: Rolling adapter MUL_MAT smoke test
+        if: env.ROLLING_COMMIT != env.LLAMA_COMMIT
+        run: |
+          LLAMA_COMMIT="$ROLLING_COMMIT" bash scripts/ci_llamacpp.sh --skip-build --ops-only --driver "${{ matrix.driver }}"
+          test "$(cat .ci/llama-rolling-revision.log)" = "$ROLLING_COMMIT"
       - name: Require performance gate
         if: always() && steps.perf.outcome == 'failure'
         run: exit 1

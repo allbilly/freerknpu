@@ -32,14 +32,14 @@ For performance changes, compare against the existing baseline.
 
 ## Test llama.cpp integration
 
-Run `./scripts/ci_llamacpp.sh --build-only` to check the latest `freerknpu` branch of `allbilly/llama.cpp`
+Run `./scripts/ci_llamacpp.sh --build-only` to check the latest `freerknpu-pr1` branch of `allbilly/llama.cpp`
 without hardware. On a board, use an F16 model to test native and dynamic
 backend loading, matrix multiplication and inference:
 
 ```sh
-LLAMA_COMMIT=$(git -C ../freerknpu-llama rev-parse HEAD) \
+LLAMA_COMMIT=$(git -C ../llama.cpp rev-parse HEAD) \
   ./scripts/ci_llamacpp.sh --driver rknpu \
-  --llama-dir ../freerknpu-llama \
+  --llama-dir ../llama.cpp \
   --model ../models/SmolLM2-135M-Instruct-F16.gguf
 ```
 
@@ -49,8 +49,10 @@ For a CPU-only comparison, replace `--driver rknpu` with `--cpu-only`.
 
 If the adapter needs a change, test and publish it in
 [allbilly/llama.cpp](https://github.com/allbilly/llama.cpp) first.
-Match its exact `find_package` version to the runtime version. Keep README
-measurements tied to the revision that produced them.
+CMake accepts patch releases in the same minor series starting at the requested
+version. Keep the adapter's minimum at 0.3.0 while it uses only that API.
+Change `BASELINE` in `.github/workflows/build.yml` when deliberately adopting a
+new regression baseline. Keep README measurements tied to the tested revision.
 
 ## Open a pull request
 
@@ -64,15 +66,21 @@ Hosted CI runs on pushes and pull requests. Pushes to any branch in
 `allbilly/freerknpu`, including `main`, are eligible for hardware testing.
 Pull requests, fork pushes, tags and branch deletions do not request hardware.
 
-After the build, sanitizers and llama.cpp checks pass, the same Actions run
-requests one approval for both boards. The hosted build passes the tested
-llama.cpp SHA directly to the hardware jobs, even if the adapter branch
-advances. Review both commit links in the candidate summary and any changes
-to the pushed branch's workflows and scripts before approving.
+Hosted CI builds the current runtime against the baseline and the resolved
+`freerknpu-pr1` tip, once per distinct SHA. Both boards receive those SHAs.
+Review every commit link in the candidate summary and any changes to the
+pushed branch's workflows and scripts before approving. Both boards run full
+integration on the baseline and `--ops-only` on a distinct tip. That smoke
+test reuses the runtime install and has separate build and log paths.
 
 A push to llama.cpp alone does not trigger FreeRKNPU CI.
 For manual hardware runs on the default branch, the maintainer can supply
 `llama_commit` or let the candidate resolve the branch tip before approval.
+
+After the backend merges upstream, set the `FREERKNPU_RELEASE_SHA` repository
+variable to the full commit of a compatible release containing the integration
+script. This enables the separate daily hosted build against `ggml-org/llama.cpp`
+master. Update the variable on release. Clear it to disable the job.
 
 The maintainer merges only the commit that passed both boards. If you rebase
 your branch, tell the maintainer, because the approval covers the old SHA.
