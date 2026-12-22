@@ -991,6 +991,31 @@ static int open_node(const char *drv, bool &use_rocket, bool &exclusive) {
     return fd;
 }
 
+bool freerknpu_prefers_matmul(uint32_t m, uint32_t n, uint32_t k) {
+    if (!freerknpu_supports_matmul(m, n, k))
+        return false;
+    if (m != 1)
+        return true;
+    const char *force = getenv("FREERKNPU_FORCE_MATMUL");
+    if (force && !strcmp(force, "1"))
+        return true;
+    if (force && !strcmp(force, "cpu"))
+        return false;
+    const char *drv = getenv("FREERKNPU_DRIVER");
+    if (drv && strcmp(drv, "auto"))
+        return strcmp(drv, "rocket") != 0;
+
+    static const bool auto_rocket = [] {
+        bool rocket, exclusive;
+        int fd = open_node("auto", rocket, exclusive);
+        if (fd < 0)
+            return false;
+        close(fd);
+        return rocket;
+    }();
+    return !auto_rocket;
+}
+
 int freerknpu_probe(void) {
     bool rocket, exclusive;
     int fd = open_node(nullptr, rocket, exclusive);

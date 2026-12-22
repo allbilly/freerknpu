@@ -16,6 +16,10 @@ int freerknpu_probe(void);
 // Offline shape check for both drivers. Does not check available memory.
 bool freerknpu_supports_matmul(uint32_t m, uint32_t n, uint32_t k);
 
+// Scheduling hint for FREERKNPU_DRIVER. For supported single rows,
+// FREERKNPU_FORCE_MATMUL=cpu or 1 overrides the driver default (CPU or NPU).
+bool freerknpu_prefers_matmul(uint32_t m, uint32_t n, uint32_t k);
+
 // Functions returning int report 0 on success or a negative errno on failure.
 // Discard the entire output of either matmul on failure. Invalid arguments
 // (-EINVAL) and nonfinite inputs (-ERANGE) do not retire the device. Buffer,

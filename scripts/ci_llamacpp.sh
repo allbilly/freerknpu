@@ -176,7 +176,7 @@ cool_board() {
 
 bench_sample() {
     local backend=$1 p=$2 n=$3 bin=$dl_build/bin layers=99 device=FreeRKNPU
-    local limit output field value avg strict=1
+    local limit output field value avg strict=1 force=${4:-0}
     if [ "$backend" = CPU ]; then
         bin=$cpu_bin
         layers=0
@@ -185,7 +185,7 @@ bench_sample() {
     fi
     local -a cmd=(taskset -c 4-7 "$bin/llama-bench" -m "$model" -p "$p" -n "$n"
                   -r 1 -t 4 -fa 1 -o json -ngl "$layers" -dev "$device")
-    printf '%s\n' "${cmd[*]}" >> "$log"
+    printf 'FREERKNPU_DRIVER=%s FREERKNPU_FORCE_MATMUL=%s %s\n' "$driver" "$force" "${cmd[*]}" >> "$log"
     for limit in 63000 61000; do
         cool_board "$limit"
         if [ "$strict" = 1 ]; then
@@ -196,7 +196,7 @@ bench_sample() {
                 : > .ci/llama-cpu-limited
             fi
         fi
-        output=$(FREERKNPU_DRIVER="$driver" LD_LIBRARY_PATH="$prefix/lib:$dl_build/bin" "${cmd[@]}") \
+        output=$(FREERKNPU_FORCE_MATMUL="$force" FREERKNPU_DRIVER="$driver" LD_LIBRARY_PATH="$prefix/lib:$dl_build/bin" "${cmd[@]}") \
             || die "$backend llama-bench failed"
         printf '%s\n' "$output" >> "$log"
         if [ "$strict" = 0 ]; then
@@ -234,7 +234,13 @@ bench_sample() {
 }
 
 paired_bench() {
-    local log=.ci/llama-paired.log test p n backend rate summary
+    local log=.ci/llama-paired.log test p n backend rate summary support target
+    local cpu_force=cpu npu_force=0 default=NPU
+    if [ "$driver" = rocket ]; then
+        cpu_force=0
+        npu_force=1
+        default=CPU
+    fi
     local cpu_bin=$dl_build/cpu-only cpu_ops_log=.ci/llama-test-backend-ops-cpu.log
     # ggml discovers plugins beside the executable. Give CPU its own directory.
     mkdir -p "$cpu_bin" || exit 1
@@ -254,19 +260,36 @@ paired_bench() {
     sha256sum "$model" >> "$log" || exit 1
     summary="### ${model##*/} ($driver)
 
-llama-bench, tokens/s, one measured run per backend after warmup
+llama-bench, tokens/s, FA on, one measured run per configuration after warmup
 
 | Test | FreeRKNPU | CPU-only |
 |---|---:|---:|"
+    # Verify that the loaded adapter honors both policies before labeling the rates.
+    local -a policies=("$cpu_force" "$npu_force")
+    for target in 0 1; do
+        support=$(FREERKNPU_FORCE_MATMUL="${policies[target]}" FREERKNPU_DRIVER="$driver" LD_LIBRARY_PATH="$prefix/lib:$dl_build/bin" \
+            "$dl_build/bin/test-backend-ops" support -b FreeRKNPU -o MUL_MAT \
+            -p 'type_a=f16,type_b=f32,m=1,n=1,k=1,' --output csv) || die "$driver policy check failed"
+        printf 'FREERKNPU_FORCE_MATMUL=%s\n%s\n' "${policies[target]}" "$support" >> "$log"
+        grep -Fq "\"support\",\"$target\"," <<< "$support" || die "unexpected $driver single-row policy (force=${policies[target]})"
+    done
     for test in pp512 tg128; do
         if [ "$test" = pp512 ]; then p=512; n=0; else p=0; n=128; fi
         summary+=$'\n'"| $test |"
         for backend in FreeRKNPU CPU; do
             note "  $test $backend"
-            rate=$(bench_sample "$backend" "$p" "$n") || die "invalid $backend $test run; see $log"
-            summary+=" $rate |"
+            if [ "$test" = tg128 ] && [ "$backend" = FreeRKNPU ]; then
+                rate=$(bench_sample FreeRKNPU "$p" "$n" "$cpu_force") || die "invalid CPU decode; see $log"
+                summary+=" $rate (CPU)"
+                rate=$(bench_sample FreeRKNPU "$p" "$n" "$npu_force") || die "invalid NPU decode; see $log"
+                summary+=" / $rate (NPU) |"
+            else
+                rate=$(bench_sample "$backend" "$p" "$n") || die "invalid $backend $test run; see $log"
+                summary+=" $rate |"
+            fi
         done
     done
+    summary+=$'\n\n'"FreeRKNPU default for single-row operations: $default."
     if [ -f .ci/llama-cpu-limited ]; then
         summary+=$'\n\nCPU sample was thermally limited on this board. Treat CPU tokens/s as indicative.'
         rm -f .ci/llama-cpu-limited
@@ -369,7 +392,8 @@ fi
 
 step "test-backend-ops"
 backend_log=$log_base-test-backend-ops.log
-LD_LIBRARY_PATH="$prefix/lib:$llama_build/bin" FREERKNPU_DRIVER="$driver" \
+# Exercise all supported shapes, including single rows normally scheduled on the CPU.
+FREERKNPU_FORCE_MATMUL=1 LD_LIBRARY_PATH="$prefix/lib:$llama_build/bin" FREERKNPU_DRIVER="$driver" \
     "$llama_build/bin/test-backend-ops" test -b FreeRKNPU -o MUL_MAT > "$backend_log" 2>&1
 rc=$?
 passes=$(grep -c 'MUL_MAT.*OK' "$backend_log")
@@ -399,7 +423,7 @@ cmake --build "$dl_build" --target "${targets[@]}" -j "$jobs" \
     || { tail -20 .ci/llama-dl-build.log; exit 1; }
 verify_runtime "$dl_build" "$dl_build/bin/libggml-freerknpu.so" .ci/llama-dl-libs.log
 dl_log=.ci/llama-dl-ops.log
-LD_LIBRARY_PATH="$prefix/lib:$dl_build/bin" FREERKNPU_DRIVER="$driver" \
+FREERKNPU_FORCE_MATMUL=1 LD_LIBRARY_PATH="$prefix/lib:$dl_build/bin" FREERKNPU_DRIVER="$driver" \
     "$dl_build/bin/test-backend-ops" test -b FreeRKNPU -o MUL_MAT > "$dl_log" 2>&1 \
     || { tail -20 "$dl_log"; exit 1; }
 grep -q 'loaded FreeRKNPU backend' "$dl_log" && grep -q 'MUL_MAT.*OK' "$dl_log" \

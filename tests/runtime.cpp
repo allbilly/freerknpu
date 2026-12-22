@@ -242,8 +242,31 @@ static void exercise(Fault mode) {
 }
 
 int main() {
+    CHECK(!unsetenv("FREERKNPU_FORCE_MATMUL"));
     CHECK(!setenv("FREERKNPU_DRIVER", "rocket", 1));
     CHECK(freerknpu_probe() == -ENODEV);
+    CHECK(!freerknpu_prefers_matmul(1, 32, 32));
+    CHECK(freerknpu_prefers_matmul(2, 32, 32));
+    CHECK(!setenv("FREERKNPU_FORCE_MATMUL", "1", 1));
+    CHECK(freerknpu_prefers_matmul(1, 32, 32));
+    CHECK(!freerknpu_prefers_matmul(1, 0, 32));
+    CHECK(!setenv("FREERKNPU_FORCE_MATMUL", "0", 1));
+    CHECK(!freerknpu_prefers_matmul(1, 32, 32));
+    CHECK(!unsetenv("FREERKNPU_FORCE_MATMUL"));
+    CHECK(!setenv("FREERKNPU_DRIVER", "rknpu", 1));
+    CHECK(freerknpu_prefers_matmul(1, 32, 32));
+    CHECK(!setenv("FREERKNPU_FORCE_MATMUL", "cpu", 1));
+    CHECK(!freerknpu_prefers_matmul(1, 32, 32));
+    CHECK(freerknpu_prefers_matmul(2, 32, 32));
+    CHECK(!unsetenv("FREERKNPU_FORCE_MATMUL"));
+    CHECK(!setenv("FREERKNPU_DRIVER", "rknpu-exclusive", 1));
+    CHECK(freerknpu_prefers_matmul(1, 32, 32));
+    CHECK(!unsetenv("FREERKNPU_DRIVER"));
+    available = true;
+    CHECK(!freerknpu_prefers_matmul(1, 32, 32));
+    available = false;
+    CHECK(!setenv("FREERKNPU_DRIVER", "auto", 1));
+    CHECK(!freerknpu_prefers_matmul(1, 32, 32));
     CHECK(!unsetenv("FREERKNPU_DRIVER"));
     CHECK(!freerknpu_supports_matmul(0, 32, 32));
     CHECK(!freerknpu_supports_matmul(1, 0, 32));

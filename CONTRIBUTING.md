@@ -86,7 +86,10 @@ A push to llama.cpp alone does not trigger FreeRKNPU CI. A daily hosted job
 builds the latest adapter against the default runtime branch, including a
 consumer of installed static ggml. It does not occupy either board.
 On approved hardware runs, the paired benchmark uses SmolLM2-135M-Instruct-F16
-for pp512 and tg128. A separate perplexity check runs the first 100 512-token
+for pp512 and tg128. Both boards run pp512 with FreeRKNPU and CPU-only.
+For tg128, both run FreeRKNPU with single rows on CPU, then on NPU, then
+the CPU-only baseline. Each board uses its default for the matching run.
+A separate perplexity check runs the first 100 512-token
 chunks of the checksum-verified WikiText-2 raw test split on CPU and FreeRKNPU.
 It requires `curl` and `unzip` and reports both finite estimates without imposing
 a quality threshold. After the paired build, reproduce that check locally with:

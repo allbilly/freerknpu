@@ -105,6 +105,8 @@ The [C API](include/freerknpu.h) computes `C = A W^T` synchronously.
 
 - By default M is 1 to 512, N is >= 1 and K is 1 to 4096.
 - `freerknpu_supports_matmul(m, n, k)` checks shape support offline. It does not reserve memory.
+- `freerknpu_prefers_matmul(m, n, k)` prefers the NPU for supported shapes except single rows (`M=1`) on Rocket. Set `FREERKNPU_FORCE_MATMUL=cpu` or `1` to select CPU or NPU for supported single rows on either driver. This hint does not change direct matmul calls.
+- The hint reads `FREERKNPU_DRIVER`. Explicit driver names need no device access. With `auto` or no setting, the first unforced single-row query caches whether the runtime detected Rocket. A failed probe leaves all supported shapes preferred.
 - `freerknpu_probe()` checks driver access without allocating a runtime device or acquiring an exclusive lock. Always check the result of `freerknpu_open()` too.
 - Functions returning `int` return 0 or a negative errno.
 - Invalid shapes return `-EINVAL`, nonfinite inputs `-ERANGE`.
