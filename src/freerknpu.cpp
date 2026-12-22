@@ -438,6 +438,8 @@ struct freerknpu_weight {
 struct freerknpu_device {
     int fd;
     bool use_rocket, lock_per_submit, exclusive = false, failed = false, submit_failed = false;
+    bool profile = false;
+    unsigned long long matmuls = 0, submissions = 0;
     std::mutex lock{};
     buffer input_buf{}, weight_buf{}, output_buf{}, command_buf{}, task_buf{};
     uint32_t cached_key[6] = {};
@@ -764,6 +766,8 @@ struct freerknpu_device {
                 submit_failed = true;
                 return rc;
             }
+            if (profile)
+                ++submissions;
             // Prepared weights and input_buf stay device-owned across strips;
             // output and command buffers prep back to CPU ownership per strip.
             for (buffer *buf : {&output_buf, &command_buf}) {
@@ -779,6 +783,8 @@ struct freerknpu_device {
                 submit_failed = true;
                 return rc;
             }
+            if (profile)
+                ++submissions;
             if (!fast_cache_enabled || m == 1)
                 if (int rc = sync(output_buf, false)) {
                     // The job was submitted, so the kernel may still own the BOs.
@@ -915,6 +921,8 @@ static int multiply(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k
                 rc = unlock_rc;
         }
         device->failed = rc < 0;
+        if (!rc && device->profile)
+            ++device->matmuls;
         return rc == nonfinite_input ? -ERANGE : rc;
     } catch (...) {
         // std::mutex::lock can throw; keep it inside the C ABI.
@@ -1062,6 +1070,8 @@ int freerknpu_open(freerknpu_device **out, const char *drv) {
     device->use_rocket = use_rocket;
     device->lock_per_submit = !use_rocket && !exclusive;
     device->exclusive = exclusive;
+    const char *profile = getenv("FREERKNPU_PROFILE");
+    device->profile = profile && !strcmp(profile, "1");
     *out = device;
     return 0;
 }
@@ -1089,6 +1099,9 @@ void freerknpu_close(freerknpu_device *device) {
             // Keep exceptions inside the C ABI.
         }
     }
+    if (device->profile)
+        fprintf(stderr, "FreeRKNPU: driver=%s matmuls=%llu submissions=%llu\n",
+                device->use_rocket ? "rocket" : "rknpu", device->matmuls, device->submissions);
     delete device;
 }
 

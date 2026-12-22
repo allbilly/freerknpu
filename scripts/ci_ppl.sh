@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/board_lock.sh
+source scripts/ci_profile.sh
 export FREERKNPU_DRIVER=${1:?driver required}
 model=${2:?model required}
 bin=$PWD/.ci/llama-build-dl/bin
@@ -33,12 +34,15 @@ for device in none FreeRKNPU; do
         sha256sum "$model" "$corpus"
         echo "$FREERKNPU_DRIVER ${cmd[*]}"
     } > "$log"
-    LD_LIBRARY_PATH="$PWD/.ci/build/install/lib:$bin" "${cmd[@]}" >> "$log" 2>&1 || {
+    FREERKNPU_PROFILE=1 FREERKNPU_FORCE_MATMUL=0 LD_LIBRARY_PATH="$PWD/.ci/build/install/lib:$bin" "${cmd[@]}" >> "$log" 2>&1 || {
         tail -30 "$log"
         exit 1
     }
     grep -q "over $chunks chunks" "$log"
-    if [[ $device == FreeRKNPU ]]; then grep -q 'using device FreeRKNPU' "$log"; fi
+    if [[ $device == FreeRKNPU ]]; then
+        grep -q 'using device FreeRKNPU' "$log"
+        check_profile "$log" "$FREERKNPU_DRIVER" npu || { echo "Missing NPU submissions in $log" >&2; exit 1; }
+    fi
     result=$(grep -E 'Final estimate: PPL = [0-9]+\.[0-9]+ ' "$log")
     echo "WikiText-2 ($chunks x 512), $FREERKNPU_DRIVER $device: $result" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 done

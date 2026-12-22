@@ -118,5 +118,5 @@ jobs:
       statuses: write
     uses: ./.github/workflows/hardware.yml
     with:
-      llama_commit: ${{ needs.adapters.outputs.baseline }}
-      rolling_commit: ${{ needs.adapters.outputs.rolling }}
+      llama_commit: ${{ needs.adapters.outputs.rolling }}
+      baseline_commit: ${{ needs.adapters.outputs.baseline }}

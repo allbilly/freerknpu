@@ -156,6 +156,22 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
     }
 }
 
+static void check_close(const char *expected) {
+    FILE *capture = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    CHECK(capture && saved >= 0);
+    CHECK(dup2(fileno(capture), STDERR_FILENO) >= 0);
+    freerknpu_close(dev);
+    fflush(stderr);
+    CHECK(dup2(saved, STDERR_FILENO) >= 0);
+    close(saved);
+    rewind(capture);
+    char line[128] = {};
+    CHECK(fread(line, 1, sizeof(line), capture) == strlen(expected));
+    CHECK(!strcmp(line, expected));
+    fclose(capture);
+}
+
 static void exercise(Fault mode) {
     created = released = submitted = syncs = 0;
     rocket_weight_handle = rocket_weight_finis = rocket_weight_preps = 0;
@@ -233,7 +249,11 @@ static void exercise(Fault mode) {
         freerknpu_weight_free(dev, wide);
     }
     freerknpu_weight_free(dev, weight);
-    freerknpu_close(dev);
+    char expected[128];
+    unsigned matmuls = mode == Fault::none ? (vendor ? 2u : 4u) : 0u;
+    snprintf(expected, sizeof(expected), "FreeRKNPU: driver=%s matmuls=%u submissions=%u\n",
+             vendor ? "rknpu" : "rocket", matmuls, mode == Fault::submit ? 0u : submitted);
+    check_close(expected);
     CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
     const unsigned extra_output = max_strip_n * sizeof(float) > 16384 ? 1 : 0;
     unsigned expected_created =
@@ -293,6 +313,10 @@ int main() {
     CHECK(freerknpu_open(&dev, "rknpu") == -EACCES && !dev);
     CHECK(freerknpu_open(&dev, "rocket") == -ENODEV && !dev);
     available = true;
+    CHECK(!unsetenv("FREERKNPU_PROFILE"));
+    CHECK(!freerknpu_open(&dev, "rocket"));
+    CHECK(!setenv("FREERKNPU_PROFILE", "1", 1));
+    check_close("");
     for (Fault mode : {Fault::submit, Fault::wait, Fault::none})
         exercise(mode);
     vendor = true;

@@ -7,7 +7,7 @@
 #   --model PATH           F16 GGUF for the inference smoke
 #   --llama-dir PATH       existing llama.cpp checkout at the selected commit
 #   --build-only           compile the fork and test-backend-ops; run no hardware test
-#   --ops-only             run just the rolling adapter's FreeRKNPU MUL_MAT tests
+#   --ops-only             run just the baseline adapter's FreeRKNPU MUL_MAT tests
 #   --skip-build           use the existing FreeRKNPU install; skip its build and tests
 #   --cpu-only             build with GGML_FREERKNPU=OFF and run the CPU llama-bench
 #   --paired               run integration and compare CPU and FreeRKNPU plugins
@@ -22,6 +22,7 @@ set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
 source scripts/board_lock.sh
+source scripts/ci_profile.sh || exit 1
 
 llama_repo=https://github.com/allbilly/llama.cpp
 llama_branch=freerknpu-pr1
@@ -64,8 +65,8 @@ case $driver in
 esac
 if [ "$ops_only" = 1 ]; then
     (( build_only || paired || cpu_only )) && die "--ops-only requires a standalone adapter run"
-    llama_build=$PWD/.ci/llama-build-rolling
-    log_base=.ci/llama-rolling
+    llama_build=$PWD/.ci/llama-build-baseline
+    log_base=.ci/llama-baseline
 elif [ "$build_only" = 0 ]; then
     [ -n "$model" ] || die "pass --model PATH for an F16 GGUF, or --build-only"
     [ -f "$model" ] || die "missing model: $model"
@@ -176,7 +177,8 @@ cool_board() {
 
 bench_sample() {
     local backend=$1 p=$2 n=$3 bin=$dl_build/bin layers=99 device=FreeRKNPU
-    local limit output field value avg strict=1 force=${4:-0}
+    local limit output field value avg strict=1 force=${4:-0} expected=${5:-npu}
+    local stderr=.ci/llama-bench-$backend-$p-$n-$force.log
     if [ "$backend" = CPU ]; then
         bin=$cpu_bin
         layers=0
@@ -196,8 +198,15 @@ bench_sample() {
                 : > .ci/llama-cpu-limited
             fi
         fi
-        output=$(FREERKNPU_FORCE_MATMUL="$force" FREERKNPU_DRIVER="$driver" LD_LIBRARY_PATH="$prefix/lib:$dl_build/bin" "${cmd[@]}") \
-            || die "$backend llama-bench failed"
+        output=$(FREERKNPU_PROFILE=1 FREERKNPU_FORCE_MATMUL="$force" FREERKNPU_DRIVER="$driver" \
+            LD_LIBRARY_PATH="$prefix/lib:$dl_build/bin" "${cmd[@]}" 2>"$stderr") \
+            || { tail -20 "$stderr" >&2; die "$backend llama-bench failed"; }
+        cat "$stderr" >> "$log"
+        if [ "$backend" = FreeRKNPU ]; then
+            check_profile "$stderr" "$driver" "$expected" || die "expected $expected execution; see $stderr"
+        elif grep -q 'FreeRKNPU: driver=' "$stderr"; then
+            die "unexpected FreeRKNPU device in CPU-only sample"
+        fi
         printf '%s\n' "$output" >> "$log"
         if [ "$strict" = 0 ]; then
             # The RK3588 cpufreq cooling devices can cap the CPU during this
@@ -279,7 +288,7 @@ llama-bench, tokens/s, FA on, one measured run per configuration after warmup
         for backend in FreeRKNPU CPU; do
             note "  $test $backend"
             if [ "$test" = tg128 ] && [ "$backend" = FreeRKNPU ]; then
-                rate=$(bench_sample FreeRKNPU "$p" "$n" "$cpu_force") || die "invalid CPU decode; see $log"
+                rate=$(bench_sample FreeRKNPU "$p" "$n" "$cpu_force" cpu) || die "invalid CPU decode; see $log"
                 summary+=" $rate (CPU)"
                 rate=$(bench_sample FreeRKNPU "$p" "$n" "$npu_force") || die "invalid NPU decode; see $log"
                 summary+=" / $rate (NPU) |"
@@ -374,11 +383,12 @@ if [ -f "$llama_build/CMakeCache.txt" ] && \
     # Switching between --llama-dir and the default clone invalidates the cache.
     rm -rf "$llama_build"
 fi
-cmake -S "$llama_dir" -B "$llama_build" -DCMAKE_BUILD_TYPE=Release \
+cmake -S "$llama_dir" -B "$llama_build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_BACKEND_DL=OFF \
     -DGGML_FREERKNPU=ON -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF \
     -Dfreerknpu_DIR:PATH="$prefix/lib/cmake/freerknpu" > "$log_base-configure.log" 2>&1 \
     || { tail -20 "$log_base-configure.log"; exit 1; }
 targets=(test-backend-ops)
+if [ "$build_only" = 0 ] && [ "$ops_only" = 0 ]; then targets+=(llama-completion); fi
 if [ "$paired" = 0 ] && [ "$ops_only" = 0 ]; then targets+=(llama-cli llama-bench); fi
 cmake --build "$llama_build" --target "${targets[@]}" -j "$jobs" > "$log_base-build.log" 2>&1 \
     || { tail -20 "$log_base-build.log"; exit 1; }
@@ -405,30 +415,54 @@ fi
 note "  [ok] FreeRKNPU MUL_MAT ($passes cases)"
 if [ "$ops_only" = 1 ]; then exit 0; fi
 
-step "dynamic backend loading"
+smoke_inference() {
+    local build=$1 native=$2 dl=$3 report=$4
+    local cache=$build/CMakeCache.txt
+    grep -Fxq "GGML_NATIVE:BOOL=$native" "$cache" && grep -Fxq "GGML_BACKEND_DL:BOOL=$dl" "$cache" \
+        || die "unexpected configuration in $cache"
+    printf '%s %s GGML_NATIVE=%s GGML_BACKEND_DL=%s\n' "$llama_commit" "$driver" "$native" "$dl" > "$report"
+    FREERKNPU_PROFILE=1 FREERKNPU_FORCE_MATMUL=0 FREERKNPU_DRIVER="$driver" LD_LIBRARY_PATH="$prefix/lib:$build/bin" \
+        "$build/bin/llama-completion" -v -m "$model" -dev FreeRKNPU -ngl 99 -c 512 -t 4 \
+        --no-warmup -no-cnv -p "Hello from the board" -n 4 --temp 0 >> "$report" 2>&1 \
+        || { tail -20 "$report"; die "inference failed; see $report"; }
+    grep -q 'using device FreeRKNPU' "$report" && grep -Eq 'file type += F16' "$report" \
+        && grep -Eq 'eval time +.* / +[1-9][0-9]* runs' "$report" \
+        && check_profile "$report" "$driver" npu || die "missing F16 inference or submissions in $report"
+    printf '%s: GGML_NATIVE=%s, GGML_BACKEND_DL=%s: %s MUL_MAT tests passed; F16 inference submitted NPU work.\n' \
+        "$driver" "$native" "$dl" "$passes" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+}
+
+smoke_inference "$llama_build" ON OFF .ci/llama-native-model.log
+
+test_plugins() {
+    local build=$1 native=$2 log=$3
+    shift 3
+    step "dynamic backend loading (GGML_NATIVE=$native)"
+    cmake -S "$llama_dir" -B "$build" -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_NATIVE="$native" -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DGGML_FREERKNPU=ON \
+        -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF -Dfreerknpu_DIR:PATH="$prefix/lib/cmake/freerknpu" \
+        > "$log-configure.log" 2>&1 || { tail -20 "$log-configure.log"; exit 1; }
+    cmake --build "$build" --target ggml-freerknpu ggml-cpu test-backend-ops "$@" -j "$jobs" \
+        > "$log-build.log" 2>&1 || { tail -20 "$log-build.log"; exit 1; }
+    verify_runtime "$build" "$build/bin/libggml-freerknpu.so" "$log-libs.log"
+    grep -Fxq "GGML_NATIVE:BOOL=$native" "$build/CMakeCache.txt" || die "unexpected native flag in $build"
+    FREERKNPU_FORCE_MATMUL=1 FREERKNPU_DRIVER="$driver" LD_LIBRARY_PATH="$prefix/lib:$build/bin" \
+        "$build/bin/test-backend-ops" test -b FreeRKNPU -o MUL_MAT > "$log-ops.log" 2>&1 \
+        || { tail -20 "$log-ops.log"; exit 1; }
+    grep -q 'loaded FreeRKNPU backend' "$log-ops.log" && grep -q 'Backend FreeRKNPU:.*OK' "$log-ops.log" \
+        && [ "$(grep -c 'MUL_MAT.*OK' "$log-ops.log")" = "$passes" ] || die "plugin ops mismatch; see $log-ops.log"
+}
+
+portable=$PWD/.ci/llama-build-portable
+test_plugins "$portable" OFF .ci/llama-portable llama-completion
+smoke_inference "$portable" OFF ON .ci/llama-portable-model.log
+
 dl_build=$PWD/.ci/llama-build-dl
-cmake -S "$llama_dir" -B "$dl_build" -DCMAKE_BUILD_TYPE=Release \
-    -DGGML_FREERKNPU=ON -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON \
-    -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF -Dfreerknpu_DIR:PATH="$prefix/lib/cmake/freerknpu" \
-    > .ci/llama-dl-configure.log 2>&1 \
-    || { tail -20 .ci/llama-dl-configure.log; exit 1; }
-targets=(ggml-freerknpu ggml-cpu test-backend-ops)
 model_bin=$llama_build/bin
 if [ "$paired" = 1 ]; then
-    targets+=(llama-cli llama-bench llama-perplexity)
+    test_plugins "$dl_build" ON .ci/llama-dl llama-cli llama-bench llama-perplexity
     model_bin=$dl_build/bin
 fi
-cmake --build "$dl_build" --target "${targets[@]}" -j "$jobs" \
-    > .ci/llama-dl-build.log 2>&1 \
-    || { tail -20 .ci/llama-dl-build.log; exit 1; }
-verify_runtime "$dl_build" "$dl_build/bin/libggml-freerknpu.so" .ci/llama-dl-libs.log
-dl_log=.ci/llama-dl-ops.log
-FREERKNPU_FORCE_MATMUL=1 LD_LIBRARY_PATH="$prefix/lib:$dl_build/bin" FREERKNPU_DRIVER="$driver" \
-    "$dl_build/bin/test-backend-ops" test -b FreeRKNPU -o MUL_MAT > "$dl_log" 2>&1 \
-    || { tail -20 "$dl_log"; exit 1; }
-grep -q 'loaded FreeRKNPU backend' "$dl_log" && grep -q 'MUL_MAT.*OK' "$dl_log" \
-    && grep -q 'Backend FreeRKNPU:.*OK' "$dl_log" \
-    || { tail -20 "$dl_log"; die "dynamic FreeRKNPU did not load and execute MUL_MAT"; }
 
 step "model smoke"
 model_log=.ci/llama-model.log

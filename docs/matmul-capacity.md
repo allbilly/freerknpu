@@ -29,7 +29,7 @@ One ioctl can submit several tasks. Counting submissions alone cannot establish 
 
 - Within a batch of B rows, `plan_rows` normally chooses `min(B,112,floor(65536/Kp))` rows. On `rknpu` for B >= 128 divisible by 16 and 576 <= Kp <= 2048, it uses `min(B,16*floor(131072/(16*Kp)))`.
 - `emit_task` assigns `ceil(rows*Kp/16384)` of 12 CBUF banks to activations and the remainder to weights. It sets `h=2` above 65536 activation elements, requires even rows in that case and limits rows per pass to 112. The K descriptor fields alone do not establish a safe K. There is no demonstrated universal M*N*K cutoff.
-- `run_strip` uses one vendor core for Np=32, two for 64 and three from 96. Rocket uses one. Hence the stock vendor **strict** limit is N <= 32 by dispatch policy. Larger single-core N needs an experimental override.
+- `run_strip` uses one vendor core for Np=32, two for 64 and three from 96. FreeRKNPU uses one core per Rocket job. These are runtime scheduling choices. The vendor thresholds have not been established as performance optima. The stock vendor **strict** limit is N <= 32 by dispatch policy. Larger single-core N needs an experimental override.
 
 Calculated ordinary single-pass bounds, before hardware validation:
 

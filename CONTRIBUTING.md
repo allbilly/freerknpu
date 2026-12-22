@@ -79,12 +79,19 @@ Hosted CI builds the current runtime against the baseline and the resolved
 `freerknpu-pr1` tip, once per distinct SHA. Both boards receive those SHAs.
 Review every commit link in the candidate summary and any changes to the
 pushed branch's workflows and scripts before approving. Both boards run full
-integration on the baseline and `--ops-only` on a distinct tip. That smoke
+integration on the resolved tip and `--ops-only` on a distinct baseline. That smoke
 test reuses the runtime install and has separate build and log paths.
 
 A push to llama.cpp alone does not trigger FreeRKNPU CI. A daily hosted job
 builds the latest adapter against the default runtime branch, including a
 consumer of installed static ggml. It does not occupy either board.
+On each board, CI runs backend tests and F16 inference with `GGML_NATIVE=ON`
+and `GGML_BACKEND_DL=OFF`, then with `GGML_NATIVE=OFF` and `GGML_BACKEND_DL=ON`.
+The benchmark and perplexity builds keep both options on. `FREERKNPU_PROFILE=1`
+records successful matmuls and driver submissions per device, including warmup.
+CI requires positive counts for NPU runs and explicit zero counts for CPU
+decode with the FreeRKNPU plugin loaded.
+
 On approved hardware runs, the paired benchmark uses SmolLM2-135M-Instruct-F16
 for pp512 and tg128. Both boards run pp512 with FreeRKNPU and CPU-only.
 For tg128, both run FreeRKNPU with single rows on CPU, then on NPU, then
