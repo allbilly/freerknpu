@@ -1,4 +1,5 @@
 #pragma once
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -7,6 +8,13 @@ extern "C" {
 
 struct freerknpu_device;
 struct freerknpu_weight;
+
+// Check driver access without allocating a device or taking an exclusive lock.
+// Returns 0 or negative errno. Opening the device can still fail.
+int freerknpu_probe(void);
+
+// Offline shape check for both drivers. Does not check available memory.
+bool freerknpu_supports_matmul(uint32_t m, uint32_t n, uint32_t k);
 
 // Functions returning int report 0 on success or a negative errno on failure.
 // Discard the entire output of either matmul on failure. Invalid arguments
@@ -24,7 +32,7 @@ int freerknpu_open(struct freerknpu_device **out, const char *driver);
 void freerknpu_close(struct freerknpu_device *device);
 
 // Synchronous C[M,N] = A[M,K] W[N,K]^T on finite binary16 inputs
-// (M=1..512, N>=1, K=1..4096).
+// Default M=1..512, N>=1, K=1..4096. Query the linked library for larger shapes.
 // Arrays must be contiguous and must not overlap.
 int freerknpu_matmul(struct freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k, const uint16_t *a,
                      const uint16_t *w, float *c);

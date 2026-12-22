@@ -109,6 +109,12 @@ jobs:
             grep -E "Test #.*: ${{ matrix.driver }}" .ci/build/test.log || true
             exit 1
           fi
+      - name: Extended capacity and split reductions
+        run: |
+          cmake -S . -B .ci/extended -DCMAKE_BUILD_TYPE=Release -DFREERKNPU_EXTENDED=ON -DFREERKNPU_WERROR=ON
+          cmake --build .ci/extended --target test-runtime test-matmul -j2
+          .ci/extended/test-runtime
+          timeout 300 .ci/extended/test-matmul "${{ matrix.driver }}"
       - name: Performance gate
         id: perf
         continue-on-error: true
@@ -143,6 +149,17 @@ jobs:
           bash scripts/ci_llamacpp.sh --skip-build --paired --driver "${{ matrix.driver }}" \
             --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
           test "$(cat .ci/llama-revision.log)" = "$LLAMA_COMMIT"
+      - name: Verify extended runtime with the same ggml adapter
+        env:
+          FREERKNPU_DRIVER: ${{ matrix.driver }}
+        run: |
+          export LD_LIBRARY_PATH="$PWD/.ci/extended:$PWD/.ci/llama-build/bin"
+          ops=.ci/llama-build/bin/test-backend-ops
+          ldd "$ops" > .ci/llama-extended-libs.log
+          grep -F "=> $PWD/.ci/extended/libfreerknpu.so" .ci/llama-extended-libs.log
+          "$ops" test -b FreeRKNPU -o MUL_MAT > .ci/llama-extended.log 2>&1
+          grep -E 'Backend FreeRKNPU:.*OK' .ci/llama-extended.log
+          test "$(grep -c 'MUL_MAT.*OK' .ci/llama-extended.log)" -gt "$(grep -c 'MUL_MAT.*OK' .ci/llama-test-backend-ops.log)"
       - name: Require performance gate
         if: always() && steps.perf.outcome == 'failure'
         run: exit 1

@@ -47,7 +47,7 @@ extern "C" int __wrap_open(const char *path, int, ...) {
             return -1;
         }
         FILE *f = tmpfile();
-        CHECK(f && !ftruncate(fileno(f), 8 << 20));
+        CHECK(f && !ftruncate(fileno(f), 9 << 20));
         int fd = dup(fileno(f));
         fclose(f);
         CHECK(fd >= 0);
@@ -219,12 +219,13 @@ static void exercise(Fault mode) {
         CHECK(submitted == 1);
     }
     if (mode == Fault::none) {
-        // Multi-strip N > 4096 allocates two weight strips and submits twice.
+        // Crossing the strip boundary allocates two weights and submits twice.
         check_113 = false;
-        std::vector<uint16_t> wide_w(4128 * 32, 0), wide_a(32, 0);
-        std::vector<float> wide_c(4128, 0.0f);
+        constexpr uint32_t width = max_strip_n + 32;
+        std::vector<uint16_t> wide_w(width * 32, 0), wide_a(32, 0);
+        std::vector<float> wide_c(width, 0.0f);
         freerknpu_weight *wide = nullptr;
-        CHECK(!freerknpu_weight_prepare(dev, 4128, 32, wide_w.data(), &wide));
+        CHECK(!freerknpu_weight_prepare(dev, width, 32, wide_w.data(), &wide));
         CHECK(wide->strips.size() == 2);
         unsigned prev_submitted = submitted;
         CHECK(!freerknpu_matmul_prepared(dev, 1, wide_a.data(), wide, wide_c.data()));
@@ -234,12 +235,38 @@ static void exercise(Fault mode) {
     freerknpu_weight_free(dev, weight);
     freerknpu_close(dev);
     CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+    const unsigned extra_output = max_strip_n * sizeof(float) > 16384 ? 1 : 0;
     unsigned expected_created =
-        (vendor ? 5u : (mode == Fault::none ? 5u : 4u)) + (mode == Fault::none ? 2u : 0u);
+        (vendor ? 5u : (mode == Fault::none ? 5u : 4u)) + (mode == Fault::none ? 2u + extra_output : 0u);
     CHECK(created == expected_created && released == (mode == Fault::none ? created : 0));
 }
 
 int main() {
+    CHECK(!setenv("FREERKNPU_DRIVER", "rocket", 1));
+    CHECK(freerknpu_probe() == -ENODEV);
+    CHECK(!unsetenv("FREERKNPU_DRIVER"));
+    CHECK(!freerknpu_supports_matmul(0, 32, 32));
+    CHECK(!freerknpu_supports_matmul(1, 0, 32));
+    CHECK(!freerknpu_supports_matmul(max_m + 1, 32, 32));
+    CHECK(!freerknpu_supports_matmul(1, 32, max_k + 1));
+    CHECK(!freerknpu_supports_matmul(1, 32, UINT32_MAX));
+    CHECK(freerknpu_supports_matmul(max_m, max_strip_n + 1, max_k));
+    CHECK(strip_count(UINT32_MAX) == UINT32_MAX / max_strip_n + 1);
+    for (uint32_t kp = 32; kp <= max_slice_k; kp += 32) {
+        for (uint32_t m = 1; m <= 512; ++m) {
+            CHECK(freerknpu_supports_matmul(m, 33, kp - 1));
+            for (bool rocket : {false, true}) {
+                const auto p = plan_rows(m, kp, rocket);
+                CHECK(p.rows <= m && p.tile && p.tiles <= max_rocket_tasks);
+                for (uint32_t r = 0; r < p.rows; r += p.tile) {
+                    const auto rows = min_u32(p.rows - r, p.tile);
+                    CHECK(rows * kp <= 131072 && rows <= 224);
+                    CHECK(rows * kp <= 65536 ? rows <= 112 : rows % 2 == 0);
+                    CHECK((rows * kp + 16383) / 16384 + (kp + 1023) / 1024 <= 12);
+                }
+            }
+        }
+    }
     CHECK(freerknpu_open(&dev, "rknpu") == -EACCES && !dev);
     CHECK(freerknpu_open(&dev, "rocket") == -ENODEV && !dev);
     available = true;
@@ -259,4 +286,7 @@ int main() {
     CHECK(!emit_task(cmd, 0, 32, 32, 0, 0, 0, 0, false));
     CHECK(!emit_task(cmd, 33, 32, 2048, 0, 0, 0, 0, false));
     CHECK(!emit_task(cmd, 113, 32, 32, 0, 0, 0, 0, false));
+    CHECK(!emit_task(cmd, 4, 32, 10240, 0, 0, 0, 0, false));
+    CHECK(!emit_task(cmd, 1, 11008, 576, 0, 0, 0, 0, false));
+    CHECK(!emit_task(cmd, 10, 32, 8192, 0, 0, 0, 0, false));
 }

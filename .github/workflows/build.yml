@@ -33,6 +33,12 @@ jobs:
             -DFREERKNPU_OPENMP=ON
       - name: scripts/ci_build.sh
         run: bash scripts/ci_build.sh
+      - name: Extended planner and simulated drivers
+        run: |
+          cmake -S . -B .ci/extended -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=${{ matrix.shared }} -DFREERKNPU_EXTENDED=ON -DFREERKNPU_WERROR=ON
+          cmake --build .ci/extended -j2
+          ctest --test-dir .ci/extended -E '^(rknpu|rocket)$' --no-tests=error --output-on-failure
 
   sanitizers:
     runs-on: ubuntu-24.04

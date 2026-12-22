@@ -103,9 +103,13 @@ The [C API](include/freerknpu.h) computes `C = A W^T` synchronously.
 
 `uint16_t` holds FP16 bit pattern, not an integer value.
 
-- M is 1 to 512. N is >= 1. K is 1 to 4096.
-- Functions return 0 or a negative errno.
+- By default M is 1 to 512, N is >= 1 and K is 1 to 4096.
+- `freerknpu_supports_matmul(m, n, k)` checks shape support offline. It does not reserve memory.
+- `freerknpu_probe()` checks driver access without allocating a runtime device or acquiring an exclusive lock. Always check the result of `freerknpu_open()` too.
+- Functions returning `int` return 0 or a negative errno.
 - Invalid shapes return `-EINVAL`, nonfinite inputs `-ERANGE`.
+
+The experimental CMake option `-DFREERKNPU_EXTENDED=ON` permits M up to 4096 and K up to 16384. It batches rows, uses N strips and K slices up to 8192, and adds the second K slice to the first in FP32. This can change rounding. Keep the default for production until both drivers pass the [capacity tests](docs/matmul-capacity.md).
 
 ```c
 #include <freerknpu.h>

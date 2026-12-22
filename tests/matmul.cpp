@@ -17,10 +17,15 @@ struct Shape {
 };
 
 static bool rejects_invalid(freerknpu_device *dev) {
+#ifdef FREERKNPU_EXTENDED
+    constexpr uint32_t bad_m = 4097, bad_k = 16385;
+#else
+    constexpr uint32_t bad_m = 513, bad_k = 4097;
+#endif
     uint16_t a[32]{}, w[32 * 32]{};
     float out[32]{};
     const Shape invalid[] = {
-        {0, 32, 32}, {513, 32, 32}, {1, 0, 32}, {1, 32, 0}, {1, 32, 4097},
+        {0, 32, 32}, {bad_m, 32, 32}, {1, 0, 32}, {1, 32, 0}, {1, 32, bad_k},
     };
     for (auto [m, n, k] : invalid) {
         int rc = freerknpu_matmul(dev, m, n, k, a, w, out);
@@ -46,7 +51,7 @@ static bool rejects_invalid(freerknpu_device *dev) {
 
     freerknpu_weight *weight = nullptr;
     if (freerknpu_weight_prepare(dev, 0, 32, w, &weight) != -EINVAL || weight ||
-        freerknpu_weight_prepare(dev, 32, 4097, w, &weight) != -EINVAL || weight)
+        freerknpu_weight_prepare(dev, 32, bad_k, w, &weight) != -EINVAL || weight)
         return false;
     if (freerknpu_weight_prepare(dev, 32, 32, w, &weight) != -ERANGE || weight)
         return false;
@@ -65,12 +70,25 @@ static bool rejects_invalid(freerknpu_device *dev) {
         return false;
     if (freerknpu_matmul_prepared(dev, 32, a, nullptr, out) != -EINVAL)
         return false;
+#ifdef FREERKNPU_EXTENDED
+    std::vector<uint16_t> tail(8193, 0x3c00);
+    tail.back() = 0x7c00;
+    if (freerknpu_weight_prepare(dev, 1, 8193, tail.data(), &weight) != -ERANGE || weight)
+        return false;
+    std::vector<uint16_t> ones(8193, 0x3c00);
+    if (freerknpu_matmul(dev, 1, 1, 8193, tail.data(), ones.data(), out) != -ERANGE)
+        return false;
+    if (freerknpu_matmul(dev, 1, 1, 8193, ones.data(), ones.data(), out) || out[0] != 8193.0f)
+        return false;
+#endif
     freerknpu_weight_free(dev, nullptr);
     return true;
 }
 
 static bool accuracy(freerknpu_device *dev, Shape shape, std::mt19937 &rng) {
     const uint32_t m = shape.m, n = shape.n, k = shape.k;
+    if (!freerknpu_supports_matmul(m, n, k))
+        return false;
     std::vector<uint16_t> a(m * k), w(n * k);
     std::vector<float> cpu_a(a.size()), cpu_w(w.size()), out(m * n, NAN);
     auto fill = [&](auto &bits, auto &values) {
@@ -392,7 +410,15 @@ int main(int argc, char **argv) {
         {176, 128, 1536}, {1, 192, 576},   {288, 512, 1536}, {304, 544, 1536}, {512, 576, 1536},
         {1, 576, 1536},   {512, 192, 576}, {257, 192, 576},  {511, 32, 4096},  {512, 32, 4096},
         {17, 4096, 32},   {1, 1, 1},       {1, 9, 9},        {5, 17, 13},      {17, 33, 49},
-        {1, 4128, 32},    {3, 4100, 37},   {1, 32, 32},
+        {1, 4128, 32},    {3, 4100, 37},   {1, 32, 32},      {15, 31, 4095},   {16, 32, 4096},
+        {17, 33, 4096},   {1, 4095, 31},   {1, 4097, 33},    {111, 63, 576},   {112, 64, 576},
+        {113, 65, 576},   {127, 95, 1024}, {129, 97, 1024},
+#ifdef FREERKNPU_EXTENDED
+        {7, 32, 8191},    {8, 32, 8192},   {9, 33, 8192},    {1, 64, 4097},    {1, 96, 6144},
+        {1, 8191, 32},    {1, 8192, 32},   {1, 8193, 33},    {257, 32, 8192},  {513, 33, 576},
+        {1, 33, 8193},    {9, 33, 11008},  {8, 32, 16384},   {4096, 1, 32},    {513, 1, 8193},
+        {8, 8192, 8192},  {1, 8193, 8193},
+#endif
     };
     bool ok = rejects_invalid(dev) && precision(dev) && lifecycle(argv[1]);
     for (Shape shape : shapes) {
@@ -400,7 +426,12 @@ int main(int argc, char **argv) {
             break;
         ok = accuracy(dev, shape, rng);
     }
-    const Shape realistic[] = {{1, 1536, 576}, {113, 1536, 576}, {512, 576, 576}};
+    const Shape realistic[] = {
+        {1, 1536, 576}, {113, 1536, 576}, {512, 576, 576},
+#ifdef FREERKNPU_EXTENDED
+        {8, 32, 8192},  {9, 33, 11008},   {17, 96, 16384},
+#endif
+    };
     for (Shape shape : realistic) {
         if (!ok)
             break;
