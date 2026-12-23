@@ -34,6 +34,28 @@ Each over-limit shape gets one more set of three runs in the same weight mode.
 The initial results and retry logs are retained. Clock, coverage, metadata and
 execution failures stop the check immediately. Baseline saves never retry.
 
+### Switching Rocket modules
+
+Load the desired module before starting CI. Keep it loaded for the whole job.
+CI uses `rocket-stock` when the module has no `rocket_npu_clk_hz` parameter
+and `rocket-patched` when it does. A patched module with the parameter set
+to zero still needs the configured fixed clock (1 GHz by default) to pass.
+Stock Rocket uses the board's assigned rate. Both use the same `rocket` runner.
+
+The gate reads `$HOME/.local/state/freerknpu/<profile>.tsv` on the runner.
+The vendor profile remains `rknpu`. The old `rocket.tsv` is left untouched.
+The first run for each Rocket profile needs a maintainer to dispatch `hardware`
+on the default branch with `save_baseline` set to `rocket-stock` or
+`rocket-patched` to match the loaded module. Repeat after switching modules
+to initialize the other profile. A mismatch fails without saving.
+`none` compares only; `rknpu` updates only the vendor; `both` updates the
+vendor and the loaded Rocket profile. Each board publishes its own baseline
+only after its checks succeed. Normal runs still reject a changed kernel,
+module identity or configured rate within a profile.
+
+Local `scripts/ci_hardware.sh --driver rocket --save-baseline` only writes
+`.ci/perf-baseline-<profile>.tsv`. It does not publish runner state.
+
 The board scripts share an advisory lock at `/run/lock/freerknpu-board`.
 For other local builds or benchmarks on the same board, run
 `source scripts/board_lock.sh` inside a subshell with the command.

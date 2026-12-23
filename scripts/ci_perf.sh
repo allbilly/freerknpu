@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Validate FreeRKNPU matmul latency on RK3588.
 #
-# Usage: scripts/ci_perf.sh --build-dir DIR --driver NAME [--save-baseline]
+# Usage: scripts/ci_perf.sh --build-dir DIR --driver NAME [--save-baseline | --runner TARGET]
 #
 # These arguments are internal; ci_hardware.sh supplies them. The policy is
 # fixed: 10% tolerance, 3 repetitions, clocks verified.
@@ -15,6 +15,7 @@ source scripts/board_lock.sh
 build_dir=.ci/build
 driver=rknpu
 save=0
+runner=
 tolerance=10
 repeats=3
 
@@ -29,6 +30,7 @@ while [ $# -gt 0 ]; do
         --build-dir) build_dir=${2:?}; shift 2 ;;
         --driver) driver=${2:?}; shift 2 ;;
         --save-baseline) save=1; shift ;;
+        --runner) runner=${2:?}; shift 2 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
@@ -67,7 +69,32 @@ fi
 
 log=$build_dir/bench-$driver.log
 rows=$build_dir/perf-$driver.tsv
-baseline="$PWD/.ci/perf-baseline-$driver.tsv"
+profile=$driver
+if [[ $driver == rocket ]]; then
+    profile=rocket-stock
+    if [[ -e /sys/module/rocket/parameters/rocket_npu_clk_hz ]]; then
+        profile=rocket-patched
+    fi
+fi
+baseline="$PWD/.ci/perf-baseline-$profile.tsv"
+note "  Performance profile: $profile"
+if [[ -n $runner ]]; then
+    [[ $save == 0 ]] || die "cannot combine --runner with --save-baseline"
+    case $runner in
+        none) ;;
+        both|"$profile") save=1 ;;
+        rocket-stock|rocket-patched)
+            [[ $driver != rocket ]] || die "requested $runner but detected $profile" ;;
+        rknpu) ;;
+        *) die "invalid baseline target: $runner" ;;
+    esac
+    if [[ $save == 0 ]]; then
+        state="$HOME/.local/state/freerknpu/$profile.tsv"
+        [[ -f $state ]] || die "missing $state; dispatch hardware on the default branch with save_baseline=$profile"
+        cp "$state" "$baseline" || exit 1
+        sha256sum "$baseline" || exit 1
+    fi
+fi
 
 step "clocks"
 scripts/clock_check.sh || exit 1
@@ -283,7 +310,7 @@ board=$(tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -m1 '^roc
 if command -v taskset > /dev/null; then affinity=4-7; else affinity=none; fi
 model=$(tr -d '\0' < /proc/device-tree/model | tr ' ' '_')
 module_key=module_sha256
-if [[ $driver = rocket && -e /sys/module/rocket/parameters/rocket_npu_clk_hz ]]; then
+if [[ $profile == rocket-patched || ( $profile == rocket-stock && -e /sys/module/rocket/notes/.note.gnu.build-id ) ]]; then
     # modinfo resolves the installed module, which can differ from the one loaded by insmod.
     module_key=rocket_build_id
     module_sha=$(od -An -tx1 -v -j16 /sys/module/rocket/notes/.note.gnu.build-id | tr -d ' \n')
@@ -319,6 +346,9 @@ if [ "$save" = 1 ]; then
       cat "$rows"; } > "$baseline.new" || exit 1
     mv "$baseline.new" "$baseline" || exit 1
     note "  [ok] baseline written: $baseline"
+    if [[ -n $runner ]]; then
+        echo "saved_profile=$profile" >> "${GITHUB_OUTPUT:?}" || exit 1
+    fi
 else
     perf_gate "$rows" "$baseline" "$driver" || exit 1
 fi

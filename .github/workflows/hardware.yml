@@ -23,9 +23,10 @@ on:
         type: string
         required: false
       save_baseline:
-        description: Replace both performance baselines (default branch only)
-        type: boolean
-        default: false
+        description: Replace selected performance baseline after successful tests (default branch only)
+        type: choice
+        options: [none, rocket-stock, rocket-patched, rknpu, both]
+        default: none
 
 env:
   TEST_SHA: ${{ github.sha }}
@@ -133,15 +134,12 @@ jobs:
       - name: Performance gate
         id: perf
         continue-on-error: true
+        env:
+          SAVE_TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.save_baseline || 'none' }}
         run: |
           set -eo pipefail
-          state="$HOME/.local/state/freerknpu/${{ matrix.driver }}.tsv"
-          if [ -f "$state" ]; then
-            cp "$state" ".ci/perf-baseline-${{ matrix.driver }}.tsv"
-            sha256sum ".ci/perf-baseline-${{ matrix.driver }}.tsv"
-          fi
           bash scripts/ci_perf.sh --build-dir .ci/build --driver "${{ matrix.driver }}" \
-            ${{ github.event_name == 'workflow_dispatch' && inputs.save_baseline && '--save-baseline' || '' }} 2>&1 | tee .ci/perf-step.log
+            --runner "$SAVE_TARGET" 2>&1 | tee .ci/perf-step.log
       # Same key and path for both drivers, so rknpu and rocket reuse one file.
       - name: Cache F16 llama.cpp model
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -244,11 +242,15 @@ jobs:
             }
           } 2>&1 | tee .ci/sanitize-step.log
       - name: Save perf baseline
-        if: ${{ success() && github.event_name == 'workflow_dispatch' && inputs.save_baseline }}
+        if: ${{ success() && github.event_name == 'workflow_dispatch' && steps.perf.outputs.saved_profile }}
+        env:
+          PROFILE: ${{ steps.perf.outputs.saved_profile }}
         run: |
-          mkdir -p "$HOME/.local/state/freerknpu"
-          cp ".ci/perf-baseline-${{ matrix.driver }}.tsv" "$HOME/.local/state/freerknpu/${{ matrix.driver }}.tsv"
-          sha256sum "$HOME/.local/state/freerknpu/${{ matrix.driver }}.tsv"
+          state="$HOME/.local/state/freerknpu"
+          mkdir -p "$state"
+          cp ".ci/perf-baseline-$PROFILE.tsv" "$state/$PROFILE.tsv.new"
+          mv "$state/$PROFILE.tsv.new" "$state/$PROFILE.tsv"
+          sha256sum "$state/$PROFILE.tsv"
       - name: Collect sanitizer diagnostics
         if: always() && steps.revision.outcome == 'success'
         run: |
