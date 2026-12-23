@@ -448,6 +448,7 @@ struct freerknpu_weight {
     uint32_t n, k;
     freerknpu_weight *next;
     std::unique_ptr<command_cache[]> commands;
+    bool compact = false;
 };
 
 static uint32_t core_count(uint32_t n) {
@@ -1002,7 +1003,8 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
     for (uint32_t s = 0; s < count; ++s) {
         const uint32_t n0 = s * max_strip_n;
         const uint32_t chunk = min_u32(max_strip_n, n - n0);
-        const uint32_t lanes = device->lanes(chunk);
+        const bool compact = packed && packed->compact;
+        const uint32_t lanes = compact && plan.rows == 1 ? 1 : device->lanes(chunk);
         const uint32_t base = (k0 / max_slice_k * count + s) * stride;
         column_range columns[3];
         for (uint32_t i = 0; i < lanes; ++i) {
@@ -1023,7 +1025,9 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
         for (; queued < lanes; ++queued) {
             auto &ctx = device->lane(queued);
             const auto &input = device->shared_vm ? device->input_buf : ctx.input_buf;
-            const auto &weight = packed ? packed->strips[base + queued] : ctx.weight_buf;
+            buffer weight = packed ? packed->strips[base + (compact ? 0 : queued)] : ctx.weight_buf;
+            if (compact)
+                weight.dma += columns[queued].start * kp * 2;
             const bool reuse =
                 packed && packed->commands && plan.rows > 1 && plan.tiles * command_bytes <= max_cached_bytes;
             auto &cache = reuse ? packed->commands[base + queued] : ctx.commands;
@@ -1362,12 +1366,15 @@ int freerknpu_weight_prepare(freerknpu_device *device, uint32_t n, uint32_t k, c
             return -ENOMEM;
         if (weight->commands)
             device->command_slots -= weight->strips.size();
+        // A single mapping lets short decode projections avoid two scheduler
+        // jobs. Prefill still splits at aligned column banks in the same BO.
+        weight->compact = device->shared_vm && num_strips == 1 && align_up(n) * align_up(k) <= 131072;
         for (uint32_t s = 0; s < num_strips; ++s) {
             const uint32_t n0 = s % strip_count(n) * max_strip_n;
             const uint32_t k0 = s / strip_count(n) * max_slice_k;
             const uint32_t chunk = min_u32(max_strip_n, n - n0);
             const uint32_t width = min_u32(max_slice_k, k - k0);
-            const uint32_t lanes = device->lanes(chunk);
+            const uint32_t lanes = weight->compact ? 1 : device->lanes(chunk);
             for (uint32_t i = 0; i < lanes; ++i) {
                 const auto part = split_columns(chunk, i, lanes);
                 const auto *src = w + size_t(n0 + part.start) * k + k0;

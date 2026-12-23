@@ -141,6 +141,20 @@ static bool accuracy(freerknpu_device *dev, Shape shape, std::mt19937 &rng) {
     }
     std::fill(out.begin(), out.end(), NAN);
     rc = freerknpu_matmul_prepared(dev, m, a.data(), weight, out.data());
+    if (!rc && m == 65 && n == 192 && k == 576) {
+        // The same prepared weight can switch between three lanes and one.
+        std::vector<float> row(n, NAN);
+        rc = freerknpu_matmul_prepared(dev, 1, a.data(), weight, row.data());
+        if (!rc && !std::equal(row.begin(), row.end(), out.begin())) {
+            std::fprintf(stderr, "decode after prefill disagrees with first row\n");
+            freerknpu_weight_free(dev, weight);
+            return false;
+        }
+        if (!rc) {
+            std::fill(out.begin(), out.end(), NAN);
+            rc = freerknpu_matmul_prepared(dev, m, a.data(), weight, out.data());
+        }
+    }
     if (!rc && m == 1) {
         if (!check("prepared")) {
             freerknpu_weight_free(dev, weight);

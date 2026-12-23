@@ -103,7 +103,7 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
             auto &lane = dev->lane(i);
             auto *in = reinterpret_cast<uint32_t *>(jobs[i].in_bo_handles);
             auto *weight = dev->weights;
-            while (weight && weight->strips[i].handle != in[2])
+            while (weight && weight->strips[weight->compact ? 0 : i].handle != in[2])
                 weight = weight->next;
             auto &commands = weight && weight->commands ? weight->commands[i].buf : lane.commands.buf;
             CHECK(in[0] == commands.handle && in[1] == dev->input_buf.handle);
