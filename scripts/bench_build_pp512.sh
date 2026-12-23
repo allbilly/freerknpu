@@ -4,12 +4,17 @@
 # Optional: JOBS=4 TMPDIR=/tmp LLAMA_COMMIT=<full SHA> scripts/bench_build_pp512.sh
 # Uses this FreeRKNPU checkout and a fresh llama.cpp clone. Verifies the header,
 # exported scheduling hint and plugin linkage. Does not pin clocks or time inference.
+# On RK3588 boards build on CPUs 0-3 to reduce heat. Set BUILD_CPUS=0-7 to
+# use both clusters. This has no effect on the benchmark's CPU affinity.
 # Keep the printed directory until both boards have completed their benchmarks.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-revision=${LLAMA_COMMIT:-8634ee19e3207c47a85f7ff8e12990ada3250c9e}
+revision=${LLAMA_COMMIT:-0ce18b72d5a28d320f4d4ff4f85d9bbae7618601}
 [[ $revision =~ ^[0-9a-f]{40}$ ]] || { echo "Expected a full llama.cpp SHA" >&2; exit 2; }
-jobs=${JOBS:-4}
+jobs=${JOBS:-3}
+if grep -aq 'rockchip,rk3588' /proc/device-tree/compatible 2>/dev/null; then
+    taskset -pc "${BUILD_CPUS:-0-3}" "$$"
+fi
 root=$(mktemp -d "${TMPDIR:-/tmp}/pp-build.XXXXXX")
 root=$(realpath "$root")
 prefix=$root/install

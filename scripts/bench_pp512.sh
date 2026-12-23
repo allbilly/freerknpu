@@ -5,7 +5,7 @@
 #   scripts/bench_pp512.sh rknpu /path/to/SmolLM2-135M-Instruct-F16.gguf .ci/llama-build-dl/bin
 # Use rocket instead of rknpu on the other host. Match llama.cpp builds for comparisons.
 # Both hosts keep single-row projections on CPU, including the final prompt token.
-# Optional: LLAMA_COMMIT=8634ee1 enforces a revision prefix. Otherwise record the
+# Optional: LLAMA_COMMIT=0ce18b7 enforces a revision prefix. Otherwise record the
 # detected revision and require it and the matmul count to match across runs.
 # Requires Python 3, taskset, g++ with OpenMP, libdrm headers and a cool board.
 # Measures 14 pp512 samples (two runs), then 7 instrumented prompts. Reports
@@ -13,6 +13,10 @@
 # multiply in ms/prompt. Reports means and per-prompt medians across timed runs.
 # Vendor submit can block; compare submit + wait together.
 # IRQ deltas are system-wide and include warm-up. No root needed after pinning.
+# Wait for a peak below 50 C before each run. BENCH_START_TEMP_MC can select
+# a different start limit up to 55000. The 80 C safety stop always applies.
+# Each run saves sampled thermal zones, cooling states and clock readbacks.
+# Missing sysfs values are null. Clock readbacks alone cannot prove PLL rates.
 # Send the printed .tar.gz back. Contains logs and timing data, no weights.
 set -euo pipefail
 [[ $# == 3 && ( $1 == rknpu || $1 == rocket ) ]] || {
@@ -43,14 +47,14 @@ export FREERKNPU_DRIVER=$driver FREERKNPU_ROCKET_CORES=3 FREERKNPU_PROFILE=1 FRE
     uname -srvm
     git rev-parse HEAD
     git status --short -- src include
-    sha256sum src/freerknpu.cpp "$bin/llama-bench"
+    sha256sum src/freerknpu.cpp "$bin/llama-bench" "$bin/libggml-freerknpu.so"
     c++ --version
     for f in /sys/class/devfreq/dmc/cur_freq /sys/module/rocket/notes/.note.gnu.build-id; do
         if [[ -r $f ]]; then
             if [[ $f == */cur_freq ]]; then echo "DDR $(cat "$f")"; else od -An -tx1 -j16 "$f"; fi
         fi
     done
-    env | grep -E '^(OMP_|GOMP_|FREERKNPU_ROCKET_|FREERKNPU_FORCE_MATMUL=)' || true
+    env | grep -E '^(OMP_|GOMP_|FREERKNPU_ROCKET_|FREERKNPU_FORCE_MATMUL=|BENCH_START_TEMP_MC=)' || true
 } > "$out/metadata.log"
 sha256sum "$model" | tee -a "$out/metadata.log" | grep -q '^5157ca60744d21631818364854ac8e4452e1b8022d2ab4c8a2f9cda2344afb30 ' || {
     echo "Expected SmolLM2-135M-Instruct-F16.gguf from the CI comparison" >&2
@@ -128,8 +132,19 @@ import json, os, re, statistics, subprocess, sys, time
 from pathlib import Path
 out, binary, model, run = sys.argv[1:]
 os.chdir(out)
-def temp():
-    return max(int(f.read_text()) for f in Path("/sys/class/thermal").glob("thermal_zone*/temp"))
+thermal = Path("/sys/class/thermal")
+zones = sorted(thermal.glob("thermal_zone*/temp"))
+cooling = sorted(thermal.glob("cooling_device*/cur_state"))
+clocks = sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy*/scaling_cur_freq"))
+clocks += [Path("/sys/module/rocket/parameters/rocket_active_clk_hz"),
+           Path("/sys/class/devfreq/fdab0000.npu/cur_freq"), Path("/sys/class/devfreq/dmc/cur_freq")]
+def read_optional(path):
+    try:
+        return int(path.read_text())
+    except (OSError, ValueError):
+        return None
+def temperatures():
+    return [int(f.read_text()) for f in zones]
 def irqs():
     counts = {}
     for line in Path("/proc/interrupts").read_text().splitlines():
@@ -137,8 +152,11 @@ def irqs():
             fields = line.split()
             counts[fields[0]] = sum(int(x) for x in fields[1:9] if x.isdigit())
     return counts
+limit = int(os.environ.get("BENCH_START_TEMP_MC", "50000"))
+if not 0 < limit <= 55000:
+    sys.exit("BENCH_START_TEMP_MC must be between 1 and 55000")
 deadline = time.monotonic() + 120
-while temp() >= 55000:
+while max(temperatures()) >= limit:
     if time.monotonic() > deadline:
         sys.exit("Board too warm")
     time.sleep(1)
@@ -147,19 +165,29 @@ env = dict(os.environ, LD_PRELOAD=str(lib/"libfreerknpu.so.0"), LD_LIBRARY_PATH=
 cmd = [binary+"/llama-bench", "-m", model, "-p", "512", "-n", "0", "-r", "7",
        "-t", "4", "-fa", "1", "-ngl", "99", "-dev", "FreeRKNPU", "-o", "json"]
 before = irqs()
-peak = temp()
+peak = max(temperatures())
+samples = []
+start = time.monotonic()
+next_sample = start
 deadline = time.monotonic() + 60
 with open(run+".json","w") as stdout, open(run+".log","w") as stderr:
     with subprocess.Popen(["taskset","-c","4-7"] + cmd, env=env, stdout=stdout, stderr=stderr) as p:
         try:
             while p.poll() is None:
-                peak = max(peak, temp())
-                if peak >= 80000 or time.monotonic() > deadline:
-                    sys.exit("Thermal or timeout stop")
+                now = time.monotonic()
+                temps = temperatures()
+                peak = max(peak, max(temps))
+                if now >= next_sample or peak >= 80000:
+                    samples.append([round(now-start, 3), *temps, *[read_optional(f) for f in cooling+clocks]])
+                    next_sample = now + .1
+                if peak >= 80000 or now > deadline:
+                    sys.exit(f"Thermal or timeout stop: {peak/1000} C, see {run}.thermal.json")
                 time.sleep(.02)
         finally:
             if p.poll() is None:
                 p.kill()
+            fields = ["elapsed_s", *map(str, zones+cooling+clocks)]
+            Path(run+".thermal.json").write_text(json.dumps({"fields": fields, "samples": samples}))
         if p.returncode:
             sys.exit(f"llama-bench failed: see {run}.log")
 after = irqs()
@@ -215,5 +243,5 @@ PY
 done
 check >> "$out/clocks.log"
 tar -czf "$out.tar.gz" -C "$out" -- clocks.log metadata.log summary.log \
-    control{1,2}.{json,log} profile.{json,log}
+    control{1,2}.{json,log,thermal.json} profile.{json,log,thermal.json}
 echo "Results: $out.tar.gz"
