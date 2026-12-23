@@ -125,7 +125,7 @@ jobs:
       cancel-in-progress: false
     timeout-minutes: 90
     steps:
-      - name: Verify Rocket job label
+      - name: Verify Rocket variant and synchronous decode settings
         if: matrix.driver == 'rocket'
         env:
           EXPECTED: ${{ matrix.variant }}
@@ -139,7 +139,9 @@ jobs:
           if [[ $variant == rocket-patched ]]; then
             for param in rocket_retain_vm rocket_sync_batch; do
               if ! grep -qxE 'Y|1' "/sys/module/rocket/parameters/$param"; then
-                echo "::error::Patched Rocket requires $param=1. Load a synchronous-capable module with rocket_retain_vm=1 rocket_sync_batch=1 before starting CI."
+                msg="Patched Rocket requires $param=1. Load a synchronous-capable module with rocket_retain_vm=1 rocket_sync_batch=1 before starting CI."
+                echo "::error::$msg"
+                echo "### Rocket preflight failed: $msg No benchmarks ran." >> "$GITHUB_STEP_SUMMARY"
                 exit 1
               fi
             done
@@ -222,7 +224,9 @@ jobs:
           LLAMA_COMMIT="$BASELINE_COMMIT" bash scripts/ci_llamacpp.sh --skip-build --ops-only --driver "${{ matrix.driver }}"
           test "$(cat .ci/llama-baseline-revision.log)" = "$BASELINE_COMMIT"
       - name: Require performance gate
-        if: ${{ !cancelled() }}
+        # A failed prerequisite already fails the job. Still enforce an unexpected
+        # skip and any real benchmark failure, even if a later step also failed.
+        if: ${{ !cancelled() && (!failure() || steps.perf.outcome == 'failure') }}
         env:
           PERF_OUTCOME: ${{ steps.perf.outcome }}
         run: |
