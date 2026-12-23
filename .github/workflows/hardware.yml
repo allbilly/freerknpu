@@ -184,10 +184,16 @@ jobs:
           LLAMA_COMMIT="$BASELINE_COMMIT" bash scripts/ci_llamacpp.sh --skip-build --ops-only --driver "${{ matrix.driver }}"
           test "$(cat .ci/llama-baseline-revision.log)" = "$BASELINE_COMMIT"
       - name: Require performance gate
-        if: always() && steps.perf.outcome == 'failure'
+        if: ${{ !cancelled() }}
+        env:
+          PERF_OUTCOME: ${{ steps.perf.outcome }}
         run: |
-          echo "::error::Performance gate failed on ${{ matrix.driver }}. See the Performance gate step for details."
-          if [ -f .ci/perf-step.log ]; then
+          if [ "$PERF_OUTCOME" = success ]; then
+            echo "Performance gate passed on ${{ matrix.driver }}."
+            exit 0
+          fi
+          echo "::error::Performance gate on ${{ matrix.driver }}: ${PERF_OUTCOME:-missing}. Expected success."
+          if [ "$PERF_OUTCOME" = failure ] && [ -f .ci/perf-step.log ]; then
             tail -20 .ci/perf-step.log
           fi
           exit 1
