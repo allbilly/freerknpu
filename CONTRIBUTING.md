@@ -36,7 +36,8 @@ execution failures stop the check immediately. Baseline saves never retry.
 
 ### Switching Rocket modules
 
-Load the desired module before starting CI. Keep it loaded for the whole job.
+[Build and load the desired Rocket module](docs/rocket.md) before starting CI.
+Keep it loaded for the whole job.
 CI uses `rocket-stock` when the module has no `rocket_npu_clk_hz` parameter
 and `rocket-patched` when it does. A patched module with the parameter set
 to zero still needs the configured fixed clock (1 GHz by default) to pass.

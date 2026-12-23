@@ -4,7 +4,9 @@ FreeRKNPU runs matrix multiplication on the Rockchip RK3588/RK3588S NPU from C o
 C++. It supports both the vendor `rknpu` on Linux 6.1 and mainline `rocket` on Linux 6.18
 and needs no proprietary RKNN runtime or Mesa userspace.
 
-The C API may change.
+The CMake package version is **0.3.0**. The C API may change.
+For mainline Linux, see [installing stock or patched Rocket](docs/rocket.md).
+Vendor `rknpu` users can skip the Rocket setup.
 
 ## Known issues
 
@@ -21,9 +23,13 @@ The C API may change.
 
 ## Quick start
 
-On Debian or Ubuntu:
+On Debian or Ubuntu, start in a directory without an existing `freerknpu`
+checkout. The commands pin the runtime tested in hardware CI.
 ```sh
-sudo apt-get update && sudo apt-get install -y libdrm-dev
+sudo apt-get update && sudo apt-get install -y build-essential cmake git libdrm-dev
+git clone https://github.com/allbilly/freerknpu.git
+cd freerknpu
+git checkout --detach b5d786b0bf86ec19b959a0b312abc9a172a1917b
 # System-wide install: omit -DCMAKE_INSTALL_PREFIX and run install with sudo.
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build build -j "$(nproc)"
@@ -33,19 +39,20 @@ cmake --install build
 
 On an RK3588/RK3588S NPU host:
 ```bash
-build/test-matmul rknpu
+build/test-matmul rknpu  # or: build/test-matmul rocket
 # Exit 0: the device passed.
 # Exit 77: the driver was unavailable.
 
-# Benchmark: selects the driver whose test passed
+# Optional benchmark on a board with a local performance baseline
 sudo scripts/clock_pin.sh
 scripts/ci_hardware.sh
 # --save-baseline: first run or an intentional baseline update only.
 ```
 
 Without `--driver`, the benchmark selects the driver whose correctness test
-passed. Pass `--driver rknpu` or `--driver rocket` to pin one, for example to
-compare a specific driver's baseline.
+passed. Pass `--driver rknpu` or `--driver rocket` to pin one. For a first
+local measurement, use `scripts/ci_hardware.sh --driver rocket --save-baseline`
+(substitute `rknpu` on vendor Linux). This writes a local file under `.ci/`.
 
 The matmul rows are the vendor `rknpu` case from the environment table below,
 with clocks pinned by `scripts/clock_pin.sh`. `--weight-mode prepared` keeps
@@ -62,31 +69,29 @@ preparation outside the timed call, and each row is the fastest of three runs.
 | ffn up     | 1   | 1536 | 576  | 77.2    | 22.9   |
 | ffn down   | 1   | 576  | 1536 | 75.8    | 23.3   |
 
-Inference llama.cpp:
+### llama.cpp
+
+From the FreeRKNPU checkout after installation, build the adapter tested
+with this runtime in a fresh sibling directory. The backend is off by
+default. Download the [SmolLM2 F16 model](https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/resolve/9e6855bc4be717fca1ef21360a1db4b29d5c559a/SmolLM2-135M-Instruct-F16.gguf)
+to the current directory before benchmarking.
+
 ```sh
-# https://github.com/allbilly/llama.cpp/tree/freerknpu
-# https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-F16.gguf
-taskset -c 4-7 llama-bench -m SmolLM2-135M-Instruct-F16.gguf -p 512 -n 0 -r 1 -t 4 \
+git clone --branch freerknpu-pr1 https://github.com/allbilly/llama.cpp.git ../llama.cpp
+git -C ../llama.cpp checkout --detach 0ce18b72d5a28d320f4d4ff4f85d9bbae7618601
+cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_FREERKNPU=ON -DCMAKE_PREFIX_PATH="$HOME/.local" -DLLAMA_BUILD_TESTS=ON
+cmake --build ../llama.cpp/build -j4 --target llama-bench llama-perplexity test-backend-ops
+export LD_LIBRARY_PATH="$HOME/.local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+FREERKNPU_FORCE_MATMUL=1 ../llama.cpp/build/bin/test-backend-ops test -b FreeRKNPU -o MUL_MAT
+FREERKNPU_PROFILE=1 taskset -c 4-7 ../llama.cpp/build/bin/llama-bench \
+  -m SmolLM2-135M-Instruct-F16.gguf -p 512 -n 128 -r 1 -t 4 \
   -dev FreeRKNPU -ngl 99 -fa 1
-llama-perplexity -m SmolLM2-135M-Instruct-F16.gguf -c 512 -t 4 \
-  -dev FreeRKNPU -ngl 99 -f wikitext-2-raw/wiki.test.raw
 ```
 
-| Test (tokens/s)     | FreeRKNPU                 | CPU-only            |
-| ------------------- | ------------------------- | ------------------- |
-| `llama-bench` pp512 | 1127.56 (1122.23-1128.62) | 88.11 (81.76-88.40) |
-| `llama-bench` tg128 | 66.79 (62.44-66.83)       | 67.47 (66.23-67.79) |
-
-Median (range) of five alternating runs per build at `38c0618d8`.
-Clocks were verified before and after each run.
-For tg128 use `-p 0 -n 128`. For CPU-only,
-build with `-DGGML_FREERKNPU=OFF` and replace `-dev FreeRKNPU -ngl 99` with `-ngl 0`.
-Vendor `rknpu` passed 86/86 `MUL_MAT` cases and F16 inference.
-
-| Board | Kernel | Driver | Status |
-| --- | --- | --- | --- |
-| Orange Pi 5 (RK3588S) | `6.1.99-rockchip-rk3588` | vendor `rknpu` | API, matmul and llama.cpp passed |
-| Orange Pi 5 (RK3588S) | `6.18.67-current-rockchip64` | mainline `rocket` | API, matmul and llama.cpp passed in [CI #74](https://github.com/allbilly/freerknpu/actions/runs/51018490412) |
+The [hardware run for `b5d786b`](https://github.com/allbilly/freerknpu/actions/runs/51391196786)
+passed on vendor `rknpu` and patched `rocket`. See [CONTRIBUTING.md](CONTRIBUTING.md)
+for the paired CPU benchmark and 100-chunk WikiText-2 comparison.
 
 ### Roofline
 
@@ -109,7 +114,7 @@ The [C API](include/freerknpu.h) computes `C = A W^T` synchronously.
 - By default M is 1 to 512, N is >= 1 and K is 1 to 4096.
 - `freerknpu_supports_matmul(m, n, k)` checks shape support offline. It does not reserve memory.
 - `freerknpu_prefers_matmul(m, n, k)` prefers the NPU for supported shapes. Single rows (`M=1`) default to NPU on vendor RKNPU and on three-core Rocket with synchronous batches enabled. Stock Rocket and older patched modules default to CPU for single rows. Set `FREERKNPU_FORCE_MATMUL=cpu` or `1` to select CPU or NPU explicitly. This hint does not change direct matmul calls.
-- The hint reads `FREERKNPU_DRIVER`. Explicit driver names need no device access. With `auto` or no setting, the first unforced single-row query caches whether the runtime detected Rocket. A failed probe leaves all supported shapes preferred.
+- The hint reads `FREERKNPU_DRIVER`. For unforced single rows, `auto` caches driver detection and `rocket` may open the device to query synchronous support. If opening fails, `auto` retains NPU preference and explicit `rocket` prefers CPU. Restart applications after changing modules.
 - Rocket queues up to three jobs per output strip by default (`FREERKNPU_ROCKET_CORES=3`), one per group of 32-column banks. Set `FREERKNPU_ROCKET_CORES=1` for one context. The vendor driver ignores Rocket settings.
 - Both drivers use the same tile and column plans, input packing, weight packing and command generation. On stock Rocket, three independent DRM opens require separate packed input copies. OpenMP synchronizes the copies in parallel. Each context can retain smaller buffers for alternating projection sizes.
 - When the local Rocket parallel ABI v1 is detected, three scheduler queues share one DRM address space. The runtime packs and synchronizes one input and submits the jobs together. Inputs, commands and weights use device-read-only mappings. Set `FREERKNPU_ROCKET_SHARED_VM=0` before opening the device to force the independent opens for comparison.
@@ -124,8 +129,6 @@ The [C API](include/freerknpu.h) computes `C = A W^T` synchronously.
 - Invalid shapes return `-EINVAL`, nonfinite inputs `-ERANGE`.
 
 The experimental CMake option `-DFREERKNPU_EXTENDED=ON` permits M up to 4096 and K up to 16384. It batches rows, uses N strips and K slices up to 8192, and adds the second K slice to the first in FP32. This can change rounding. Both drivers passed the sampled [capacity tests](docs/matmul-capacity.md). Extended dimensions remain opt-in.
-
-See [Lessons from the RK3588 INT8 backend](docs/rknpu-branch-review.md) for the observed llama.cpp graph and proposed FP16 experiments.
 
 ```c
 #include <freerknpu.h>

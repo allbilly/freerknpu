@@ -13,7 +13,7 @@ These are software limits. N can span multiple strips. The extended limits are e
 
 For a full 512-row batch with padded K of 576, both drivers use 176 + 176 + 160 rows to balance CPU unpacking. This keeps three tasks per active core. Each task uses two passes (88, 88 and 80 rows per pass, respectively). The previous 224 + 224 + 64 layout used five passes in total. The change leaves the supported shape limits and single-row plan unchanged.
 
-On RK3588S with Rocket at 1 GHz, SmolLM2-135M F16 pp512 median throughput rose from 1213.645 to 1219.470 tokens/s across 28 samples per layout (llama.cpp `0ce18b7`, four A76 threads, flash attention, CPU decode). Separate profiles showed mean unpack time dropping from 38.461 to 34.834 ms per prompt. The balanced layout still needs vendor hardware validation.
+On RK3588S with Rocket at 1 GHz, SmolLM2-135M F16 pp512 median throughput rose from 1213.645 to 1219.470 tokens/s across 28 samples per layout (llama.cpp `0ce18b7`, four A76 threads, flash attention, CPU decode). Separate profiles showed mean unpack time dropping from 38.461 to 34.834 ms per prompt. The [0.3.0 candidate](https://github.com/allbilly/freerknpu/actions/runs/51391196786) passed hardware checks on vendor RKNPU and patched Rocket.
 
 The extra weight reserve is a **hypothesis** based on the 16-column packed block. The guard requires `ceil(rows*Kp/16384) + ceil(16*Kp/16384) <= 12`. This agrees with the sampled K failures but cannot explain the N=11008 failure. The independent K and N bounds stay in force. The planner never increases a tile beyond the measured scheduling budgets based on this hypothesis.
 
@@ -31,9 +31,9 @@ Source: [src/freerknpu.cpp](../src/freerknpu.cpp). Round each K slice and N stri
 
 One ioctl can submit several tasks. Counting submissions alone cannot establish any of these results.
 
-- Within a batch of B rows, `plan_rows` normally chooses `min(B,112,floor(65536/Kp))` rows. On `rknpu` for B >= 128 divisible by 16 and 576 <= Kp <= 2048, it uses `min(B,16*floor(131072/(16*Kp)))`.
+- Within a batch of B rows, `plan_rows` normally chooses `min(B,112,floor(65536/Kp))` rows. On both drivers for B >= 128 divisible by 16 and 576 <= Kp <= 2048, it uses `min(B,16*floor(131072/(16*Kp)))`, with the 512-row balancing rule above.
 - `emit_task` assigns `ceil(rows*Kp/16384)` of 12 CBUF banks to activations and the remainder to weights. It sets `h=2` above 65536 activation elements, requires even rows in that case and limits rows per pass to 112. The K descriptor fields alone do not establish a safe K. There is no demonstrated universal M*N*K cutoff.
-- For Np=32, 64 and >=96, the vendor driver gets one, two and three cores respectively. Rocket queues the corresponding number of independent jobs on separate DRM contexts before waiting. Linux selects the physical cores. `FREERKNPU_ROCKET_CORES=1` restricts Rocket to one context. The thresholds are heuristics. The stock vendor **strict** limit is N <= 32 by dispatch policy. Larger single-core N on the vendor driver needs an experimental override.
+- For Np=32, 64 and >=96, the vendor driver gets one, two and three cores respectively. Stock Rocket queues the corresponding number of independent jobs on separate DRM contexts. Patched Rocket can share one address space and use synchronous batches for prepared single rows. `FREERKNPU_ROCKET_CORES=1` restricts Rocket to one context. The stock vendor **strict** limit is N <= 32 by dispatch policy.
 
 Calculated ordinary single-pass bounds, before hardware validation:
 
@@ -107,8 +107,6 @@ An isolated ggml build based on `8455b412187592e15cb8f66692451852cd37b9d9` raise
 
 [CI #74](https://github.com/allbilly/freerknpu/actions/runs/51018490412) passed default and extended hardware checks on `rknpu` and `rocket` with runtime `73e634f` and adapter `3688d7f62`. Hardware tests check one-shot and prepared outputs, including M, K and N tails. The planner loop covers all padded K slices and M=1..512; tests sample larger logical shapes. Exhaustive N, all mixed tails and extended model scheduler validation remain open.
 
-The existing `test-backend-ops` executable loaded the rebuilt adapter and passed 116/116 default and 131/131 extended vendor `MUL_MAT` tests. A separate SmolLM2-135M F16 smoke test completed pp128 and tg8 with both libraries using an existing `llama-bench` at `c33d34dae`. See `../freerknpu-llama/build-capacity/{ops-default,ops-wide,smoke-plan,smoke-wide}.log`. This smoke test did not trace individual model nodes.
-
 The extended ggml graph sweep used four CPU threads on cores 4-7, warmed read-only mapped weights, five alternating trials per backend and exact binary-fraction output checks after each timed group. All 40 shape pairs passed. NPU times were below CPU times at every sampled M (powers of two from 1 through 512). M=1 measurements in microseconds, median [min,max]:
 
 | N | K | CPU | NPU |
@@ -118,7 +116,7 @@ The extended ggml graph sweep used four CPU threads on cores 4-7, warmed read-on
 | 4096 | 4096 | 1546.71 [1542.57,1551.71] | 1072.60 [1070.40,1075.40] |
 | 11008 | 4096 | 4250.67 [4239.67,4259.33] | 2863.25 [2852.00,2868.00] |
 
-Local artifacts: `../freerknpu-m-sweep/graph.jsonl`, `sweep.cpp`, `run.py` and both source diffs. All 400 end-of-trial NPU clock samples were 1 GHz. The sweep excludes first-use packing, writable snapshots, model scheduling and end-to-end generation. It does not establish a universal crossover. Keep M=1 eligible.
+All 400 end-of-trial NPU clock samples were 1 GHz. The sweep excludes first-use packing, writable snapshots, model scheduling and end-to-end generation. It does not establish a universal crossover.
 
 ## Experiment protocol and remaining validation
 
