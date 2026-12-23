@@ -110,7 +110,6 @@ jobs:
       LLAMA_COMMIT: ${{ needs.candidate.outputs.llama_commit }}
       BASELINE_COMMIT: ${{ needs.candidate.outputs.baseline_commit }}
       FREERKNPU_ROCKET_CORES: '3'
-      PPL_CHUNKS: ${{ (github.event_name == 'workflow_dispatch' || github.ref_name == github.event.repository.default_branch || startsWith(github.ref_name, 'release/')) && '100' || '4' }}
     strategy:
       fail-fast: false
       matrix:
@@ -192,9 +191,9 @@ jobs:
           bash scripts/ci_llamacpp.sh --skip-build --paired --driver "${{ matrix.driver }}" \
             --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
           test "$(cat .ci/llama-revision.log)" = "$LLAMA_COMMIT"
-      - name: Compare CPU and FreeRKNPU perplexity (${{ env.PPL_CHUNKS }} chunks)
+      - name: Compare CPU and FreeRKNPU perplexity (100 chunks)
         run: |
-          bash scripts/ci_ppl.sh "${{ matrix.driver }}" "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf" "$PPL_CHUNKS"
+          bash scripts/ci_ppl.sh "${{ matrix.driver }}" "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf" 100
       - name: Verify extended runtime with the same ggml adapter
         env:
           FREERKNPU_DRIVER: ${{ matrix.driver }}

@@ -121,10 +121,9 @@ the CPU-only baseline. CI probes the adapter's single-row default and uses
 that policy for the matching run. The `rocket-patched` job label alone
 does not establish synchronous decode support. The NPU sample reports
 completed synchronous batches and scheduled fallbacks when supported.
-A separate perplexity check runs the first four 512-token chunks of the
-checksum-verified WikiText-2 raw test split on CPU and FreeRKNPU for feature
-branch pushes. Default-branch pushes, `release/*` branches and manual runs
-use 100 chunks. Use a full run for release qualification.
+Every hardware run, including feature-branch pushes, compares CPU and
+FreeRKNPU perplexity on the first 100 512-token chunks of the checksum-verified
+WikiText-2 raw test split. Use these results in the PR description.
 The check requires `curl` and `unzip` and reports both finite estimates without imposing
 a quality threshold. After the paired build, reproduce that check locally with:
 
