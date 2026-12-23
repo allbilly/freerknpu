@@ -141,8 +141,8 @@ static bool accuracy(freerknpu_device *dev, Shape shape, std::mt19937 &rng) {
     }
     std::fill(out.begin(), out.end(), NAN);
     rc = freerknpu_matmul_prepared(dev, m, a.data(), weight, out.data());
-    if (!rc && m == 65 && n == 192 && k == 576) {
-        // The same prepared weight can switch between three lanes and one.
+    if (!rc && m == 65 && (n == 192 || n == 576) && k == 576) {
+        // Switch between three prefill lanes and one or two decode lanes.
         std::vector<float> row(n, NAN);
         rc = freerknpu_matmul_prepared(dev, 1, a.data(), weight, row.data());
         if (!rc && !std::equal(row.begin(), row.end(), out.begin())) {
@@ -426,7 +426,7 @@ int main(int argc, char **argv) {
         {17, 4096, 32},   {1, 1, 1},       {1, 9, 9},        {5, 17, 13},      {17, 33, 49},
         {1, 4128, 32},    {3, 4100, 37},   {1, 32, 32},      {15, 31, 4095},   {16, 32, 4096},
         {17, 33, 4096},   {1, 4095, 31},   {1, 4097, 33},    {111, 63, 576},   {112, 64, 576},
-        {113, 65, 576},   {127, 95, 1024}, {129, 97, 1024},  {512, 1536, 576},
+        {113, 65, 576},   {127, 95, 1024}, {129, 97, 1024},  {512, 1536, 576}, {65, 576, 576},
 #ifdef FREERKNPU_EXTENDED
         {7, 32, 8191},    {8, 32, 8192},   {9, 33, 8192},    {1, 64, 4097},    {1, 96, 6144},
         {1, 8191, 32},    {1, 8192, 32},   {1, 8193, 33},    {257, 32, 8192},  {513, 33, 576},
