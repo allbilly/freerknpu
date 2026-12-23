@@ -103,8 +103,9 @@ Review all submitted code yourself.
 
 ## After you open the pull request
 
-Hosted CI skips branch pushes and pull requests that change only `docs/`.
-Changes outside `docs/`, including `README.md`, still trigger CI.
+Hosted CI skips branch pushes and pull requests that change only files under
+`docs/`, Markdown files (`*.md`) anywhere in the repository, or both.
+Any other changed file triggers CI.
 Pushes to any branch in
 `allbilly/freerknpu`, including `main`, are eligible for hardware testing.
 Pull requests, fork pushes, tags and branch deletions do not request hardware.
