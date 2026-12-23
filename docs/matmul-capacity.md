@@ -11,6 +11,10 @@ The ggml adapter asks `freerknpu_supports_matmul` about the logical shape. It ac
 
 These are software limits. N can span multiple strips. The extended limits are experimental. The current implementation bounds each row batch by 512 and 32 ordinary tiles to keep the task array within Rocket's limit. Both drivers use the same logical range. `plan_rows` checks the full tile and its remainder through `plan_task`, which also supplies the bank count and pass count to `emit_task`. Each core gets a positive multiple of 32 columns within the strip. The emitter checks the actual width. The offline query cannot predict allocation failures, device state or driver errors.
 
+For a full 512-row batch with padded K of 576, both drivers use 176 + 176 + 160 rows to balance CPU unpacking. This keeps three tasks per active core. Each task uses two passes (88, 88 and 80 rows per pass, respectively). The previous 224 + 224 + 64 layout used five passes in total. The change leaves the supported shape limits and single-row plan unchanged.
+
+On RK3588S with Rocket at 1 GHz, SmolLM2-135M F16 pp512 median throughput rose from 1213.645 to 1219.470 tokens/s across 28 samples per layout (llama.cpp `0ce18b7`, four A76 threads, flash attention, CPU decode). Separate profiles showed mean unpack time dropping from 38.461 to 34.834 ms per prompt. The balanced layout still needs vendor hardware validation.
+
 The extra weight reserve is a **hypothesis** based on the 16-column packed block. The guard requires `ceil(rows*Kp/16384) + ceil(16*Kp/16384) <= 12`. This agrees with the sampled K failures but cannot explain the N=11008 failure. The independent K and N bounds stay in force. The planner never increases a tile beyond the measured scheduling budgets based on this hypothesis.
 
 For example, logical K=11008 uses slices 8192 and 2816 in the extended build. Packing reads each source row with stride 11008. Prepared buffers are indexed by K slice then N strip. Each output element receives the first result followed by FP32 addition of the second. Different reduction order can change rounding. A logical K=10240 never emits the timed-out K=10240 descriptor.

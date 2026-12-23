@@ -522,7 +522,9 @@ int main() {
     CHECK(!freerknpu_supports_matmul(1, 32, UINT32_MAX));
     CHECK(freerknpu_supports_matmul(max_m, max_strip_n + 1, max_k));
     CHECK(strip_count(UINT32_MAX) == UINT32_MAX / max_strip_n + 1);
-    CHECK(plan_rows(512, 576).tiles == 3);
+    const auto full = plan_rows(512, 576);
+    CHECK(full.tiles == 3 && full.tile == 176 && full.rows - 2 * full.tile == 160);
+    CHECK(plan_rows(224, 576).tile == 224);
     CHECK(plan_rows(512, 1536).tiles == 7);
     for (uint32_t kp = 32; kp <= max_slice_k; kp += 32) {
         for (uint32_t m = 1; m <= 512; ++m) {

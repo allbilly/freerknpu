@@ -284,6 +284,9 @@ static row_plan plan_rows(uint32_t m, uint32_t kp) {
     uint32_t tile = min_u32(rows, limit);
     if (rows >= 128 && rows % tile_row_alignment == 0 && kp >= 576 && kp <= 2048)
         tile = min_u32(rows, (tile_element_budget / kp) & ~(tile_row_alignment - 1));
+    // Balance unpack work across three tiles: 176/176/160 instead of 224/224/64.
+    if (rows == 512 && tile == 2 * max_task_rows)
+        tile = 176;
     if (!plan_task(tile, kp).passes || (rows % tile && !plan_task(rows % tile, kp).passes))
         return {};
     return {rows, tile, (rows + tile - 1) / tile};
