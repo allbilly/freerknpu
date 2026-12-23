@@ -3,7 +3,9 @@
 # From the FreeRKNPU checkout, with a dynamic FreeRKNPU llama-bench build:
 #   sudo scripts/clock_pin.sh
 #   scripts/bench_pp512.sh rknpu /path/to/SmolLM2-135M-Instruct-F16.gguf .ci/llama-build-dl/bin
-# Use rocket instead of rknpu on the other host. Use llama.cpp 8634ee1 on both.
+# Use rocket instead of rknpu on the other host. Match llama.cpp builds for comparisons.
+# Optional: LLAMA_COMMIT=8634ee1 enforces a revision prefix. Otherwise record the
+# detected revision and require it and the matmul count to match across runs.
 # Requires Python 3, taskset, g++ with OpenMP, libdrm headers and a cool board.
 # Measures 14 pp512 samples (two runs), then 7 instrumented prompts. Reports
 # packing, synchronization, submission, completion, unpacking and time outside
@@ -120,7 +122,7 @@ export FREERKNPU_DRIVER=$driver FREERKNPU_ROCKET_CORES=3 FREERKNPU_PROFILE=1 FRE
 for run in control1 control2 profile; do
     check >> "$out/clocks.log"
     python3 - "$out" "$bin" "$model" "$run" <<'PY' | tee -a "$out/summary.log"
-import json, os, statistics, subprocess, sys, time
+import json, os, re, statistics, subprocess, sys, time
 from pathlib import Path
 out, binary, model, run = sys.argv[1:]
 os.chdir(out)
@@ -163,16 +165,36 @@ row, = json.loads(Path(run+".json").read_text())
 ts = row["samples_ts"]
 print(run, row["build_commit"], "peak C", peak/1000, "IRQ deltas",
       {k: after[k]-v for k,v in before.items()}, "tokens/s", ts)
-if len(ts) != 7 or not row["build_commit"].startswith("8634ee1"):
-    sys.exit("Expected seven samples with llama.cpp 8634ee1")
+if len(ts) != 7 or any(x <= 0 for x in ts):
+    sys.exit("Expected seven positive throughput samples")
+revision = row["build_commit"]
+expected = os.environ.get("LLAMA_COMMIT", "")
+if not re.fullmatch("[0-9a-f]{7,40}", revision):
+    sys.exit(f"Unknown llama.cpp revision: {revision}")
+if expected and (not re.fullmatch("[0-9a-f]{7,40}", expected) or
+                 not (revision.startswith(expected) or expected.startswith(revision))):
+    sys.exit(f"Expected llama.cpp {expected}, measured {revision}")
+def calls(label):
+    log = Path(label+".log").read_text()
+    total = sum(map(int, re.findall(r"FreeRKNPU: driver=\w+ matmuls=(\d+)", log)))
+    count, rem = divmod(total, len(ts)+1)
+    if rem or not count:
+        sys.exit(f"{label}: inconsistent matmul count {total} including warm-up")
+    return count
+count = calls(run)
+first, = json.loads(Path("control1.json").read_text())
+if first["build_commit"] != revision or calls("control1") != count:
+    sys.exit("Revision or matmuls per prompt changed during benchmark")
+print("matmuls/prompt", count)
 if run == "profile":
     control = sum((json.loads(Path(f"control{i}.json").read_text())[0]["samples_ts"] for i in (1,2)), [])
     print("control tokens/s median", statistics.median(control), "mean", statistics.mean(control))
     rows = [list(map(int,l.split()[1:])) for l in Path("profile.log").read_text().splitlines() if l.startswith("PP512 ")]
-    if len(rows) != 207*8 or any(r[:3] != rows[i%207][:3] for i,r in enumerate(rows)):
-        sys.exit("Expected warm-up plus seven identical 207-matmul prompts")
+    if len(rows) != count*(len(ts)+1) or any(len(r) != 12 or r[:3] != rows[i%count][:3]
+                                            for i,r in enumerate(rows)):
+        sys.exit(f"Expected warm-up plus seven identical {count}-matmul prompts")
     names = "other pack input_fini output_fini commands submit output_prep_wait unpack input_prep".split()
-    ms = [sum(col)/7e6 for col in list(zip(*rows[207:]))[3:]]
+    ms = [sum(col)/len(ts)/1e6 for col in list(zip(*rows[count:]))[3:]]
     total = statistics.mean(512000/x for x in ts)
     print("profile ms/prompt", dict(zip(names, [round(x,3) for x in ms])))
     print("submit+wait", sum(ms[5:7]), "multiply", sum(ms), "outside", total-sum(ms), "total", total)
