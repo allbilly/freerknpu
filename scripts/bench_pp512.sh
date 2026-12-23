@@ -4,6 +4,7 @@
 #   sudo scripts/clock_pin.sh
 #   scripts/bench_pp512.sh rknpu /path/to/SmolLM2-135M-Instruct-F16.gguf .ci/llama-build-dl/bin
 # Use rocket instead of rknpu on the other host. Match llama.cpp builds for comparisons.
+# Both hosts keep single-row projections on CPU, including the final prompt token.
 # Optional: LLAMA_COMMIT=8634ee1 enforces a revision prefix. Otherwise record the
 # detected revision and require it and the matmul count to match across runs.
 # Requires Python 3, taskset, g++ with OpenMP, libdrm headers and a cool board.
@@ -36,6 +37,7 @@ check() {
     fi
 }
 check | tee "$out/clocks.log"
+export FREERKNPU_DRIVER=$driver FREERKNPU_ROCKET_CORES=3 FREERKNPU_PROFILE=1 FREERKNPU_FORCE_MATMUL=cpu
 {
     uname -srvm
     git rev-parse HEAD
@@ -47,7 +49,7 @@ check | tee "$out/clocks.log"
             if [[ $f == */cur_freq ]]; then echo "DDR $(cat "$f")"; else od -An -tx1 -j16 "$f"; fi
         fi
     done
-    env | grep -E '^(OMP_|GOMP_|FREERKNPU_ROCKET_)' || true
+    env | grep -E '^(OMP_|GOMP_|FREERKNPU_ROCKET_|FREERKNPU_FORCE_MATMUL=)' || true
 } > "$out/metadata.log"
 sha256sum "$model" | tee -a "$out/metadata.log" | grep -q '^5157ca60744d21631818364854ac8e4452e1b8022d2ab4c8a2f9cda2344afb30 ' || {
     echo "Expected SmolLM2-135M-Instruct-F16.gguf from the CI comparison" >&2
@@ -118,7 +120,6 @@ for mode in control profile; do
     c++ -std=c++17 -O3 -DNDEBUG -fPIC -fvisibility-inlines-hidden -fopenmp -shared \
         -Wl,-soname,libfreerknpu.so.0 -Isrc -Iinclude "$src" -o "$out/$mode/libfreerknpu.so.0"
 done
-export FREERKNPU_DRIVER=$driver FREERKNPU_ROCKET_CORES=3 FREERKNPU_PROFILE=1 FREERKNPU_FORCE_MATMUL=0
 for run in control1 control2 profile; do
     check >> "$out/clocks.log"
     python3 - "$out" "$bin" "$model" "$run" <<'PY' | tee -a "$out/summary.log"
@@ -190,6 +191,8 @@ if run == "profile":
     control = sum((json.loads(Path(f"control{i}.json").read_text())[0]["samples_ts"] for i in (1,2)), [])
     print("control tokens/s median", statistics.median(control), "mean", statistics.mean(control))
     rows = [list(map(int,l.split()[1:])) for l in Path("profile.log").read_text().splitlines() if l.startswith("PP512 ")]
+    if any(r and r[0] == 1 for r in rows):
+        sys.exit("Single-row matmul reached the NPU; check the llama.cpp adapter")
     if len(rows) != count*(len(ts)+1) or any(len(r) != 12 or r[:3] != rows[i%count][:3]
                                             for i,r in enumerate(rows)):
         sys.exit(f"Expected warm-up plus seven identical {count}-matmul prompts")
