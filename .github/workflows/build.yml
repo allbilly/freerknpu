@@ -15,12 +15,17 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
+        runner: [ubuntu-24.04-arm]
         compiler: [g++, clang++]
         shared: ["ON", "OFF"]
+        include:
+          - runner: ubuntu-24.04
+            compiler: g++
+            shared: "ON"
     env:
       CC: ${{ matrix.compiler == 'g++' && 'gcc' || 'clang' }}
       CXX: ${{ matrix.compiler }}
@@ -29,7 +34,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libdrm-dev clang clang-format-18
+        run: sudo apt-get update && sudo apt-get install -y libdrm-dev clang libomp-dev clang-format-18
       - name: scripts/ci_format.sh
         run: bash scripts/ci_format.sh
       - name: Configure matrix cell
@@ -47,7 +52,7 @@ jobs:
           ctest --test-dir .ci/extended -E '^(rknpu|rocket)$' --no-tests=error --output-on-failure
 
   sanitizers:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,7 +100,7 @@ jobs:
       fail-fast: false
       matrix:
         revision: ${{ fromJSON(needs.adapters.outputs.revisions) }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

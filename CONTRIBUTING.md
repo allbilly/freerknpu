@@ -110,6 +110,10 @@ Pushes to any branch in
 `allbilly/freerknpu`, including `main`, are eligible for hardware testing.
 Pull requests, fork pushes, tags and branch deletions do not request hardware.
 
+Hosted ARM64 runners test shared and static builds with GCC and Clang,
+run sanitizers and check llama.cpp compatibility. One x86-64 GCC shared
+build checks portability. Only the RK3588 boards run NPU tests.
+
 Hosted CI builds the current runtime against the baseline and the resolved
 `freerknpu-pr1` tip, once per distinct SHA. Both boards receive those SHAs.
 Review every commit link in the candidate summary and any changes to the
