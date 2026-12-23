@@ -164,6 +164,7 @@ struct rocket_submit {
 static constexpr auto rocket_parallel = _IOWR('d', 0x44, rocket_submit);
 static constexpr uint64_t rocket_parallel_v1 = 0x524b5001;
 static constexpr uint64_t rocket_chain = 1;
+static constexpr uint64_t rocket_cap_output = 2;
 
 static_assert(sizeof(mem_create) == 48 && sizeof(mem_map) == 16 && sizeof(mem_destroy) == 16 &&
               sizeof(mem_sync) == 32);
@@ -454,6 +455,7 @@ static column_range split_columns(uint32_t n, uint32_t i, uint32_t lanes) {
 struct submit_context {
     int fd = -1;
     bool shared_vm = false, borrowed_fd = false, chained = false;
+    bool readonly_output = false;
     uint32_t input_handles[3]{};
     bool use_rocket = false, submit_failed = false;
     bool profile = false;
@@ -524,11 +526,15 @@ struct submit_context {
         uint32_t size = (bytes + page_bytes - 1) & ~(page_bytes - 1);
         uint64_t dma = 0;
         uint64_t mmap_offset = 0;
+        const bool output = readonly_output && &buf == &output_buf;
         if (use_rocket) {
             rocket_create create = {};
             create.size = size;
-            const auto request = shared_vm && &buf != &output_buf ? _IOWR('d', 0x45, rocket_create)
-                                                                  : _IOWR('d', 0x40, rocket_create);
+            auto request = _IOWR('d', 0x40, rocket_create);
+            if (output)
+                request = _IOWR('d', 0x46, rocket_create);
+            else if (shared_vm && &buf != &output_buf)
+                request = _IOWR('d', 0x45, rocket_create);
             if (int rc = drm_ioctl(fd, request, &create))
                 return rc;
             buf.handle = create.handle;
@@ -556,7 +562,8 @@ struct submit_context {
             release(buf);
             return -EOVERFLOW;
         }
-        void *ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, mmap_offset);
+        void *ptr =
+            mmap(nullptr, size, output ? PROT_READ : PROT_READ | PROT_WRITE, MAP_SHARED, fd, mmap_offset);
         if (ptr == MAP_FAILED) {
             int rc = -errno;
             release(buf);
@@ -568,8 +575,8 @@ struct submit_context {
         buf.active = bytes;
         buf.clean = 0;
         buf.device_owned = use_rocket;
-        // A new rocket BO starts owned by the CPU; prep it before use.
-        return use_rocket ? sync(buf, false) : 0;
+        // Output-only BOs stay device-owned until the first completion.
+        return use_rocket && !output ? sync(buf, false) : 0;
     }
 
     int sync(buffer &buf, bool to_device) {
@@ -577,6 +584,10 @@ struct submit_context {
             // PREP starts CPU ownership and waits for prior NPU jobs; FINI
             // synchronizes caches for the next NPU access.
             if (to_device) {
+                if (readonly_output && &buf == &output_buf) {
+                    buf.device_owned = true;
+                    return 0;
+                }
                 rocket_fini fini = {buf.handle, 0};
                 int rc = drm_ioctl(fd, _IOW('d', 0x43, rocket_fini), &fini);
                 if (!rc)
@@ -1233,12 +1244,17 @@ int freerknpu_open(freerknpu_device **out, const char *drv) {
                             probe.reserved == rocket_parallel_v1;
         const char *chain = getenv("FREERKNPU_ROCKET_CHAIN");
         device->chained = device->shared_vm && (probe.jobs & rocket_chain) && (!chain || strcmp(chain, "0"));
+        const char *output = getenv("FREERKNPU_ROCKET_READONLY_OUTPUT");
+        device->readonly_output =
+            device->shared_vm && (probe.jobs & rocket_cap_output) && (!output || strcmp(output, "0"));
         if (device->profile)
-            fprintf(stderr, "FreeRKNPU: rocket_shared_vm=%d chain=%d\n", device->shared_vm, device->chained);
+            fprintf(stderr, "FreeRKNPU: rocket_shared_vm=%d chain=%d readonly_output=%d\n", device->shared_vm,
+                    device->chained, device->readonly_output);
         for (uint32_t i = 1; i < 3; ++i) {
             auto &ctx = device->lane(i);
             ctx.shared_vm = ctx.borrowed_fd = device->shared_vm;
             ctx.chained = device->chained;
+            ctx.readonly_output = device->readonly_output;
             ctx.use_rocket = true;
             ctx.fd = device->shared_vm ? fd : open_node("rocket", ctx.use_rocket, exclusive);
             if (ctx.fd < 0) {
