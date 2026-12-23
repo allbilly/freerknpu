@@ -22,6 +22,7 @@ static Fault fault;
 static bool multi, shared, chained;
 static bool readonly_output;
 static unsigned outputs;
+static unsigned prepared_command_finis;
 static unsigned started, waited;
 static int owner[32];
 
@@ -101,11 +102,15 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
         for (unsigned i = 0; i < 3; ++i) {
             auto &lane = dev->lane(i);
             auto *in = reinterpret_cast<uint32_t *>(jobs[i].in_bo_handles);
-            CHECK(in[0] == lane.command_buf.handle && in[1] == dev->input_buf.handle);
+            auto *weight = dev->weights;
+            while (weight && weight->strips[i].handle != in[2])
+                weight = weight->next;
+            auto &commands = weight && weight->commands ? weight->commands[i].buf : lane.commands.buf;
+            CHECK(in[0] == commands.handle && in[1] == dev->input_buf.handle);
             CHECK(!i || !lane.input_buf.handle);
             CHECK(jobs[i].task_count == 2);
-            auto *cmd = static_cast<uint64_t *>(lane.command_buf.ptr);
-            uint64_t link = chained ? lane.command_buf.dma + command_bytes : 0;
+            auto *cmd = static_cast<uint64_t *>(commands.ptr);
+            uint64_t link = chained ? commands.dma + command_bytes : 0;
             CHECK(cmd[108] == (0x0101000000000010ULL | (link << 16)));
             CHECK(cmd[109] == (chained ? 0x0101000000370014ULL : 0x0101000000000014ULL));
             CHECK(cmd[command_words + 108] == 0x0101000000000010ULL);
@@ -163,10 +168,16 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
         return 0;
     }
     case _IOW('d', 0x43, rocket_fini):
+        if (shared)
+            for (auto *weight = dev->weights; weight; weight = weight->next)
+                for (unsigned i = 0; i < 3; ++i)
+                    if (weight->commands &&
+                        static_cast<rocket_fini *>(data)->handle == weight->commands[i].buf.handle)
+                        ++prepared_command_finis;
         if (readonly_output)
             for (unsigned i = 0; i < 3; ++i)
                 CHECK(static_cast<rocket_fini *>(data)->handle != dev->lane(i).output_buf.handle);
-        if (static_cast<rocket_fini *>(data)->handle == dev->lane(index).command_buf.handle)
+        if (static_cast<rocket_fini *>(data)->handle == dev->lane(index).commands.buf.handle)
             ++command_finis;
         if (static_cast<rocket_fini *>(data)->handle == rocket_weight_handle)
             ++rocket_weight_finis;
@@ -185,7 +196,7 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
             auto *job = reinterpret_cast<rocket_job *>(submit->jobs);
             CHECK(job->in_bo_handle_count == 3 && job->out_bo_handle_count == 1);
             auto *in = reinterpret_cast<uint32_t *>(job->in_bo_handles);
-            CHECK(in[0] == lane.command_buf.handle && in[1] == lane.input_buf.handle);
+            CHECK(in[0] == lane.commands.buf.handle && in[1] == lane.input_buf.handle);
             CHECK(*reinterpret_cast<uint32_t *>(job->out_bo_handles) == lane.output_buf.handle);
             for (unsigned h : {in[0], in[1], in[2], lane.output_buf.handle})
                 CHECK(h && h <= created && owner[h] == fd);
@@ -226,7 +237,7 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
             for (unsigned i = 1; i < 3; ++i)
                 if (static_cast<rocket_prep *>(data)->handle == dev->lane(i).output_buf.handle)
                     index = i;
-        if (static_cast<rocket_prep *>(data)->handle == dev->lane(index).command_buf.handle)
+        if (static_cast<rocket_prep *>(data)->handle == dev->lane(index).commands.buf.handle)
             ++command_preps;
         if (multi && (started & (1u << index))) {
             CHECK(started == 7 || fault == Fault::submit);
@@ -324,10 +335,10 @@ static void exercise(Fault mode) {
         }
         for (unsigned i = 0; i < c.size(); ++i)
             CHECK(c[i] == i);
-        auto *cmd = static_cast<uint64_t *>(dev->command_buf.ptr);
+        auto *cmd = static_cast<uint64_t *>(dev->commands.buf.ptr);
         CHECK(cmd[8] == 0x0201007000011020ULL && cmd[112 + 8] == 0x0201000100011020ULL);
         CHECK(cmd[108] ==
-              (0x0101000000000010ULL | (vendor ? uint64_t(dev->command_buf.dma + 896) << 16 : 0)));
+              (0x0101000000000010ULL | (vendor ? uint64_t(dev->commands.buf.dma + 896) << 16 : 0)));
         CHECK(cmd[111] == 0x00810000000d0008ULL);
         CHECK(syncs == (vendor && !fast_cache_enabled ? 6u : 0u));
         if (!vendor) {
@@ -384,9 +395,10 @@ static void exercise_multi(bool prepared, Fault mode) {
     check_113 = false;
     fault = mode;
     created = released = submitted = started = waited = 0;
-    outputs = 0;
+    outputs = prepared_command_finis = 0;
     CHECK(!freerknpu_open(&dev, "rocket"));
     CHECK(dev->lanes(32) == 1 && dev->lanes(33) == 2 && dev->lanes(64) == 2 && dev->lanes(65) == 3);
+    const auto slots = dev->command_slots;
     unsigned rows = shared ? 113 : 2;
     std::vector<uint16_t> a(rows * 32), w(95 * 32);
     for (unsigned i = 0; i < a.size(); ++i)
@@ -418,6 +430,24 @@ static void exercise_multi(bool prepared, Fault mode) {
             for (unsigned i = 0; i < rows * 95; ++i)
                 CHECK(dst[i] == 100 * (i / 95) + i % 95 + 2);
             CHECK(dst.back() == -1);
+            if (prepared) {
+                CHECK(prepared_command_finis == 3);
+                dev->command_slots = 2;
+                freerknpu_weight *fallback = nullptr;
+                CHECK(!freerknpu_weight_prepare(dev, 95, 32, w.data(), &fallback));
+                CHECK(!fallback->commands);
+                freerknpu_weight_free(dev, fallback);
+                CHECK(dev->command_slots == 2);
+                dev->command_slots = slots - 3;
+                freerknpu_weight *other = nullptr;
+                CHECK(!freerknpu_weight_prepare(dev, 95, 32, w.data(), &other));
+                for (auto *current : {other, weight}) {
+                    started = waited = 0;
+                    CHECK(!freerknpu_matmul_prepared(dev, rows, a.data(), current, dst.data()));
+                    CHECK(waited == 7 && prepared_command_finis == 6);
+                }
+                freerknpu_weight_free(dev, other);
+            }
         }
     } else {
         CHECK(rc == (mode == Fault::submit ? -ERANGE : -ETIMEDOUT));
@@ -427,9 +457,13 @@ static void exercise_multi(bool prepared, Fault mode) {
     }
     if (weight)
         freerknpu_weight_free(dev, weight);
+    CHECK(dev->command_slots == slots);
     CHECK(outputs == (readonly_output ? 3u : 0u));
     if (mode == Fault::none) {
-        if (readonly_output)
+        if (readonly_output && prepared)
+            check_close("FreeRKNPU: rocket_context_submissions=4,4,4\n"
+                        "FreeRKNPU: driver=rocket matmuls=4 submissions=12\n");
+        else if (readonly_output)
             check_close("FreeRKNPU: rocket_context_submissions=2,2,2\n"
                         "FreeRKNPU: driver=rocket matmuls=2 submissions=6\n");
         else
@@ -451,6 +485,7 @@ static void exercise_multi(bool prepared, Fault mode) {
 }
 
 int main() {
+    CHECK(!unsetenv("FREERKNPU_ROCKET_COMMAND_CACHE"));
     CHECK(!unsetenv("FREERKNPU_ROCKET_READONLY_OUTPUT"));
     CHECK(!unsetenv("FREERKNPU_ROCKET_CHAIN"));
     CHECK(!unsetenv("FREERKNPU_ROCKET_SHARED_VM"));

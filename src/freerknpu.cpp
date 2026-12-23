@@ -49,6 +49,9 @@ static constexpr int nonfinite_input = 1;
 // Four A76 cores handle the transfers; the NPU benchmark is pinned to 4-7.
 static constexpr uint32_t transfer_threads = 4;
 static constexpr uint32_t max_rocket_tasks = 32;
+// Limit prepared commands to 8 MiB of additional GEM storage per device.
+static constexpr uint32_t max_cached_commands = 1024;
+static constexpr uint32_t max_cached_bytes = 2 * page_bytes;
 static constexpr uint32_t submit_timeout_ms = 6000;
 
 // A task may cover at most 64K elements; larger shapes split into two passes.
@@ -430,11 +433,18 @@ static bool emit_task(uint64_t *dst, uint32_t m, uint32_t n, uint32_t k, uint32_
     return !overflow && word_count == command_words;
 }
 
+struct command_cache {
+    buffer buf{};
+    uint32_t key[6]{};
+    rocket_task tasks[max_rocket_tasks]{};
+};
+
 struct freerknpu_weight {
     freerknpu_device *dev;
     std::vector<buffer> strips;
     uint32_t n, k;
     freerknpu_weight *next;
+    std::unique_ptr<command_cache[]> commands;
 };
 
 static uint32_t core_count(uint32_t n) {
@@ -460,17 +470,16 @@ struct submit_context {
     bool use_rocket = false, submit_failed = false;
     bool profile = false;
     unsigned long long submissions = 0;
-    buffer input_buf{}, weight_buf{}, output_buf{}, command_buf{}, task_buf{};
+    buffer input_buf{}, weight_buf{}, output_buf{}, task_buf{};
     buffer spare_input{}, spare_output{};
-    uint32_t cached_key[6] = {};
+    command_cache commands{};
     vendor_submit cached_submit{};
-    rocket_task cached_tasks[max_rocket_tasks]{};
 
     void shutdown() {
         if (fd < 0)
             return;
         for (buffer *buf :
-             {&task_buf, &command_buf, &output_buf, &weight_buf, &input_buf, &spare_input, &spare_output})
+             {&task_buf, &commands.buf, &output_buf, &weight_buf, &input_buf, &spare_input, &spare_output})
             release(*buf);
         if (!borrowed_fd)
             close(fd);
@@ -486,7 +495,7 @@ struct submit_context {
     // teardown releases the kernel objects. Clear buf so a second release
     // cannot unmap it again.
     int release(buffer &buf) {
-        memset(cached_key, 0, sizeof(cached_key));
+        memset(commands.key, 0, sizeof(commands.key));
         if (!buf.handle)
             return 0;
         if (buf.ptr) {
@@ -716,7 +725,10 @@ struct submit_context {
     }
 
     int submit_strip(uint32_t m, uint32_t n, uint32_t kp, uint32_t tile, uint32_t tiles, const buffer &input,
-                     const buffer &weight, rocket_job &job) {
+                     const buffer &weight, rocket_job &job, command_cache &cache) {
+        auto &command_buf = cache.buf;
+        auto &cached_key = cache.key;
+        auto &cached_tasks = cache.tasks;
         uint32_t np = align_up(n);
         uint32_t cores = use_rocket ? 1 : core_count(np);
         uint32_t total = cores * tiles;
@@ -887,6 +899,7 @@ struct submit_context {
 
 struct freerknpu_device : submit_context {
     std::mutex lock{};
+    size_t command_slots = 0;
     bool lock_per_submit = false, exclusive = false, failed = false;
     unsigned long long matmuls = 0;
     freerknpu_weight *weights = nullptr;
@@ -928,8 +941,13 @@ struct freerknpu_device : submit_context {
 
     void release_weight(freerknpu_weight *weight) {
         const uint32_t count = lanes(weight->n);
-        for (size_t i = 0; i < weight->strips.size(); ++i)
+        if (weight->commands)
+            command_slots += weight->strips.size();
+        for (size_t i = 0; i < weight->strips.size(); ++i) {
+            if (weight->commands)
+                lane(i % count).release(weight->commands[i].buf);
             lane(i % count).release(weight->strips[i]);
+        }
         delete weight;
     }
 };
@@ -1003,8 +1021,11 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
             auto &ctx = device->lane(queued);
             const auto &input = device->shared_vm ? device->input_buf : ctx.input_buf;
             const auto &weight = packed ? packed->strips[base + queued] : ctx.weight_buf;
+            const bool reuse =
+                packed && packed->commands && plan.rows > 1 && plan.tiles * command_bytes <= max_cached_bytes;
+            auto &cache = reuse ? packed->commands[base + queued] : ctx.commands;
             rc = ctx.submit_strip(plan.rows, columns[queued].width, kp, plan.tile, plan.tiles, input, weight,
-                                  jobs[queued]);
+                                  jobs[queued], cache);
             if (rc)
                 break;
         }
@@ -1247,6 +1268,9 @@ int freerknpu_open(freerknpu_device **out, const char *drv) {
         const char *output = getenv("FREERKNPU_ROCKET_READONLY_OUTPUT");
         device->readonly_output =
             device->shared_vm && (probe.jobs & rocket_cap_output) && (!output || strcmp(output, "0"));
+        const char *cache = getenv("FREERKNPU_ROCKET_COMMAND_CACHE");
+        if (device->shared_vm && (!cache || strcmp(cache, "0")))
+            device->command_slots = max_cached_commands;
         if (device->profile)
             fprintf(stderr, "FreeRKNPU: rocket_shared_vm=%d chain=%d readonly_output=%d\n", device->shared_vm,
                     device->chained, device->readonly_output);
@@ -1326,9 +1350,15 @@ int freerknpu_weight_prepare(freerknpu_device *device, uint32_t n, uint32_t k, c
         uint32_t num_strips = strip_count(n) * (1 + (k - 1) / max_slice_k);
         const uint32_t stride = device->lanes(n);
         std::vector<buffer> strips(num_strips * stride);
-        auto *weight = new (std::nothrow) freerknpu_weight{device, std::move(strips), n, k, device->weights};
+        std::unique_ptr<command_cache[]> commands;
+        if (strips.size() <= device->command_slots)
+            commands.reset(new (std::nothrow) command_cache[strips.size()]);
+        auto *weight = new (std::nothrow)
+            freerknpu_weight{device, std::move(strips), n, k, device->weights, std::move(commands)};
         if (!weight)
             return -ENOMEM;
+        if (weight->commands)
+            device->command_slots -= weight->strips.size();
         for (uint32_t s = 0; s < num_strips; ++s) {
             const uint32_t n0 = s % strip_count(n) * max_strip_n;
             const uint32_t k0 = s / strip_count(n) * max_slice_k;
