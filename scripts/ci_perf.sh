@@ -82,6 +82,8 @@ npu_clock_status() {
     local summary=/sys/kernel/debug/clk/clk_summary rate= dt=
     if [ -r "$devfreq/cur_freq" ]; then
         printf '  %-8s cur=%s max=%s\n' NPU "$(cat "$devfreq/cur_freq")" "$(cat "$devfreq/max_freq" 2>/dev/null)"
+    elif [ -r "$param" ]; then
+        printf '  %-8s requested=%s (rocket_npu_clk_hz)\n' NPU "$(cat "$param")"
     elif [ -r "$summary" ]; then
         rate=$(awk '
             $0 ~ /fdab0000\.npu/ && prev != "" { print prev_rate; exit }
@@ -93,8 +95,6 @@ npu_clock_status() {
             }
         ' "$summary")
         printf '  %-8s actual=%s\n' NPU "${rate:-unavailable}"
-    elif [ -r "$param" ]; then
-        printf '  %-8s requested=%s (rocket_npu_clk_hz)\n' NPU "$(cat "$param")"
     else
         dt=$(dt_npu_hz)
         printf '  %-8s fixed-dt=%s (actual needs root)\n' NPU "${dt:-unavailable}"
@@ -163,7 +163,7 @@ perf_gate() { # rows baseline driver
         || { note "  [!] baseline clocks are not verified: rerun with --save-baseline"; return 1; }
     check_metadata kernel "$(baseline_field "$header" kernel)" "$(uname -r)" || return 1
     check_metadata board "$(baseline_field "$header" board)" "$board" || return 1
-    check_metadata module_sha256 "$(baseline_field "$header" module_sha256)" "$(baseline_field "$metadata" module_sha256)" || return 1
+    check_metadata "$module_key" "$(baseline_field "$header" "$module_key")" "$(baseline_field "$metadata" "$module_key")" || return 1
     check_metadata compiler "$(baseline_field "$header" compiler)" "$compiler" || return 1
     check_metadata compiler_version "$(baseline_field "$header" compiler_version)" "$(baseline_field "$metadata" compiler_version)" || return 1
     check_metadata cxx_flags "$(baseline_field "$header" cxx_flags)" "$(baseline_field "$metadata" cxx_flags)" || return 1
@@ -282,11 +282,25 @@ board=$(tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -m1 '^roc
 [ -n "$board" ] || board=unknown
 if command -v taskset > /dev/null; then affinity=4-7; else affinity=none; fi
 model=$(tr -d '\0' < /proc/device-tree/model | tr ' ' '_')
-module=$(modinfo -n "$driver" 2>/dev/null)
-module_sha=$(sha256sum "$module" 2>/dev/null | cut -d' ' -f1)
+module_key=module_sha256
+if [[ $driver = rocket && -e /sys/module/rocket/parameters/rocket_npu_clk_hz ]]; then
+    # modinfo resolves the installed module, which can differ from the one loaded by insmod.
+    module_key=rocket_build_id
+    module_sha=$(od -An -tx1 -v -j16 /sys/module/rocket/notes/.note.gnu.build-id | tr -d ' \n')
+    [[ -n $module_sha ]] || die "loaded Rocket build ID unavailable"
+    if [[ -e /sys/module/rocket/parameters/rocket_active_clk_hz ]]; then
+        exec {rocket_fd}<>/dev/accel/accel0 || die "cannot open Rocket"
+        npu_cur_hz=$(cat /sys/module/rocket/parameters/rocket_active_clk_hz)
+        exec {rocket_fd}>&-
+        [[ $npu_cur_hz = "$npu_cfg_hz" ]] || die "Rocket session rate changed"
+    fi
+else
+    module=$(modinfo -n "$driver" 2>/dev/null)
+    module_sha=$(sha256sum "$module" 2>/dev/null | cut -d' ' -f1)
+fi
 ddr=$(cat /sys/class/devfreq/dmc/cur_freq 2>/dev/null)
 npu_dt=$(dt_npu_hz)
-metadata="model=$model module_sha256=${module_sha:-unknown} ddr_hz=${ddr:-unknown} npu_dt_hz=${npu_dt:-unknown}"
+metadata="model=$model $module_key=${module_sha:-unknown} ddr_hz=${ddr:-unknown} npu_dt_hz=${npu_dt:-unknown}"
 if [ -f "$build_dir/bench-build.txt" ]; then
     metadata="$metadata $(cat "$build_dir/bench-build.txt")"
 fi

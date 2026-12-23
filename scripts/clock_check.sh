@@ -17,7 +17,7 @@
 #
 # Reading the actual mainline NPU rate needs root and a mounted debugfs. The
 # unprivileged stock Rocket preflight accepts a labeled fixed DT rate instead.
-# Patched Rocket requires an actual reading.
+# Patched Rocket reports the active session rate via sysfs or root debugfs.
 #
 # Thermal and hardware limits may still reduce actual frequencies.
 #
@@ -38,7 +38,7 @@ rocket_devices=(
     "$sys/sys/bus/platform/devices/fdac0000.npu"
     "$sys/sys/bus/platform/devices/fdad0000.npu"
 )
-rocket_min_hz=${FREERKNPU_ROCKET_NPU_HZ:-600000000}
+rocket_target_hz=${FREERKNPU_ROCKET_NPU_HZ:-1000000000}
 rc=0
 mainline=0
 rocket_control=none
@@ -97,7 +97,28 @@ if [ ! -e "$npu" ] && [ "$rocket_bound" = 1 ]; then
 fi
 
 if [ "$mainline" = 1 ]; then
-    npu_actual=$(npu_actual_hz)
+    if [ "$rocket_control" = param ]; then
+        npu_hz=$(cat "$rocket_param" 2>/dev/null)
+        if [[ ! $npu_hz =~ ^[1-9][0-9]*$ || $npu_hz != "$rocket_target_hz" ]]; then
+            echo "[!] rocket_npu_clk_hz=${npu_hz:-unavailable} want $rocket_target_hz"
+            exit 1
+        fi
+        # Last close parks the clock even with power/control=on.
+        accel=$sys/dev/accel/accel0
+        [[ -e $accel ]] && exec {rocket_fd}<>"$accel" || {
+            echo "[!] cannot open $accel for Rocket clock verification"
+            exit 1
+        }
+        active_rate=${rocket_param%/*}/rocket_active_clk_hz
+        if [ -e "$active_rate" ]; then
+            npu_actual=$(cat "$active_rate")
+        else
+            npu_actual=$(npu_actual_hz)
+        fi
+        exec {rocket_fd}>&-
+    else
+        npu_actual=$(npu_actual_hz)
+    fi
     if [[ ! $npu_actual =~ ^[1-9][0-9]*$ ]]; then
         if [ "$rocket_control" = none ]; then
             # Stock Rocket has no NPU clock control, so the rate cannot move
@@ -113,24 +134,17 @@ if [ "$mainline" = 1 ]; then
                 rc=1
             fi
         else
-            echo "[!] actual NPU clock unavailable; patched Rocket requires root/debugfs ($debugfs/clk)"
+            echo "[!] patched Rocket requires rocket_active_clk_hz or readable debugfs ($debugfs/clk)"
             rc=1
         fi
     fi
     if [ "$rocket_control" = param ]; then
-        npu_hz=$(cat "$rocket_param" 2>/dev/null)
-        if [[ ! $npu_hz =~ ^[1-9][0-9]*$ ]]; then
-            echo "[!] rocket_npu_clk_hz is unreadable; reload the patched rocket module"
-            rc=1
-        elif [ "$npu_hz" -lt "$rocket_min_hz" ]; then
-            echo "[!] rocket_npu_clk_hz=${npu_hz} want >= ${rocket_min_hz}"
-            rc=1
-        fi
-        if [[ $npu_actual =~ ^[1-9][0-9]*$ ]] && [ "$npu_actual" -lt "$rocket_min_hz" ]; then
-            echo "[!] actual NPU clock=${npu_actual} want >= ${rocket_min_hz}"
+        if [[ $npu_actual != "$rocket_target_hz" ]]; then
+            echo "[!] active NPU clock=${npu_actual:-unavailable} want ${rocket_target_hz}"
             rc=1
         fi
         for dev in "${rocket_devices[@]}"; do
+            [ -e "$rocket_driver/${dev##*/}" ] || { echo "[!] ${dev##*/} not bound to Rocket"; rc=1; }
             control=$(cat "$dev/power/control" 2>/dev/null)
             status=$(cat "$dev/power/runtime_status" 2>/dev/null)
             [[ $control = on && $status = active ]] \

@@ -15,7 +15,7 @@
 # - Stock mainline rocket: no NPU clock control; leave the rate unchanged and
 #   verify the actual clock through clock_check.sh.
 # - Patched mainline rocket: hold the three NPU cores runtime-active and
-#   require rocket_npu_clk_hz to be at least 600 MHz.
+#   require a 1 GHz session by default.
 # - Request maximum frequencies using the userspace governors.
 # - Set scaling_max_freq and the performance governor on CPU policies.
 # - Disable CPU idle state 1 on all eight cores.
@@ -53,7 +53,7 @@ rocket_devices=(
     "$sys/sys/bus/platform/devices/fdac0000.npu"
     "$sys/sys/bus/platform/devices/fdad0000.npu"
 )
-rocket_min_hz=${FREERKNPU_ROCKET_NPU_HZ:-600000000}
+rocket_target_hz=${FREERKNPU_ROCKET_NPU_HZ:-1000000000}
 mainline=0
 rocket_control=none
 
@@ -77,8 +77,8 @@ if [ "$mainline" = 1 ]; then
             echo "[!] rocket_npu_clk_hz is unreadable; reload the patched rocket module" >&2
             exit 1
         fi
-        if [ "$npu_hz" -lt "$rocket_min_hz" ]; then
-            echo "[!] rocket_npu_clk_hz=$npu_hz, want >= $rocket_min_hz" >&2
+        if [ "$npu_hz" != "$rocket_target_hz" ]; then
+            echo "[!] rocket_npu_clk_hz=$npu_hz, want $rocket_target_hz" >&2
             exit 1
         fi
     fi
@@ -122,9 +122,7 @@ pin_devfreq() { # device label hz
 
 if [ "$mainline" = 1 ]; then
     if [ "$rocket_control" = param ]; then
-        # Hold all three cores runtime-active so rocket does not park the shared
-        # NPU clock at 200 MHz between calls. The module parameter is applied on
-        # runtime-resume; clock_check.sh verifies both the request and the state.
+        # Keep the cores awake. The boost only lasts while a DRM client is open.
         for d in "${rocket_devices[@]}"; do
             if [ -w "$d/power/control" ]; then
                 echo on > "$d/power/control"

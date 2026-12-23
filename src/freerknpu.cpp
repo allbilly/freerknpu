@@ -160,6 +160,11 @@ struct rocket_submit {
     uint64_t reserved;
 };
 
+// Local Rocket extension. Stock kernels keep separate DRM opens.
+static constexpr auto rocket_parallel = _IOWR('d', 0x44, rocket_submit);
+static constexpr uint64_t rocket_parallel_v1 = 0x524b5001;
+static constexpr uint64_t rocket_chain = 1;
+
 static_assert(sizeof(mem_create) == 48 && sizeof(mem_map) == 16 && sizeof(mem_destroy) == 16 &&
               sizeof(mem_sync) == 32);
 static_assert(sizeof(vendor_task) == 40 && offsetof(vendor_task, regcmd_addr) == 32);
@@ -448,6 +453,8 @@ static column_range split_columns(uint32_t n, uint32_t i, uint32_t lanes) {
 
 struct submit_context {
     int fd = -1;
+    bool shared_vm = false, borrowed_fd = false, chained = false;
+    uint32_t input_handles[3]{};
     bool use_rocket = false, submit_failed = false;
     bool profile = false;
     unsigned long long submissions = 0;
@@ -460,10 +467,11 @@ struct submit_context {
     void shutdown() {
         if (fd < 0)
             return;
-        for (buffer *buf : {&task_buf, &command_buf, &output_buf, &weight_buf, &input_buf, &spare_input,
-                            &spare_output})
+        for (buffer *buf :
+             {&task_buf, &command_buf, &output_buf, &weight_buf, &input_buf, &spare_input, &spare_output})
             release(*buf);
-        close(fd);
+        if (!borrowed_fd)
+            close(fd);
         fd = -1;
     }
 
@@ -519,7 +527,9 @@ struct submit_context {
         if (use_rocket) {
             rocket_create create = {};
             create.size = size;
-            if (int rc = drm_ioctl(fd, _IOWR('d', 0x40, rocket_create), &create))
+            const auto request = shared_vm && &buf != &output_buf ? _IOWR('d', 0x45, rocket_create)
+                                                                  : _IOWR('d', 0x40, rocket_create);
+            if (int rc = drm_ioctl(fd, request, &create))
                 return rc;
             buf.handle = create.handle;
             dma = create.dma_address;
@@ -694,8 +704,8 @@ struct submit_context {
         return bad ? nonfinite_input : 0;
     }
 
-    int submit_strip(uint32_t m, uint32_t n, uint32_t kp, uint32_t tile, uint32_t tiles,
-                     const buffer &weight) {
+    int submit_strip(uint32_t m, uint32_t n, uint32_t kp, uint32_t tile, uint32_t tiles, const buffer &input,
+                     const buffer &weight, rocket_job &job) {
         uint32_t np = align_up(n);
         uint32_t cores = use_rocket ? 1 : core_count(np);
         uint32_t total = cores * tiles;
@@ -713,7 +723,7 @@ struct submit_context {
         if (int rc = sync(output_buf, true))
             return rc;
 
-        uint32_t current_key[6] = {m, np, kp, input_buf.dma, weight.dma, output_buf.dma};
+        uint32_t current_key[6] = {m, np, kp, input.dma, weight.dma, output_buf.dma};
         if (memcmp(current_key, cached_key, sizeof(current_key))) {
             if (command_buf.device_owned)
                 if (int rc = sync(command_buf, false))
@@ -726,9 +736,9 @@ struct submit_context {
                     uint32_t row = t * tile, rows = min_u32(tile, m - row), idx = core * tiles + t;
                     uint32_t command_address = command_buf.dma + idx * command_bytes;
                     uint32_t next_command =
-                        !use_rocket && t + 1 < tiles ? (command_address + command_bytes) & ~15u : 0;
+                        (!use_rocket || chained) && t + 1 < tiles ? command_address + command_bytes : 0;
                     if (!emit_task(words + idx * command_words, rows, bank_width, kp,
-                                   input_buf.dma + row * kp * 2, weight.dma + bank_start * kp * 2,
+                                   input.dma + row * kp * 2, weight.dma + bank_start * kp * 2,
                                    output_buf.dma + row * np * 4 + bank_start * rows * 4, next_command,
                                    use_rocket))
                         return -EOVERFLOW;
@@ -772,8 +782,9 @@ struct submit_context {
             memcpy(cached_key, current_key, sizeof(current_key));
         }
         if (use_rocket) {
-            uint32_t input_handles[] = {command_buf.handle, input_buf.handle, weight.handle};
-            rocket_job job = {};
+            input_handles[0] = command_buf.handle;
+            input_handles[1] = input.handle;
+            input_handles[2] = weight.handle;
             job.tasks = uintptr_t(cached_tasks);
             job.in_bo_handles = uintptr_t(input_handles);
             job.out_bo_handles = uintptr_t(&output_buf.handle);
@@ -781,6 +792,8 @@ struct submit_context {
             job.task_struct_size = sizeof(rocket_task);
             job.in_bo_handle_count = 3;
             job.out_bo_handle_count = 1;
+            if (shared_vm)
+                return 0;
             rocket_submit submit = {};
             submit.jobs = uintptr_t(&job);
             submit.job_count = 1;
@@ -835,6 +848,14 @@ struct submit_context {
                 auto *s = out + row * np;
                 if (fast_cache_enabled && !use_rocket)
                     cache_range_sync(s + strip * rows, cache_line_bytes * rows, false);
+                if (!accumulate && strip + 16 <= n) {
+                    const auto *src = s + strip * rows;
+                    auto *d = dst + size_t(row) * dst_stride + n0 + strip;
+                    for (uint32_t i = 0; i < rows; ++i)
+                        for (uint32_t j = 0; j < 4; ++j)
+                            memcpy(d + size_t(i) * dst_stride + 4 * j, src + 4 * (i + j * rows), 16);
+                    continue;
+                }
                 for (uint32_t i = 0; i < rows; ++i)
                     for (uint32_t p = strip; p < strip + 16 && p < n; p += 4) {
                         auto *d = dst + size_t(row + i) * dst_stride + n0 + p;
@@ -867,6 +888,31 @@ struct freerknpu_device : submit_context {
 
     uint32_t lanes(uint32_t n) const {
         return extra ? core_count(n) : 1;
+    }
+
+    int sync_inputs(uint32_t count, bool to_device) {
+        if (shared_vm || count == 1) {
+            if (!to_device && (!use_rocket || submit_failed || !input_buf.device_owned))
+                return 0;
+            int rc = sync(input_buf, to_device);
+            if (rc && !to_device)
+                submit_failed = true;
+            return rc;
+        }
+        int errors[3]{};
+        FAST_OMP(omp parallel for num_threads(transfer_threads))
+        for (uint32_t i = 0; i < count; ++i) {
+            auto &ctx = lane(i);
+            if (!to_device && (ctx.submit_failed || !ctx.input_buf.device_owned))
+                continue;
+            errors[i] = ctx.sync(ctx.input_buf, to_device);
+            if (errors[i] && !to_device)
+                ctx.submit_failed = true;
+        }
+        for (int rc : errors)
+            if (rc)
+                return rc;
+        return 0;
     }
 
     void release_weight(freerknpu_weight *weight) {
@@ -910,14 +956,15 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
     const uint32_t width = min_u32(max_slice_k, k - k0);
     const uint32_t kp = align_up(width);
     const uint32_t stride = device->lanes(n);
+    const uint32_t copies = device->shared_vm ? 1 : stride;
     uint16_t *inputs[3];
-    for (uint32_t i = 0; i < stride; ++i) {
+    for (uint32_t i = 0; i < copies; ++i) {
         auto &ctx = device->lane(i);
         if (int rc = ctx.prepare_write(ctx.input_buf, plan.rows * kp * 2))
             return rc;
         inputs[i] = static_cast<uint16_t *>(ctx.input_buf.ptr);
     }
-    if (int rc = device->pack_input(inputs, stride, plan.rows, width, kp, plan.tile, k, a + k0))
+    if (int rc = device->pack_input(inputs, copies, plan.rows, width, kp, plan.tile, k, a + k0))
         return rc;
     const uint32_t count = strip_count(n);
     for (uint32_t s = 0; s < count; ++s) {
@@ -935,19 +982,35 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
                     return rc;
             }
         }
+        if (s == 0)
+            if (int rc = device->sync_inputs(lanes, true))
+                return rc;
+        rocket_job jobs[3]{};
         uint32_t queued = 0;
         int rc = 0;
         for (; queued < lanes; ++queued) {
             auto &ctx = device->lane(queued);
-            if (s == 0) {
-                rc = ctx.sync(ctx.input_buf, true);
-                if (rc)
-                    break;
-            }
+            const auto &input = device->shared_vm ? device->input_buf : ctx.input_buf;
             const auto &weight = packed ? packed->strips[base + queued] : ctx.weight_buf;
-            rc = ctx.submit_strip(plan.rows, columns[queued].width, kp, plan.tile, plan.tiles, weight);
+            rc = ctx.submit_strip(plan.rows, columns[queued].width, kp, plan.tile, plan.tiles, input, weight,
+                                  jobs[queued]);
             if (rc)
                 break;
+        }
+        if (device->shared_vm) {
+            if (rc)
+                return rc;
+            rocket_submit submit{uintptr_t(jobs), lanes, sizeof(rocket_job),
+                                 device->chained ? rocket_chain : 0};
+            if (int err = drm_ioctl(device->fd, rocket_parallel, &submit)) {
+                // A prefix may be in flight. Leave all handles to fd teardown.
+                for (uint32_t i = 0; i < 3; ++i)
+                    device->lane(i).submit_failed = true;
+                return err;
+            }
+            if (device->profile)
+                for (uint32_t i = 0; i < lanes; ++i)
+                    ++device->lane(i).submissions;
         }
         // Drain earlier jobs even when a later submission or wait fails.
         for (uint32_t i = 0; i < queued; ++i) {
@@ -993,17 +1056,9 @@ static int multiply(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k
                 row += plan.rows;
             }
         }
-        for (uint32_t i = 0; i < device->lanes(n); ++i) {
-            auto &ctx = device->lane(i);
-            if (!ctx.use_rocket || ctx.submit_failed || !ctx.input_buf.device_owned)
-                continue;
-            int sync_rc = ctx.sync(ctx.input_buf, false);
-            if (sync_rc) {
-                ctx.submit_failed = true;
-                if (rc >= 0)
-                    rc = sync_rc;
-            }
-        }
+        int sync_rc = device->sync_inputs(device->lanes(n), false);
+        if (sync_rc && rc >= 0)
+            rc = sync_rc;
         if (device->lock_per_submit) {
             int unlock_rc = lock_fd(device->fd, LOCK_UN);
             if (!rc && unlock_rc)
@@ -1172,9 +1227,20 @@ int freerknpu_open(freerknpu_device **out, const char *drv) {
             delete device;
             return -ENOMEM;
         }
+        rocket_submit probe{};
+        const char *shared = getenv("FREERKNPU_ROCKET_SHARED_VM");
+        device->shared_vm = (!shared || strcmp(shared, "0")) && !drm_ioctl(fd, rocket_parallel, &probe) &&
+                            probe.reserved == rocket_parallel_v1;
+        const char *chain = getenv("FREERKNPU_ROCKET_CHAIN");
+        device->chained = device->shared_vm && (probe.jobs & rocket_chain) && (!chain || strcmp(chain, "0"));
+        if (device->profile)
+            fprintf(stderr, "FreeRKNPU: rocket_shared_vm=%d chain=%d\n", device->shared_vm, device->chained);
         for (uint32_t i = 1; i < 3; ++i) {
             auto &ctx = device->lane(i);
-            ctx.fd = open_node("rocket", ctx.use_rocket, exclusive);
+            ctx.shared_vm = ctx.borrowed_fd = device->shared_vm;
+            ctx.chained = device->chained;
+            ctx.use_rocket = true;
+            ctx.fd = device->shared_vm ? fd : open_node("rocket", ctx.use_rocket, exclusive);
             if (ctx.fd < 0) {
                 int rc = ctx.fd;
                 delete device;

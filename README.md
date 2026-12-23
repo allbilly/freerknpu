@@ -10,11 +10,14 @@ The C API may change.
 
 - [ ] Stock Rocket has no NPU clock control. An unprivileged clock check uses
   the fixed device-tree NPU rate; a root debugfs read provides the actual rate.
-- [ ] The patched `rocket_npu_clk_hz` module is an experimental performance
-  investigation, not part of the FreeRKNPU CI contract. The local 600 MHz /
-  1 GHz modules do not enforce the upstream power-domain rule that all three
-  NPU cores stay runtime-resumed while the shared clock is above 200 MHz, so
-  they are not safe general DVFS.
+- [ ] Fixed-rate Rocket is experimental. On a validated board, load the session-based
+  module with `rocket_npu_clk_hz=1000000000`, run `sudo scripts/clock_pin.sh`,
+  then run `scripts/clock_check.sh` as the runner. The runner needs access to
+  `/dev/accel/accel0` and the module's read-only `rocket_active_clk_hz`.
+  Checks open a client to verify the reported rate before the clock parks.
+  For local tests set `FREERKNPU_ROCKET_NPU_HZ` to the exact session rate
+  for both scripts. Patched modules need their own approved performance
+  baseline keyed by the loaded build ID and configured rate.
 
 ## Quick start
 
@@ -107,9 +110,11 @@ The [C API](include/freerknpu.h) computes `C = A W^T` synchronously.
 - `freerknpu_supports_matmul(m, n, k)` checks shape support offline. It does not reserve memory.
 - `freerknpu_prefers_matmul(m, n, k)` prefers the NPU for supported shapes except single rows (`M=1`) on Rocket. Set `FREERKNPU_FORCE_MATMUL=cpu` or `1` to select CPU or NPU for supported single rows on either driver. This hint does not change direct matmul calls.
 - The hint reads `FREERKNPU_DRIVER`. Explicit driver names need no device access. With `auto` or no setting, the first unforced single-row query caches whether the runtime detected Rocket. A failed probe leaves all supported shapes preferred.
-- Rocket opens three independent DRM contexts by default (`FREERKNPU_ROCKET_CORES=3`). For each output strip it queues up to three jobs before waiting, one per group of 32-column banks. Linux schedules the jobs. Set `FREERKNPU_ROCKET_CORES=1` before opening a device to use a single context. The vendor driver ignores this setting.
-- Both drivers use the same tile and column plans, input packing, weight packing and command cache policy. The runtime validates and packs each input batch once. Rocket copies packed blocks into each additional context's address space. Since Rocket synchronizes whole allocations, each context may retain one smaller input and output buffer for alternating projection sizes.
-- Set `FREERKNPU_PROFILE=1` before opening a device to print counts to stderr when it closes. Example: `FreeRKNPU: driver=rknpu matmuls=123 submissions=456`. Each device counts successful matmul calls and successful submit ioctls separately. A successful submission still counts if a later wait fails. Three-context Rocket also prints `rocket_context_submissions` for each context. These counters cannot establish simultaneous execution on physical cores.
+- Rocket queues up to three jobs per output strip by default (`FREERKNPU_ROCKET_CORES=3`), one per group of 32-column banks. Set `FREERKNPU_ROCKET_CORES=1` for one context. The vendor driver ignores both Rocket settings.
+- Both drivers use the same tile and column plans, input packing, weight packing and command cache policy. On stock Rocket, three independent DRM opens require separate packed input copies. OpenMP synchronizes the copies in parallel. Each context can retain smaller buffers for alternating projection sizes.
+- When the local Rocket parallel ABI v1 is detected, three scheduler queues share one DRM address space. The runtime packs and synchronizes one input and submits the jobs together. Inputs, commands and weights use device-read-only mappings. Set `FREERKNPU_ROCKET_SHARED_VM=0` before opening the device to force the independent opens for comparison.
+- On modules advertising the chain flag, each core follows linked tile commands and interrupts once per job. Set `FREERKNPU_ROCKET_CHAIN=0` to retain per-tile interrupts with the same shared buffers. See `scripts/bench_pp512.sh` for a matched vendor and Rocket comparison.
+- Set `FREERKNPU_PROFILE=1` to report the selected `rocket_shared_vm` mode and counts on stderr. Example: `FreeRKNPU: driver=rknpu matmuls=123 submissions=456`. Rocket counts jobs in successful submits, including jobs in the same ioctl. The vendor path counts successful submit ioctls. A successful submission still counts if a later wait fails. `rocket_context_submissions` reports per-queue counts. These counters cannot establish simultaneous execution on physical cores.
 - `freerknpu_probe()` checks driver access without allocating a runtime device or acquiring an exclusive lock. Always check the result of `freerknpu_open()` too.
 - Functions returning `int` return 0 or a negative errno.
 - Invalid shapes return `-EINVAL`, nonfinite inputs `-ERANGE`.
