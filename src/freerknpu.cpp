@@ -1,5 +1,6 @@
 #include "freerknpu.h"
 #include "device_discovery.h"
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
@@ -904,6 +905,7 @@ struct submit_context {
 
 struct freerknpu_device : submit_context {
     bool sync_batch = false;
+    unsigned long long sync_batches = 0, sync_fallbacks = 0;
     std::mutex lock{};
     size_t command_slots = 0;
     bool lock_per_submit = false, exclusive = false, failed = false;
@@ -1048,10 +1050,14 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
                 rocket_submit batch{uintptr_t(jobs), lanes, sizeof(rocket_job), rocket_sync_batch};
                 err = drm_ioctl(device->fd, rocket_parallel, &batch);
                 if (!err) {
+                    if (device->profile)
+                        ++device->sync_batches;
                     // The activation and all outputs are already CPU-owned.
                     for (uint32_t i = 0; i < lanes; ++i)
                         device->lane(i).output_buf.device_owned = false;
                 } else if (err == -EAGAIN) {
+                    if (device->profile)
+                        ++device->sync_fallbacks;
                     // No DMA or launch occurred. Use normal ownership and
                     // scheduling for this and any remaining strips.
                     direct = false;
@@ -1202,6 +1208,26 @@ static int open_node(const char *drv, bool &use_rocket, bool &exclusive) {
     return fd;
 }
 
+// The adapter asks about every graph node, sometimes before opening the
+// device. Cache the module capabilities, never the environment overrides.
+static std::atomic<int> rocket_sync_available{-1};
+
+static rocket_submit rocket_capabilities(int fd) {
+    rocket_submit probe{};
+    if (drm_ioctl(fd, rocket_parallel, &probe) || probe.reserved != rocket_parallel_v1)
+        probe = {};
+    rocket_sync_available = (probe.jobs & rocket_cap_output) && (probe.jobs & rocket_sync_batch);
+    return probe;
+}
+
+static bool rocket_sync_enabled() {
+    const char *cores = getenv("FREERKNPU_ROCKET_CORES");
+    const char *shared = getenv("FREERKNPU_ROCKET_SHARED_VM");
+    const char *output = getenv("FREERKNPU_ROCKET_READONLY_OUTPUT");
+    return (!cores || !strcmp(cores, "3")) && (!shared || strcmp(shared, "0")) &&
+           (!output || strcmp(output, "0"));
+}
+
 bool freerknpu_prefers_matmul(uint32_t m, uint32_t n, uint32_t k) {
     if (!freerknpu_supports_matmul(m, n, k))
         return false;
@@ -1213,18 +1239,32 @@ bool freerknpu_prefers_matmul(uint32_t m, uint32_t n, uint32_t k) {
     if (force && !strcmp(force, "cpu"))
         return false;
     const char *drv = getenv("FREERKNPU_DRIVER");
-    if (drv && strcmp(drv, "auto"))
-        return strcmp(drv, "rocket") != 0;
-
-    static const bool auto_rocket = [] {
+    if (!drv || !strcmp(drv, "auto")) {
+        static const bool auto_rocket = [] {
+            bool rocket, exclusive;
+            int fd = open_node("auto", rocket, exclusive);
+            if (fd < 0)
+                return false;
+            if (rocket)
+                rocket_capabilities(fd);
+            close(fd);
+            return rocket;
+        }();
+        if (!auto_rocket)
+            return true;
+    } else if (strcmp(drv, "rocket"))
+        return true;
+    if (!rocket_sync_enabled())
+        return false;
+    if (rocket_sync_available < 0) {
         bool rocket, exclusive;
-        int fd = open_node("auto", rocket, exclusive);
+        int fd = open_node("rocket", rocket, exclusive);
         if (fd < 0)
             return false;
+        rocket_capabilities(fd);
         close(fd);
-        return rocket;
-    }();
-    return !auto_rocket;
+    }
+    return rocket_sync_available == 1;
 }
 
 int freerknpu_probe(void) {
@@ -1286,10 +1326,9 @@ int freerknpu_open(freerknpu_device **out, const char *drv) {
             delete device;
             return -ENOMEM;
         }
-        rocket_submit probe{};
         const char *shared = getenv("FREERKNPU_ROCKET_SHARED_VM");
-        device->shared_vm = (!shared || strcmp(shared, "0")) && !drm_ioctl(fd, rocket_parallel, &probe) &&
-                            probe.reserved == rocket_parallel_v1;
+        const auto probe = (!shared || strcmp(shared, "0")) ? rocket_capabilities(fd) : rocket_submit{};
+        device->shared_vm = probe.reserved == rocket_parallel_v1;
         const char *chain = getenv("FREERKNPU_ROCKET_CHAIN");
         device->chained = device->shared_vm && (probe.jobs & rocket_chain) && (!chain || strcmp(chain, "0"));
         const char *output = getenv("FREERKNPU_ROCKET_READONLY_OUTPUT");
@@ -1332,6 +1371,9 @@ void freerknpu_close(freerknpu_device *device) {
         device->release_weight(weight);
     }
     if (device->extra) {
+        if (device->profile && device->sync_batch)
+            fprintf(stderr, "FreeRKNPU: rocket_sync_batches=%llu fallbacks=%llu\n", device->sync_batches,
+                    device->sync_fallbacks);
         if (device->profile)
             fprintf(stderr, "FreeRKNPU: rocket_context_submissions=%llu,%llu,%llu\n", device->submissions,
                     device->lane(1).submissions, device->lane(2).submissions);

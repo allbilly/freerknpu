@@ -117,7 +117,10 @@ decode with the FreeRKNPU plugin loaded.
 On approved hardware runs, the paired benchmark uses SmolLM2-135M-Instruct-F16
 for pp512 and tg128. Both boards run pp512 with FreeRKNPU and CPU-only.
 For tg128, both run FreeRKNPU with single rows on CPU, then on NPU, then
-the CPU-only baseline. Each board uses its default for the matching run.
+the CPU-only baseline. CI probes the adapter's single-row default and uses
+that policy for the matching run. The `rocket-patched` job label alone
+does not establish synchronous decode support. The NPU sample reports
+completed synchronous batches and scheduled fallbacks when supported.
 A separate perplexity check runs the first 100 512-token
 chunks of the checksum-verified WikiText-2 raw test split on CPU and FreeRKNPU.
 It requires `curl` and `unzip` and reports both finite estimates without imposing

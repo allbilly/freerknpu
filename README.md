@@ -108,7 +108,7 @@ The [C API](include/freerknpu.h) computes `C = A W^T` synchronously.
 
 - By default M is 1 to 512, N is >= 1 and K is 1 to 4096.
 - `freerknpu_supports_matmul(m, n, k)` checks shape support offline. It does not reserve memory.
-- `freerknpu_prefers_matmul(m, n, k)` prefers the NPU for supported shapes except single rows (`M=1`) on Rocket. Set `FREERKNPU_FORCE_MATMUL=cpu` or `1` to select CPU or NPU for supported single rows on either driver. This hint does not change direct matmul calls.
+- `freerknpu_prefers_matmul(m, n, k)` prefers the NPU for supported shapes. Single rows (`M=1`) default to NPU on vendor RKNPU and on three-core Rocket with synchronous batches enabled. Stock Rocket and older patched modules default to CPU for single rows. Set `FREERKNPU_FORCE_MATMUL=cpu` or `1` to select CPU or NPU explicitly. This hint does not change direct matmul calls.
 - The hint reads `FREERKNPU_DRIVER`. Explicit driver names need no device access. With `auto` or no setting, the first unforced single-row query caches whether the runtime detected Rocket. A failed probe leaves all supported shapes preferred.
 - Rocket queues up to three jobs per output strip by default (`FREERKNPU_ROCKET_CORES=3`), one per group of 32-column banks. Set `FREERKNPU_ROCKET_CORES=1` for one context. The vendor driver ignores Rocket settings.
 - Both drivers use the same tile and column plans, input packing, weight packing and command generation. On stock Rocket, three independent DRM opens require separate packed input copies. OpenMP synchronizes the copies in parallel. Each context can retain smaller buffers for alternating projection sizes.

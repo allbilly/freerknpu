@@ -252,12 +252,7 @@ bench_sample() {
 
 paired_bench() {
     local log=.ci/llama-paired.log test p n backend rate summary support target
-    local cpu_force=cpu npu_force=0 default=NPU
-    if [ "$driver" = rocket ]; then
-        cpu_force=0
-        npu_force=1
-        default=CPU
-    fi
+    local cpu_force=cpu npu_force=1 default= mode
     local cpu_bin=$dl_build/cpu-only cpu_ops_log=.ci/llama-test-backend-ops-cpu.log
     # ggml discovers plugins beside the executable. Give CPU its own directory.
     mkdir -p "$cpu_bin" || exit 1
@@ -284,14 +279,20 @@ llama-bench, tokens/s, FA on, one measured run per configuration after warmup
 
 | Test | FreeRKNPU | CPU-only |
 |---|---:|---:|"
-    # Verify that the loaded adapter honors both policies before labeling the rates.
-    local -a policies=("$cpu_force" "$npu_force")
-    for target in 0 1; do
-        support=$(FREERKNPU_FORCE_MATMUL="${policies[target]}" FREERKNPU_DRIVER="$driver" LD_LIBRARY_PATH="$prefix/lib:$dl_build/bin" \
+    # Ask the loaded adapter which policy is the default. Run that sample
+    # without forcing it, then verify actual submissions in bench_sample.
+    for mode in 0 cpu 1; do
+        support=$(FREERKNPU_FORCE_MATMUL="$mode" FREERKNPU_DRIVER="$driver" LD_LIBRARY_PATH="$prefix/lib:$dl_build/bin" \
             "$dl_build/bin/test-backend-ops" support -b FreeRKNPU -o MUL_MAT \
             -p 'type_a=f16,type_b=f32,m=1,n=1,k=1,' --output csv) || die "$driver policy check failed"
-        printf 'FREERKNPU_FORCE_MATMUL=%s\n%s\n' "${policies[target]}" "$support" >> "$log"
-        grep -Fq "\"support\",\"$target\"," <<< "$support" || die "unexpected $driver single-row policy (force=${policies[target]})"
+        printf 'FREERKNPU_FORCE_MATMUL=%s\n%s\n' "$mode" "$support" >> "$log"
+        target=$(sed -n 's/^"FreeRKNPU","MUL_MAT",.*,"support","\([01]\)",.*/\1/p' <<< "$support" | sort -u)
+        case "$mode:$target" in
+            0:1) default=NPU; npu_force=0 ;;
+            0:0) default=CPU; cpu_force=0 ;;
+            cpu:0|1:1) ;;
+            *) die "unexpected $driver single-row policy (force=$mode)" ;;
+        esac
     done
     for test in pp512 tg128; do
         if [ "$test" = pp512 ]; then p=512; n=0; else p=0; n=128; fi
@@ -310,6 +311,25 @@ llama-bench, tokens/s, FA on, one measured run per configuration after warmup
         done
     done
     summary+=$'\n\n'"FreeRKNPU default for single-row operations: $default."
+    if [ "$driver" = rocket ]; then
+        local decode_log=.ci/llama-bench-FreeRKNPU-0-128-$npu_force.log batches fallbacks
+        if grep -q 'FreeRKNPU: rocket_shared_vm=.* sync_batch=1$' "$decode_log"; then
+            [ "$default" = NPU ] || die "synchronous Rocket must default to NPU decode"
+            read -r batches fallbacks < <(awk -F'[= ]' '
+                /^FreeRKNPU: rocket_sync_batches=[0-9]+ fallbacks=[0-9]+$/ { b += $3; f += $5 }
+                END { print b+0, f+0 }' "$decode_log")
+            [ "$batches" -gt 0 ] || die "no synchronous Rocket batches completed in NPU decode"
+            summary+=$'\n\n'"Rocket synchronous decode: $batches batches, $fallbacks scheduled fallbacks (wait: $(cat /sys/module/rocket/parameters/rocket_wait_us 2>/dev/null || echo unknown) µs)."
+        else
+            [ "$default" = CPU ] || die "unexpected NPU default without synchronous Rocket"
+            summary+=$'\n\nRocket synchronous decode: unavailable or disabled. The NPU sample used scheduled submission.'
+            if [ -e /sys/module/rocket/parameters/rocket_npu_clk_hz ]; then
+                echo "::warning::Patched Rocket has synchronous decode disabled or unavailable. Check the loaded module and its rocket_retain_vm and rocket_sync_batch settings."
+            fi
+        fi
+    else
+        [ "$default" = NPU ] || die "rknpu must default to NPU decode"
+    fi
     if [ -f .ci/llama-cpu-limited ]; then
         summary+=$'\n\nCPU sample was thermally limited on this board. Treat CPU tokens/s as indicative.'
         rm -f .ci/llama-cpu-limited

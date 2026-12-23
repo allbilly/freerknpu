@@ -315,7 +315,8 @@ static void check_close(const char *expected) {
     CHECK(dup2(saved, STDERR_FILENO) >= 0);
     close(saved);
     rewind(capture);
-    char line[128] = {};
+    char line[256] = {};
+    CHECK(strlen(expected) < sizeof(line));
     CHECK(fread(line, 1, sizeof(line), capture) == strlen(expected));
     CHECK(!strcmp(line, expected));
     fclose(capture);
@@ -419,6 +420,22 @@ static void exercise_batch() {
     fault = Fault::none;
     started = created = released = attempts = submitted = 0;
     CHECK(!freerknpu_open(&dev, "rocket") && dev->sync_batch);
+    for (const char *driver : {"rocket", "auto"}) {
+        CHECK(!setenv("FREERKNPU_DRIVER", driver, 1));
+        CHECK(freerknpu_prefers_matmul(1, 96, 32));
+        CHECK(!setenv("FREERKNPU_FORCE_MATMUL", "cpu", 1));
+        CHECK(!freerknpu_prefers_matmul(1, 96, 32));
+        CHECK(!unsetenv("FREERKNPU_FORCE_MATMUL"));
+        CHECK(!setenv("FREERKNPU_ROCKET_CORES", "1", 1));
+        CHECK(!freerknpu_prefers_matmul(1, 96, 32));
+        CHECK(!unsetenv("FREERKNPU_ROCKET_CORES"));
+        for (const char *option : {"FREERKNPU_ROCKET_SHARED_VM", "FREERKNPU_ROCKET_READONLY_OUTPUT"}) {
+            CHECK(!setenv(option, "0", 1));
+            CHECK(!freerknpu_prefers_matmul(1, 96, 32));
+            CHECK(!unsetenv(option));
+        }
+    }
+    CHECK(!unsetenv("FREERKNPU_DRIVER"));
     uint16_t a[32]{}, w[96 * 32]{};
     float dst[96]{};
     freerknpu_weight *weight = nullptr;
@@ -434,7 +451,8 @@ static void exercise_batch() {
     CHECK(freerknpu_matmul_prepared(dev, 1, a, weight, dst) == -EIO);
     CHECK(attempts == 3 && submitted == 2);
     freerknpu_weight_free(dev, weight);
-    check_close("FreeRKNPU: rocket_context_submissions=2,2,2\n"
+    check_close("FreeRKNPU: rocket_sync_batches=1 fallbacks=1\n"
+                "FreeRKNPU: rocket_context_submissions=2,2,2\n"
                 "FreeRKNPU: driver=rocket matmuls=2 submissions=6\n");
     multi = sync_batch = false;
 }
@@ -536,6 +554,7 @@ static void exercise_multi(bool prepared, Fault mode) {
 }
 
 int main() {
+    CHECK(!unsetenv("FREERKNPU_ROCKET_CORES"));
     CHECK(!unsetenv("FREERKNPU_ROCKET_COMMAND_CACHE"));
     CHECK(!unsetenv("FREERKNPU_ROCKET_READONLY_OUTPUT"));
     CHECK(!unsetenv("FREERKNPU_ROCKET_CHAIN"));
@@ -550,6 +569,9 @@ int main() {
     CHECK(!freerknpu_prefers_matmul(1, 0, 32));
     CHECK(!setenv("FREERKNPU_FORCE_MATMUL", "0", 1));
     CHECK(!freerknpu_prefers_matmul(1, 32, 32));
+    available = shared = readonly_output = sync_batch = true;
+    CHECK(freerknpu_prefers_matmul(1, 32, 32));
+    available = shared = readonly_output = sync_batch = false;
     CHECK(!unsetenv("FREERKNPU_FORCE_MATMUL"));
     CHECK(!setenv("FREERKNPU_DRIVER", "rknpu", 1));
     CHECK(freerknpu_prefers_matmul(1, 32, 32));
