@@ -121,14 +121,22 @@ the CPU-only baseline. CI probes the adapter's single-row default and uses
 that policy for the matching run. The `rocket-patched` job label alone
 does not establish synchronous decode support. The NPU sample reports
 completed synchronous batches and scheduled fallbacks when supported.
-A separate perplexity check runs the first 100 512-token
-chunks of the checksum-verified WikiText-2 raw test split on CPU and FreeRKNPU.
-It requires `curl` and `unzip` and reports both finite estimates without imposing
+A separate perplexity check runs the first four 512-token chunks of the
+checksum-verified WikiText-2 raw test split on CPU and FreeRKNPU for feature
+branch pushes. Default-branch pushes, `release/*` branches and manual runs
+use 100 chunks. Use a full run for release qualification.
+The check requires `curl` and `unzip` and reports both finite estimates without imposing
 a quality threshold. After the paired build, reproduce that check locally with:
 
 ```sh
 bash scripts/ci_ppl.sh rknpu /path/to/SmolLM2-135M-Instruct-F16.gguf 100
 ```
+
+Each board keeps the checksum-verified model and a 160 MB compiler cache
+under `~/.cache/freerknpu`. Builds still start from clean checkouts and
+link against the current FreeRKNPU install. The compiler cache uses a
+checksum-pinned job-local ccache binary. If the download is unavailable,
+the job continues with normal compilation.
 For manual hardware runs on the default branch, the maintainer can supply
 `llama_commit` or let the candidate resolve the branch tip before approval.
 

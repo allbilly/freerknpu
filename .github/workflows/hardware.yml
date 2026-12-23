@@ -110,6 +110,7 @@ jobs:
       LLAMA_COMMIT: ${{ needs.candidate.outputs.llama_commit }}
       BASELINE_COMMIT: ${{ needs.candidate.outputs.baseline_commit }}
       FREERKNPU_ROCKET_CORES: '3'
+      PPL_CHUNKS: ${{ (github.event_name == 'workflow_dispatch' || github.ref_name == github.event.repository.default_branch || startsWith(github.ref_name, 'release/')) && '100' || '4' }}
     strategy:
       fail-fast: false
       matrix:
@@ -145,6 +146,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$TEST_SHA"
           [[ $LLAMA_COMMIT =~ ^[0-9a-f]{40}$ ]]
           echo "Testing $TEST_SHA with llama.cpp $LLAMA_COMMIT"
+      - name: Set up board-local compiler cache
+        run: bash scripts/ci_ccache.sh
       - name: Build and correctness
         run: |
           printf 'runner=%s account=%s HOME=%s kernel=%s\n' "$RUNNER_NAME" "$(id -un)" "$HOME" "$(uname -r)"
@@ -173,31 +176,25 @@ jobs:
           set -eo pipefail
           bash scripts/ci_perf.sh --build-dir .ci/build --driver "${{ matrix.driver }}" \
             --runner "$SAVE_TARGET" 2>&1 | tee .ci/perf-step.log
-      # Same key and path for both drivers, so rknpu and rocket reuse one file.
-      - name: Cache F16 llama.cpp model
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/freerknpu/models
-          key: smollm2-135m-instruct-f16-5157ca60744d21631818364854ac8e4452e1b8022d2ab4c8a2f9cda2344afb30
-      - name: Download F16 llama.cpp model
+      - name: Verify or download board-local F16 llama.cpp model
         run: |
           model="$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
-          if [ ! -f "$model" ]; then
+          sha=5157ca60744d21631818364854ac8e4452e1b8022d2ab4c8a2f9cda2344afb30
+          if ! echo "$sha  $model" | sha256sum --check --status; then
             mkdir -p "$(dirname "$model")"
             curl -fL --retry 3 --retry-delay 2 -o "$model.part" \
               "https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/resolve/9e6855bc4be717fca1ef21360a1db4b29d5c559a/SmolLM2-135M-Instruct-F16.gguf"
+            echo "$sha  $model.part" | sha256sum -c -
             mv "$model.part" "$model"
           fi
-          echo "5157ca60744d21631818364854ac8e4452e1b8022d2ab4c8a2f9cda2344afb30  $model" \
-            | sha256sum -c -
       - name: llama.cpp integration and paired CPU/FreeRKNPU smoke benchmark
         run: |
           bash scripts/ci_llamacpp.sh --skip-build --paired --driver "${{ matrix.driver }}" \
             --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
           test "$(cat .ci/llama-revision.log)" = "$LLAMA_COMMIT"
-      - name: Compare CPU and FreeRKNPU perplexity
+      - name: Compare CPU and FreeRKNPU perplexity (${{ env.PPL_CHUNKS }} chunks)
         run: |
-          bash scripts/ci_ppl.sh "${{ matrix.driver }}" "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf" 100
+          bash scripts/ci_ppl.sh "${{ matrix.driver }}" "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf" "$PPL_CHUNKS"
       - name: Verify extended runtime with the same ggml adapter
         env:
           FREERKNPU_DRIVER: ${{ matrix.driver }}
@@ -280,6 +277,9 @@ jobs:
               exit 1
             }
           } 2>&1 | tee .ci/sanitize-step.log
+      - name: Report compiler cache hits
+        if: always() && env.CCACHE_STATSLOG != ''
+        run: '"$CMAKE_CXX_COMPILER_LAUNCHER" --show-log-stats'
       - name: Save perf baseline
         if: ${{ success() && github.event_name == 'workflow_dispatch' && steps.perf.outputs.saved_profile }}
         env:
