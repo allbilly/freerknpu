@@ -168,6 +168,7 @@ static constexpr auto rocket_parallel = _IOWR('d', 0x44, rocket_submit);
 static constexpr uint64_t rocket_parallel_v1 = 0x524b5001;
 static constexpr uint64_t rocket_chain = 1;
 static constexpr uint64_t rocket_cap_output = 2;
+static constexpr uint64_t rocket_sync_batch = 4;
 
 static_assert(sizeof(mem_create) == 48 && sizeof(mem_map) == 16 && sizeof(mem_destroy) == 16 &&
               sizeof(mem_sync) == 32);
@@ -851,7 +852,7 @@ struct submit_context {
 
     int finish_strip(uint32_t m, uint32_t n, uint32_t dst_stride, uint32_t n0, uint32_t tile, uint32_t tiles,
                      float *dst, bool accumulate) {
-        if (use_rocket) {
+        if (use_rocket && output_buf.device_owned) {
             if (int rc = sync(output_buf, false)) {
                 submit_failed = true;
                 return rc;
@@ -902,6 +903,7 @@ struct submit_context {
 };
 
 struct freerknpu_device : submit_context {
+    bool sync_batch = false;
     std::mutex lock{};
     size_t command_slots = 0;
     bool lock_per_submit = false, exclusive = false, failed = false;
@@ -1000,6 +1002,7 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
     if (int rc = device->pack_input(inputs, copies, plan.rows, width, kp, plan.tile, k, a + k0))
         return rc;
     const uint32_t count = strip_count(n);
+    bool direct = device->sync_batch && packed && plan.rows == 1 && plan.tiles == 1;
     for (uint32_t s = 0; s < count; ++s) {
         const uint32_t n0 = s * max_strip_n;
         const uint32_t chunk = min_u32(max_strip_n, n - n0);
@@ -1016,7 +1019,7 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
                     return rc;
             }
         }
-        if (s == 0)
+        if (!direct && s == 0)
             if (int rc = device->sync_inputs(lanes, true))
                 return rc;
         rocket_job jobs[3]{};
@@ -1040,7 +1043,25 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
                 return rc;
             rocket_submit submit{uintptr_t(jobs), lanes, sizeof(rocket_job),
                                  device->chained ? rocket_chain : 0};
-            if (int err = drm_ioctl(device->fd, rocket_parallel, &submit)) {
+            int err = 0;
+            if (direct) {
+                rocket_submit batch{uintptr_t(jobs), lanes, sizeof(rocket_job), rocket_sync_batch};
+                err = drm_ioctl(device->fd, rocket_parallel, &batch);
+                if (!err) {
+                    // The activation and all outputs are already CPU-owned.
+                    for (uint32_t i = 0; i < lanes; ++i)
+                        device->lane(i).output_buf.device_owned = false;
+                } else if (err == -EAGAIN) {
+                    // No DMA or launch occurred. Use normal ownership and
+                    // scheduling for this and any remaining strips.
+                    direct = false;
+                    if (int result = device->sync_inputs(lanes, true))
+                        return result;
+                }
+            }
+            if (!direct)
+                err = drm_ioctl(device->fd, rocket_parallel, &submit);
+            if (err) {
                 // A prefix may be in flight. Leave all handles to fd teardown.
                 for (uint32_t i = 0; i < 3; ++i)
                     device->lane(i).submit_failed = true;
@@ -1274,12 +1295,13 @@ int freerknpu_open(freerknpu_device **out, const char *drv) {
         const char *output = getenv("FREERKNPU_ROCKET_READONLY_OUTPUT");
         device->readonly_output =
             device->shared_vm && (probe.jobs & rocket_cap_output) && (!output || strcmp(output, "0"));
+        device->sync_batch = device->readonly_output && (probe.jobs & rocket_sync_batch);
         const char *cache = getenv("FREERKNPU_ROCKET_COMMAND_CACHE");
         if (device->shared_vm && (!cache || strcmp(cache, "0")))
             device->command_slots = max_cached_commands;
         if (device->profile)
-            fprintf(stderr, "FreeRKNPU: rocket_shared_vm=%d chain=%d readonly_output=%d\n", device->shared_vm,
-                    device->chained, device->readonly_output);
+            fprintf(stderr, "FreeRKNPU: rocket_shared_vm=%d chain=%d readonly_output=%d sync_batch=%d\n",
+                    device->shared_vm, device->chained, device->readonly_output, device->sync_batch);
         for (uint32_t i = 1; i < 3; ++i) {
             auto &ctx = device->lane(i);
             ctx.shared_vm = ctx.borrowed_fd = device->shared_vm;
@@ -1367,7 +1389,7 @@ int freerknpu_weight_prepare(freerknpu_device *device, uint32_t n, uint32_t k, c
             device->command_slots -= weight->strips.size();
         // A single mapping lets short decode projections avoid extra scheduler
         // jobs. Prefill still splits at aligned column banks in the same BO.
-        if (device->shared_vm && num_strips == 1) {
+        if (device->shared_vm && !device->sync_batch && num_strips == 1) {
             const auto elements = align_up(n) * align_up(k);
             if (elements <= 384 * 1024)
                 weight->decode_lanes = min_u32(stride, elements <= 128 * 1024 ? 1 : 2);

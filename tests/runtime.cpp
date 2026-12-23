@@ -21,6 +21,8 @@ enum class Fault { none, submit, wait };
 static Fault fault;
 static bool multi, shared, chained;
 static bool readonly_output;
+static bool sync_batch;
+static unsigned attempts;
 static unsigned outputs;
 static unsigned prepared_command_finis;
 static unsigned started, waited;
@@ -94,9 +96,33 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
             submit.jobs = chained ? rocket_chain : 0;
             if (readonly_output)
                 submit.jobs |= rocket_cap_output;
+            if (sync_batch)
+                submit.jobs |= rocket_sync_batch;
             return 0;
         }
         CHECK(shared && submit.job_count == 3 && fd == dev->fd);
+        if (sync_batch) {
+            auto *jobs = reinterpret_cast<rocket_job *>(submit.jobs);
+            if (submit.reserved == rocket_sync_batch) {
+                CHECK(!dev->input_buf.device_owned);
+                if (++attempts == 1 || attempts == 3) {
+                    errno = attempts == 1 ? EAGAIN : ETIMEDOUT;
+                    return -1;
+                }
+            } else {
+                CHECK(attempts == 1 && submit.reserved == rocket_chain && dev->input_buf.device_owned);
+            }
+            for (unsigned i = 0; i < 3; ++i) {
+                CHECK(jobs[i].task_count == 1);
+                auto &out = dev->lane(i).output_buf;
+                CHECK(out.device_owned);
+                float row[32];
+                std::fill_n(row, 32, float(i + attempts));
+                CHECK(pwrite(fd, row, sizeof(row), off_t(out.handle) << 20) == sizeof(row));
+            }
+            ++submitted;
+            return 0;
+        }
         CHECK(submit.reserved == (chained ? rocket_chain : 0));
         auto *jobs = reinterpret_cast<rocket_job *>(submit.jobs);
         for (unsigned i = 0; i < 3; ++i) {
@@ -388,6 +414,31 @@ static void exercise(Fault mode) {
     CHECK(created == expected_created && released == (mode == Fault::none ? created : 0));
 }
 
+static void exercise_batch() {
+    multi = sync_batch = true;
+    fault = Fault::none;
+    started = created = released = attempts = submitted = 0;
+    CHECK(!freerknpu_open(&dev, "rocket") && dev->sync_batch);
+    uint16_t a[32]{}, w[96 * 32]{};
+    float dst[96]{};
+    freerknpu_weight *weight = nullptr;
+    CHECK(!freerknpu_weight_prepare(dev, 96, 32, w, &weight));
+    CHECK(!weight->decode_lanes);
+    for (unsigned call : {1u, 2u}) {
+        CHECK(!freerknpu_matmul_prepared(dev, 1, a, weight, dst));
+        CHECK(attempts == call && submitted == call && !dev->input_buf.device_owned);
+        for (unsigned i = 0; i < 96; ++i)
+            CHECK(dst[i] == float(call + i / 32) && !dev->lane(i / 32).output_buf.device_owned);
+    }
+    CHECK(freerknpu_matmul_prepared(dev, 1, a, weight, dst) == -ETIMEDOUT);
+    CHECK(freerknpu_matmul_prepared(dev, 1, a, weight, dst) == -EIO);
+    CHECK(attempts == 3 && submitted == 2);
+    freerknpu_weight_free(dev, weight);
+    check_close("FreeRKNPU: rocket_context_submissions=2,2,2\n"
+                "FreeRKNPU: driver=rocket matmuls=2 submissions=6\n");
+    multi = sync_batch = false;
+}
+
 static void exercise_multi(bool prepared, Fault mode) {
     CHECK(!unsetenv("FREERKNPU_ROCKET_CORES"));
     CHECK(!setenv("FREERKNPU_PROFILE", "1", 1));
@@ -566,6 +617,7 @@ int main() {
             for (Fault mode : {Fault::none, Fault::submit, Fault::wait})
                 exercise_multi(prepared, mode);
     }
+    exercise_batch();
     shared = false;
     readonly_output = false;
     vendor = true;
