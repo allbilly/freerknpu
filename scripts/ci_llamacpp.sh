@@ -321,6 +321,7 @@ llama-bench, tokens/s, FA on, one measured run per configuration after warmup
             [ "$batches" -gt 0 ] || die "no synchronous Rocket batches completed in NPU decode"
             summary+=$'\n\n'"Rocket synchronous decode: $batches batches, $fallbacks scheduled fallbacks (wait: $(cat /sys/module/rocket/parameters/rocket_wait_us 2>/dev/null || echo unknown) µs)."
         else
+            [ "${REQUIRE_ROCKET_SYNC:-0}" != 1 ] || die "patched Rocket qualification requires synchronous NPU decode; see $decode_log"
             [ "$default" = CPU ] || die "unexpected NPU default without synchronous Rocket"
             summary+=$'\n\nRocket synchronous decode: unavailable or disabled. The NPU sample used scheduled submission.'
             if [ -e /sys/module/rocket/parameters/rocket_npu_clk_hz ]; then
