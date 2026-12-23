@@ -125,7 +125,7 @@ jobs:
       cancel-in-progress: false
     timeout-minutes: 90
     steps:
-      - name: Verify Rocket variant and synchronous decode settings
+      - name: Verify Rocket variant
         if: matrix.driver == 'rocket'
         env:
           EXPECTED: ${{ matrix.variant }}
@@ -136,26 +136,21 @@ jobs:
             variant=rocket-patched
           fi
           [[ $variant == "$EXPECTED" ]] || { echo "::error::Rocket module changed; rerun hardware"; exit 1; }
-          if [[ $variant == rocket-patched ]]; then
-            for param in rocket_retain_vm rocket_sync_batch; do
-              if ! grep -qxE 'Y|1' "/sys/module/rocket/parameters/$param"; then
-                msg="Patched Rocket requires $param=1. Load a synchronous-capable module with rocket_retain_vm=1 rocket_sync_batch=1 before starting CI."
-                echo "::error::$msg"
-                echo "### Rocket preflight failed: $msg No benchmarks ran." >> "$GITHUB_STEP_SUMMARY"
-                exit 1
-              fi
-            done
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TEST_SHA }}
           persist-credentials: false
-      - name: Verify checkout
+      - name: Verify checkout and patched Rocket readiness
         id: revision
+        env:
+          SAVE_TARGET: ${{ github.event_name == 'workflow_dispatch' && inputs.save_baseline || 'none' }}
         run: |
           test "$(git rev-parse HEAD)" = "$TEST_SHA"
           [[ $LLAMA_COMMIT =~ ^[0-9a-f]{40}$ ]]
           echo "Testing $TEST_SHA with llama.cpp $LLAMA_COMMIT"
+          if [[ $REQUIRE_ROCKET_SYNC == 1 ]]; then
+            bash scripts/ci_rocket_preflight.sh "$SAVE_TARGET"
+          fi
       - name: Set up board-local compiler cache
         run: bash scripts/ci_ccache.sh
       - name: Build and correctness

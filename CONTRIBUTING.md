@@ -44,7 +44,10 @@ Stock Rocket uses the board's assigned rate. Both use the same `rocket` runner.
 
 Patched Rocket CI requires `rocket_retain_vm=1 rocket_sync_batch=1`
 (tested with `rocket_driver` revision `ee750f36c88a876274a1a7750d77822ae3851ba9`).
-The job checks both parameters before checkout and requires the adapter to
+Before pushing, run `bash scripts/ci_rocket_preflight.sh` as the runner user
+on the patched board. This read-only check verifies both parameters, the
+requested clock and the loaded build ID against the runner baseline.
+CI repeats the check before compilation and requires the adapter to
 default to NPU decode and complete synchronous batches in tg128. Older
 patched modules remain usable locally with scheduled submission.
 
