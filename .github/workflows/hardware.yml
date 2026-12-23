@@ -86,8 +86,26 @@ jobs:
     steps:
       - run: echo "Approved $TEST_SHA with llama.cpp ${{ needs.candidate.outputs.llama_commit }} for rknpu and rocket"
 
+  detect-rocket:
+    needs: approve
+    runs-on: [self-hosted, rk3588, rocket]
+    timeout-minutes: 2
+    outputs:
+      variant: ${{ steps.module.outputs.variant }}
+    steps:
+      - name: Identify loaded Rocket module
+        id: module
+        run: |
+          test -d /sys/module/rocket || { echo "::error::Rocket is not loaded"; exit 1; }
+          variant=rocket
+          if [[ -e /sys/module/rocket/parameters/rocket_npu_clk_hz ]]; then
+            variant=rocket-patched
+          fi
+          echo "variant=$variant" >> "$GITHUB_OUTPUT"
+
   rk3588:
-    needs: [candidate, approve]
+    needs: [candidate, approve, detect-rocket]
+    name: rk3588 (${{ matrix.variant }})
     env:
       LLAMA_COMMIT: ${{ needs.candidate.outputs.llama_commit }}
       BASELINE_COMMIT: ${{ needs.candidate.outputs.baseline_commit }}
@@ -95,13 +113,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        driver: [rknpu, rocket]
+        include:
+          - driver: rknpu
+            variant: rknpu
+          - driver: rocket
+            variant: ${{ needs.detect-rocket.outputs.variant }}
     runs-on: [self-hosted, rk3588, "${{ matrix.driver }}"]
     concurrency:
       group: hardware-${{ matrix.driver }}
       cancel-in-progress: false
     timeout-minutes: 90
     steps:
+      - name: Verify Rocket job label
+        if: matrix.driver == 'rocket'
+        env:
+          EXPECTED: ${{ matrix.variant }}
+        run: |
+          test -d /sys/module/rocket
+          variant=rocket
+          if [[ -e /sys/module/rocket/parameters/rocket_npu_clk_hz ]]; then
+            variant=rocket-patched
+          fi
+          [[ $variant == "$EXPECTED" ]] || { echo "::error::Rocket module changed; rerun hardware"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TEST_SHA }}
@@ -213,7 +246,7 @@ jobs:
         if: always() && steps.revision.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: hardware-${{ matrix.driver }}-release
+          name: hardware-${{ matrix.variant }}-release
           path: |
             .ci/build/*.log
             .ci/build/bench-*.log
@@ -269,7 +302,7 @@ jobs:
         if: always() && steps.revision.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: hardware-${{ matrix.driver }}-sanitize
+          name: hardware-${{ matrix.variant }}-sanitize
           path: |
             .ci/build/*.log
             .ci/sanitize-step.log
