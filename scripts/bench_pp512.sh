@@ -10,7 +10,8 @@
 # Requires Python 3, taskset, g++ with OpenMP, libdrm headers and a cool board.
 # Measures 14 pp512 samples (two runs), then 7 instrumented prompts. Reports
 # packing, synchronization, submission, completion, unpacking and time outside
-# multiply in ms/prompt. Vendor submit can block; compare submit + wait together.
+# multiply in ms/prompt. Reports means and per-prompt medians across timed runs.
+# Vendor submit can block; compare submit + wait together.
 # IRQ deltas are system-wide and include warm-up. No root needed after pinning.
 # Send the printed .tar.gz back. Contains logs and timing data, no weights.
 set -euo pipefail
@@ -197,10 +198,18 @@ if run == "profile":
                                             for i,r in enumerate(rows)):
         sys.exit(f"Expected warm-up plus seven identical {count}-matmul prompts")
     names = "other pack input_fini output_fini commands submit output_prep_wait unpack input_prep".split()
-    ms = [sum(col)/len(ts)/1e6 for col in list(zip(*rows[count:]))[3:]]
-    total = statistics.mean(512000/x for x in ts)
-    print("profile ms/prompt", dict(zip(names, [round(x,3) for x in ms])))
-    print("submit+wait", sum(ms[5:7]), "multiply", sum(ms), "outside", total-sum(ms), "total", total)
+    prompts = []
+    for i, elapsed in enumerate(row["samples_ns"], 1):
+        batch = rows[i*count:(i+1)*count]
+        ms = [sum(col)/1e6 for col in list(zip(*batch))[3:]]
+        total = elapsed/1e6
+        prompts.append(ms + [sum(ms[5:7]), sum(ms), total-sum(ms), total])
+    if len(prompts) != len(ts):
+        sys.exit("Missing prompt durations")
+    names += ["submit+wait", "multiply", "outside", "total"]
+    for aggregate in (statistics.mean, statistics.median):
+        values = [round(aggregate(column), 3) for column in zip(*prompts)]
+        print("profile", aggregate.__name__, "ms/prompt", dict(zip(names, values)))
 PY
     check_profile "$out/$run.log" "$driver" npu
 done
