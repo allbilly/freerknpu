@@ -42,7 +42,11 @@ for device in none FreeRKNPU; do
     if [[ $device == FreeRKNPU ]]; then
         grep -q 'using device FreeRKNPU' "$log"
         check_profile "$log" "$FREERKNPU_DRIVER" npu || { echo "Missing NPU submissions in $log" >&2; exit 1; }
+    elif grep -qE 'using device FreeRKNPU|FreeRKNPU: driver=' "$log"; then
+        echo "Unexpected FreeRKNPU device in CPU perplexity control" >&2
+        exit 1
     fi
-    result=$(grep -E 'Final estimate: PPL = [0-9]+\.[0-9]+ ' "$log")
-    echo "WikiText-2 ($chunks x 512), $FREERKNPU_DRIVER $device: $result" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 done
+python3 scripts/ci_quality.py ppl "$FREERKNPU_DRIVER" "$chunks" \
+    ".ci/llama-ppl-wikitext2-$chunks-none.log" ".ci/llama-ppl-wikitext2-$chunks-FreeRKNPU.log" \
+    | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"

@@ -145,23 +145,7 @@ bench_run() { # binary label driver mode logfile
     return $rc
 }
 
-# Rows are "<label> M N K us"; the labels differ by mode, so prepared and
-# unprepared rows never share a key. The prepared table carries prepare_ms
-# before us/call.
-perf_rows() {
-    awk '
-        /^=== / { kind = $3; next }
-        /^op / { prep = ($0 ~ /prepare_ms/); next }
-        kind != "" && NF >= 7 && $NF ~ /^[0-9.]+$/ {
-            m = prep ? $(NF-5) : $(NF-4)
-            n = prep ? $(NF-4) : $(NF-3)
-            k = prep ? $(NF-3) : $(NF-2)
-            us = $(NF-1)
-            if (m ~ /^[0-9]+$/ && n ~ /^[0-9]+$/ && k ~ /^[0-9]+$/ && us ~ /^[0-9.]+$/ && m > 0 && n > 0 && k > 0 && us > 0)
-                print kind, m, n, k, us
-        }
-    ' "$@"
-}
+source scripts/ci_perf_gate.sh || exit 1
 
 baseline_field() { # header name
     printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"
@@ -201,51 +185,7 @@ perf_gate() { # rows baseline driver
     check_metadata npu_cfg_hz "$(baseline_field "$header" npu_cfg_hz)" "$npu_cfg_hz" || return 1
     check_metadata cpu_khz "$(baseline_field "$header" cpu_khz)" "$cpu_khz" || return 1
     check_metadata affinity "$(baseline_field "$header" affinity)" "$affinity" || return 1
-    local failures="$build_dir/perf-$drv-failed.tsv" retry="$build_dir/bench-$drv-retry.log"
-    local label m n k base mode sample i
-    : > "$failures" || return 1
-    : > "$retry" || return 1
-    awk -v tol="$tolerance" -v failures="$failures" '
-        NR == FNR { if ($1 !~ /^#/) base[$1" "$2" "$3" "$4] = $5; next }
-        { key = $1" "$2" "$3" "$4
-          if (key in base) {
-              limit = base[key] * (1 + tol / 100)
-              if ($5 + 0 > limit) {
-                  printf "  [!] %s M=%s N=%s K=%s: %.1f us exceeds %.1f us (baseline %.1f, +%s%%)\n", $1, $2, $3, $4, $5, limit, base[key], tol
-                  print key, base[key] >> failures
-              }
-              delete base[key]
-          } else { print "  [!] missing baseline for", key; bad = 1 } }
-        END {
-            for (key in base) { print "  [!] missing result for", key; bad = 1 }
-            exit bad
-        }
-    ' "$baseline_file" "$rows_file" || return 1
-    if [ -s "$failures" ]; then
-        scripts/clock_check.sh || return 1
-        local failed=0
-        while read -r label m n k base; do
-            mode=unprepared
-            if [[ $label == freerknpu-bench-prepared ]]; then mode=prepared; fi
-            sample="$build_dir/bench-$drv-$mode-$m-$n-$k.log"
-            : > "$sample" || return 1
-            for ((i = 0; i < repeats; i++)); do
-                bench_run "$bench" "$label" "$drv" "$mode" "$sample" --m "$m" --n "$n" --k "$k" || return 1
-            done
-            perf_rows "$sample" | awk -v key="$label $m $n $k" -v base="$base" -v tol="$tolerance" -v count="$repeats" '
-                ($1" "$2" "$3" "$4) != key { bad = 1 }
-                NR == 1 || $5 < low { low = $5 }
-                END {
-                    if (bad || NR != count) { print "Invalid retry coverage:", key; exit 1 }
-                    ok = low <= base * (1 + tol / 100)
-                    print "Retry:", key, low, "us", (ok ? "PASS" : "FAIL")
-                    exit !ok
-                }
-            ' | tee -a "$retry" || failed=1
-        done < "$failures"
-        [ "$failed" = 0 ] || return 1
-    fi
-    note "  [ok] Matmul latency within allowed regression tolerance (${tolerance}%)."
+    compare_latency "$rows_file" "$baseline_file" "$drv"
 }
 
 step "benchmarks ($driver)"

@@ -181,6 +181,36 @@ log_rocket_irqs() {
     grep -Ei 'fda[bcd]0000\.npu' /proc/interrupts >> "$log" 2>/dev/null || echo 'unavailable' >> "$log"
 }
 
+log_host_load() {
+    local running
+    running=$(awk '/^procs_running / {print $2}' /proc/stat)
+    echo "Runnable tasks: $running; load: $(cat /proc/loadavg)"
+    if (( running > 4 )); then
+        echo "::warning::Potential benchmark interference: $running runnable tasks before sample" >&2
+    fi
+}
+
+greedy_parity() {
+    local bin=$dl_build/bin lib=$prefix/lib:$dl_build/bin device dir log
+    LD_LIBRARY_PATH="$lib" "${CXX:-c++}" -std=c++17 -I"$llama_dir/include" -I"$llama_dir/ggml/include" \
+        tests/ggml-consumer/greedy.cpp -L"$bin" -lllama -lggml -o "$dl_build/greedy" || die "greedy build failed"
+    for device in CPU FreeRKNPU; do
+        dir=$bin
+        if [[ $device == CPU ]]; then dir=$dl_build/cpu-only; fi
+        log=.ci/llama-greedy-$device.log
+        FREERKNPU_DRIVER="$driver" FREERKNPU_PROFILE=1 FREERKNPU_FORCE_MATMUL=1 LD_LIBRARY_PATH="$lib" \
+            taskset -c 4-7 "$dl_build/greedy" "$dir" "$model" "$device" \
+            > ".ci/llama-greedy-$device-ids.log" 2>"$log" || { tail -20 "$log"; die "$device greedy decoding failed"; }
+        if [[ $device == FreeRKNPU ]]; then
+            check_profile "$log" "$driver" npu || die "missing greedy NPU submissions"
+        elif grep -q 'FreeRKNPU: driver=' "$log"; then
+            die "unexpected NPU in greedy CPU control"
+        fi
+    done
+    python3 scripts/ci_quality.py parity .ci/llama-greedy-{CPU,FreeRKNPU}-ids.log \
+        | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || die "greedy token parity failed"
+}
+
 bench_sample() {
     local backend=$1 p=$2 n=$3 bin=$dl_build/bin layers=99 device=FreeRKNPU
     local limit output field value avg strict=1 force=${4:-0} expected=${5:-npu}
@@ -196,6 +226,7 @@ bench_sample() {
     printf 'FREERKNPU_DRIVER=%s FREERKNPU_FORCE_MATMUL=%s %s\n' "$driver" "$force" "${cmd[*]}" >> "$log"
     for limit in 63000 61000; do
         cool_board "$limit"
+        log_host_load >> "$log"
         if [ "$strict" = 1 ]; then
             scripts/clock_check.sh 2>&1 | tee -a "$log" >&2 || die "clock check failed before $backend"
         else
@@ -251,7 +282,10 @@ bench_sample() {
 }
 
 paired_bench() {
-    local log=.ci/llama-paired.log test p n backend rate summary support target
+    local log=.ci/llama-paired.log summary support target
+    local rounds=${BENCH_ROUNDS:-1} round rates=.ci/llama-rates.log pp pp_cpu tg_host tg_npu tg_cpu
+    [[ $rounds == 1 || $rounds == 3 ]] || die "expected one or three benchmark rounds"
+    local sync_total=0 fallback_total=0
     local cpu_force=cpu npu_force=1 default= mode
     local cpu_bin=$dl_build/cpu-only cpu_ops_log=.ci/llama-test-backend-ops-cpu.log
     # ggml discovers plugins beside the executable. Give CPU its own directory.
@@ -273,12 +307,7 @@ paired_bench() {
     grep -Fx 'GGML_BACKEND_DL:BOOL=ON' "$dl_build/CMakeCache.txt" >> "$log" || die "expected dynamic build"
     grep -Fx 'GGML_FREERKNPU:BOOL=ON' "$dl_build/CMakeCache.txt" >> "$log" || die "missing FreeRKNPU"
     sha256sum "$model" >> "$log" || exit 1
-    summary="### ${model##*/} ($driver)
-
-llama-bench, tokens/s, FA on, one measured run per configuration after warmup
-
-| Test | FreeRKNPU | CPU-only |
-|---|---:|---:|"
+    summary=$'\n'"### ${model##*/} ($driver)"
     # Ask the loaded adapter which policy is the default. Run that sample
     # without forcing it, then verify actual submissions in bench_sample.
     for mode in 0 cpu 1; do
@@ -294,48 +323,56 @@ llama-bench, tokens/s, FA on, one measured run per configuration after warmup
             *) die "unexpected $driver single-row policy (force=$mode)" ;;
         esac
     done
-    for test in pp512 tg128; do
-        if [ "$test" = pp512 ]; then p=512; n=0; else p=0; n=128; fi
-        summary+=$'\n'"| $test |"
-        for backend in FreeRKNPU CPU; do
-            note "  $test $backend"
-            if [ "$test" = tg128 ] && [ "$backend" = FreeRKNPU ]; then
-                rate=$(bench_sample FreeRKNPU "$p" "$n" "$cpu_force" cpu) || die "invalid CPU decode; see $log"
-                summary+=" $rate (CPU)"
-                rate=$(bench_sample FreeRKNPU "$p" "$n" "$npu_force") || die "invalid NPU decode; see $log"
-                summary+=" / $rate (NPU) |"
-            else
-                rate=$(bench_sample "$backend" "$p" "$n") || die "invalid $backend $test run; see $log"
-                summary+=" $rate |"
-            fi
-        done
-    done
-    summary+=$'\n\n'"FreeRKNPU default for single-row operations: $default."
-    if [ "$driver" = rocket ]; then
-        local decode_log=.ci/llama-bench-FreeRKNPU-0-128-$npu_force.log batches fallbacks
-        if grep -q 'FreeRKNPU: rocket_shared_vm=.* sync_batch=1$' "$decode_log"; then
-            [ "$default" = NPU ] || die "synchronous Rocket must default to NPU decode"
-            read -r batches fallbacks < <(awk -F'[= ]' '
-                /^FreeRKNPU: rocket_sync_batches=[0-9]+ fallbacks=[0-9]+$/ { b += $3; f += $5 }
-                END { print b+0, f+0 }' "$decode_log")
-            [ "$batches" -gt 0 ] || die "no synchronous Rocket batches completed in NPU decode"
-            summary+=$'\n\n'"Rocket synchronous decode: $batches batches, $fallbacks scheduled fallbacks (wait: $(cat /sys/module/rocket/parameters/rocket_wait_us 2>/dev/null || echo unknown) µs)."
-        else
-            [ "${REQUIRE_ROCKET_SYNC:-0}" != 1 ] || die "patched Rocket qualification requires synchronous NPU decode; see $decode_log"
-            [ "$default" = CPU ] || die "unexpected NPU default without synchronous Rocket"
-            summary+=$'\n\nRocket synchronous decode: unavailable or disabled. The NPU sample used scheduled submission.'
-            if [ -e /sys/module/rocket/parameters/rocket_npu_clk_hz ]; then
-                echo "::warning::Patched Rocket has synchronous decode disabled or unavailable. Check the loaded module and its rocket_retain_vm and rocket_sync_batch settings."
-            fi
+    : > "$rates" || exit 1
+    for ((round=1; round<=rounds; round++)); do
+        echo "Round $round/$rounds" >> "$log"
+        pp=$(bench_sample FreeRKNPU 512 0) || die "invalid NPU prefill; see $log"
+        pp_cpu=$(bench_sample CPU 512 0) || die "invalid CPU prefill; see $log"
+        tg_host=$(bench_sample FreeRKNPU 0 128 "$cpu_force" cpu) || die "invalid CPU decode; see $log"
+        tg_npu=$(bench_sample FreeRKNPU 0 128 "$npu_force") || die "invalid NPU decode; see $log"
+        tg_cpu=$(bench_sample CPU 0 128) || die "invalid CPU control; see $log"
+        echo "$pp $pp_cpu $tg_host $tg_npu $tg_cpu" >> "$rates" || exit 1
+        if [[ $driver == rocket ]]; then
+            check_rocket_decode ".ci/llama-bench-FreeRKNPU-0-128-$npu_force.log"
+        elif [[ $default != NPU ]]; then
+            die "rknpu must default to NPU decode"
         fi
-    else
-        [ "$default" = NPU ] || die "rknpu must default to NPU decode"
-    fi
+    done
+    local table
+    table=$(python3 scripts/ci_quality.py throughput "$rates" "$rounds" "$default") || die "invalid paired results"
+    printf '%s\n\n%s\n' "$summary" "$table" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1
+    if [[ $driver == rocket ]]; then
+        if (( sync_total )); then
+            printf '\n| Synchronous batches | Scheduled fallbacks | Wait (µs) |\n|---:|---:|---:|\n| %s | %s | %s |\n' \
+                "$sync_total" "$fallback_total" "$(cat /sys/module/rocket/parameters/rocket_wait_us 2>/dev/null || echo unknown)"
+        else
+            printf '\nRocket decode: scheduled submission (synchronous batches unavailable or disabled).\n'
+        fi
+    fi | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1
     if [ -f .ci/llama-cpu-limited ]; then
-        summary+=$'\n\nCPU sample was thermally limited on this board. Treat CPU tokens/s as indicative.'
+        printf '\n**Thermally limited:** CPU rates and speedups are indicative.\n' | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1
         rm -f .ci/llama-cpu-limited
     fi
-    printf '%s\n' "$summary" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1
+    greedy_parity
+}
+
+check_rocket_decode() {
+    local decode_log=$1 batches fallbacks
+    if grep -q 'FreeRKNPU: rocket_shared_vm=.* sync_batch=1$' "$decode_log"; then
+        [ "$default" = NPU ] || die "synchronous Rocket must default to NPU decode"
+        read -r batches fallbacks < <(awk -F'[= ]' '
+            /^FreeRKNPU: rocket_sync_batches=[0-9]+ fallbacks=[0-9]+$/ { b += $3; f += $5 }
+            END { print b+0, f+0 }' "$decode_log")
+        [ "$batches" -gt 0 ] || die "no synchronous Rocket batches completed in NPU decode"
+        sync_total=$((sync_total + batches))
+        fallback_total=$((fallback_total + fallbacks))
+    else
+        [ "${REQUIRE_ROCKET_SYNC:-0}" != 1 ] || die "patched Rocket qualification requires synchronous NPU decode; see $decode_log"
+        [ "$default" = CPU ] || die "unexpected NPU default without synchronous Rocket"
+        if [ -e /sys/module/rocket/parameters/rocket_npu_clk_hz ]; then
+            echo "::warning::Patched Rocket has synchronous decode disabled or unavailable. Check the loaded module and its rocket_retain_vm and rocket_sync_batch settings."
+        fi
+    fi
 }
 
 if [ "$cpu_only" = 1 ]; then
@@ -449,10 +486,21 @@ fi
 note "  [ok] FreeRKNPU MUL_MAT ($passes cases)"
 precision_note=$(grep '^Cancellation M=1 N=1 K=2:' "$backend_log") || die "missing scalar precision diagnostic"
 note "$precision_note"
-if [ "$ops_only" = 1 ]; then exit 0; fi
 if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
-    printf '### FP16 rounding limitation (%s)\n\n%s\n\nThe NPU must match the FP16 reference exactly. Rounding the activations before two nearly cancelling products can amplify relative error.\n\n' \
-        "$driver" "$precision_note" >> "$GITHUB_STEP_SUMMARY" || exit 1
+    printf '### Adapter `%s` · %s\n\n' "$llama_commit" "$driver" >> "$GITHUB_STEP_SUMMARY" || exit 1
+    if [[ $ops_only == 0 ]]; then
+        awk '{gsub(/,/, ""); sub(/\.$/, "", $12);
+            print "| FP16 rounding · M=1, N=1, K=2 | NPU | FP16 reference | FP32 reference | FP32 NMSE |"
+            print "|:---|---:|---:|---:|---:|"
+            print "| Exact FP16 match |", $6, "|", $9, "|", $12, "|", $14, "|"
+            print "\nCancellation amplifies FP16 rounding. Only the FP32 comparison (limit " $16 ") is non-blocking.\n"
+        }' <<< "$precision_note" >> "$GITHUB_STEP_SUMMARY" || exit 1
+    fi
+    printf '| Native | Dynamic plugins | MUL_MAT passed | F16 inference |\n|:---|:---|---:|:---|\n' >> "$GITHUB_STEP_SUMMARY" || exit 1
+fi
+if [[ $ops_only == 1 ]]; then
+    printf '| ON | OFF | %s | Skipped (ops only) |\n' "$passes" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1
+    exit 0
 fi
 
 smoke_inference() {
@@ -468,8 +516,8 @@ smoke_inference() {
     grep -q 'using device FreeRKNPU' "$report" && grep -Eq 'file type += F16' "$report" \
         && grep -Eq 'eval time +.* / +[1-9][0-9]* runs' "$report" \
         && check_profile "$report" "$driver" npu || die "missing F16 inference or submissions in $report"
-    printf '%s: GGML_NATIVE=%s, GGML_BACKEND_DL=%s: %s MUL_MAT tests passed; F16 inference submitted NPU work.\n' \
-        "$driver" "$native" "$dl" "$passes" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+    printf '| %s | %s | %s | NPU submissions verified |\n' "$native" "$dl" "$passes" \
+        | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1
 }
 
 smoke_inference "$llama_build" ON OFF .ci/llama-native-model.log

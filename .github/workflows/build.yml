@@ -37,6 +37,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libdrm-dev clang libomp-dev clang-format-18
       - name: scripts/ci_format.sh
         run: bash scripts/ci_format.sh
+      - name: Test CI gates without hardware
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          bash tests/ci_perf.sh
+          python3 tests/ci_quality.py
       - name: Configure matrix cell
         run: |
           cmake -S . -B .ci/build -DCMAKE_BUILD_TYPE=Release \

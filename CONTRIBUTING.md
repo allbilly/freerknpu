@@ -152,8 +152,18 @@ completed synchronous batches and scheduled fallbacks when supported.
 Every hardware run, including feature-branch pushes, compares CPU and
 FreeRKNPU perplexity on the first 100 512-token chunks of the checksum-verified
 WikiText-2 raw test split. Use these results in the PR description.
-The check requires `curl` and `unzip` and reports both finite estimates without imposing
-a quality threshold. After the paired build, reproduce that check locally with:
+The check requires `curl`, `unzip` and Python 3. Missing or invalid estimates
+fail, as does an absolute difference above 1% of CPU perplexity. A separate
+check compares 16 greedy token IDs with forced NPU placement against CPU-only.
+
+Routine runs measure one paired round. Select `three_rounds` on manual
+hardware dispatch for median throughput, min–max range and median paired
+speedup. CPU results under thermal limits are indicative. Before replacing
+a runner baseline, CI archives its original bytes under
+`~/.local/state/freerknpu/history/` by profile and SHA-256.
+Run `bash tests/ci_perf.sh` and `python3 tests/ci_quality.py` without hardware.
+
+After the paired build, reproduce the perplexity check locally with:
 
 ```sh
 bash scripts/ci_ppl.sh rknpu /path/to/SmolLM2-135M-Instruct-F16.gguf 100

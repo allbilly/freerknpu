@@ -13,6 +13,7 @@
 
 static bool available, vendor, check_113;
 static freerknpu_device *dev;
+static unsigned submit_ioctls;
 static unsigned created, released, submitted, syncs;
 static unsigned open_eintr, ioctl_eintr;
 static unsigned rocket_weight_handle, rocket_weight_finis, rocket_weight_preps;
@@ -100,6 +101,7 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
                 submit.jobs |= rocket_sync_batch;
             return 0;
         }
+        ++submit_ioctls;
         CHECK(shared && submit.job_count == 3 && fd == dev->fd);
         if (sync_batch) {
             auto *jobs = reinterpret_cast<rocket_job *>(submit.jobs);
@@ -214,6 +216,7 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
         return 0;
     case _IOWR('d', 0x41, vendor_submit):
     case _IOW('d', 0x41, rocket_submit): {
+        ++submit_ioctls;
         ++submitted;
         if (multi) {
             auto &lane = dev->lane(index);
@@ -418,7 +421,7 @@ static void exercise(Fault mode) {
 static void exercise_batch() {
     multi = sync_batch = true;
     fault = Fault::none;
-    started = created = released = attempts = submitted = 0;
+    submit_ioctls = started = created = released = attempts = submitted = 0;
     CHECK(!freerknpu_open(&dev, "rocket") && dev->sync_batch);
     for (const char *driver : {"rocket", "auto"}) {
         CHECK(!setenv("FREERKNPU_DRIVER", driver, 1));
@@ -443,13 +446,14 @@ static void exercise_batch() {
     CHECK(!weight->decode_lanes);
     for (unsigned call : {1u, 2u}) {
         CHECK(!freerknpu_matmul_prepared(dev, 1, a, weight, dst));
+        CHECK(submit_ioctls == call + 1); // First synchronous attempt returned EAGAIN.
         CHECK(attempts == call && submitted == call && !dev->input_buf.device_owned);
         for (unsigned i = 0; i < 96; ++i)
             CHECK(dst[i] == float(call + i / 32) && !dev->lane(i / 32).output_buf.device_owned);
     }
     CHECK(freerknpu_matmul_prepared(dev, 1, a, weight, dst) == -ETIMEDOUT);
     CHECK(freerknpu_matmul_prepared(dev, 1, a, weight, dst) == -EIO);
-    CHECK(attempts == 3 && submitted == 2);
+    CHECK(attempts == 3 && submitted == 2 && submit_ioctls == 4);
     freerknpu_weight_free(dev, weight);
     check_close("FreeRKNPU: rocket_sync_batches=1 fallbacks=1\n"
                 "FreeRKNPU: rocket_context_submissions=2,2,2\n"
@@ -463,7 +467,7 @@ static void exercise_multi(bool prepared, Fault mode) {
     multi = true;
     check_113 = false;
     fault = mode;
-    created = released = submitted = started = waited = 0;
+    submit_ioctls = created = released = submitted = started = waited = 0;
     outputs = prepared_command_finis = 0;
     CHECK(!freerknpu_open(&dev, "rocket"));
     CHECK(dev->lanes(32) == 1 && dev->lanes(33) == 2 && dev->lanes(64) == 2 && dev->lanes(65) == 3);
@@ -488,6 +492,7 @@ static void exercise_multi(bool prepared, Fault mode) {
                       : freerknpu_matmul(dev, rows, 95, 32, a.data(), w.data(), dst.data());
     if (mode == Fault::none) {
         CHECK(!rc && submitted == 3 && waited == 7);
+        CHECK(submit_ioctls == (shared ? 1u : 3u));
         for (unsigned i = 0; i < rows * 95; ++i)
             CHECK(dst[i] == 100 * (i / 95) + i % 95 + 1);
         CHECK(dst.back() == -1);

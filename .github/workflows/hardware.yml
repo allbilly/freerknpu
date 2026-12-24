@@ -22,6 +22,10 @@ on:
         description: Full llama.cpp commit SHA (defaults to the freerknpu-pr1 branch tip)
         type: string
         required: false
+      three_rounds:
+        description: Run three paired benchmark rounds and report median and range
+        type: boolean
+        default: false
       save_baseline:
         description: Replace selected performance baseline after successful tests (default branch only)
         type: choice
@@ -107,6 +111,7 @@ jobs:
     needs: [candidate, approve, detect-rocket]
     name: rk3588 (${{ matrix.variant }})
     env:
+      BENCH_ROUNDS: ${{ github.event_name == 'workflow_dispatch' && inputs.three_rounds && 3 || 1 }}
       LLAMA_COMMIT: ${{ needs.candidate.outputs.llama_commit }}
       BASELINE_COMMIT: ${{ needs.candidate.outputs.baseline_commit }}
       FREERKNPU_ROCKET_CORES: '3'
@@ -294,7 +299,11 @@ jobs:
           PROFILE: ${{ steps.perf.outputs.saved_profile }}
         run: |
           state="$HOME/.local/state/freerknpu"
-          mkdir -p "$state"
+          mkdir -p "$state/history"
+          if [[ -f $state/$PROFILE.tsv ]]; then
+            digest=$(sha256sum "$state/$PROFILE.tsv" | cut -d' ' -f1)
+            cp "$state/$PROFILE.tsv" "$state/history/$PROFILE-$digest.tsv"
+          fi
           cp ".ci/perf-baseline-$PROFILE.tsv" "$state/$PROFILE.tsv.new"
           mv "$state/$PROFILE.tsv.new" "$state/$PROFILE.tsv"
           sha256sum "$state/$PROFILE.tsv"
