@@ -428,6 +428,8 @@ verify_runtime "$llama_build" "$llama_build/bin/test-backend-ops" "$log_base-lib
 note "  [ok] built"
 
 if [ "$build_only" = 1 ]; then
+    LD_LIBRARY_PATH="$prefix/lib:$llama_build/bin" bash scripts/ci_ggml_ops.sh \
+        "$llama_build/bin" "$llama_dir" "$llama_build/test-scalar" --build-only || exit 1
     note "  [ok] build-only complete"
     exit 0
 fi
@@ -435,8 +437,8 @@ fi
 step "test-backend-ops"
 backend_log=$log_base-test-backend-ops.log
 # Exercise all supported shapes, including single rows normally scheduled on the CPU.
-FREERKNPU_FORCE_MATMUL=1 LD_LIBRARY_PATH="$prefix/lib:$llama_build/bin" FREERKNPU_DRIVER="$driver" \
-    "$llama_build/bin/test-backend-ops" test -b FreeRKNPU -o MUL_MAT > "$backend_log" 2>&1
+LD_LIBRARY_PATH="$prefix/lib:$llama_build/bin" FREERKNPU_DRIVER="$driver" \
+    bash scripts/ci_ggml_ops.sh "$llama_build/bin" "$llama_dir" "$llama_build/test-scalar" > "$backend_log" 2>&1
 rc=$?
 passes=$(grep -c 'MUL_MAT.*OK' "$backend_log")
 if [ "$rc" != 0 ] || [ "$passes" -lt "$expected_mul_mat" ] \
@@ -478,8 +480,8 @@ test_plugins() {
         > "$log-build.log" 2>&1 || { tail -20 "$log-build.log"; exit 1; }
     verify_runtime "$build" "$build/bin/libggml-freerknpu.so" "$log-libs.log"
     grep -Fxq "GGML_NATIVE:BOOL=$native" "$build/CMakeCache.txt" || die "unexpected native flag in $build"
-    FREERKNPU_FORCE_MATMUL=1 FREERKNPU_DRIVER="$driver" LD_LIBRARY_PATH="$prefix/lib:$build/bin" \
-        "$build/bin/test-backend-ops" test -b FreeRKNPU -o MUL_MAT > "$log-ops.log" 2>&1 \
+    FREERKNPU_DRIVER="$driver" LD_LIBRARY_PATH="$prefix/lib:$build/bin" \
+        bash scripts/ci_ggml_ops.sh "$build/bin" "$llama_dir" "$build/test-scalar" > "$log-ops.log" 2>&1 \
         || { tail -20 "$log-ops.log"; exit 1; }
     grep -q 'loaded FreeRKNPU backend' "$log-ops.log" && grep -q 'Backend FreeRKNPU:.*OK' "$log-ops.log" \
         && [ "$(grep -c 'MUL_MAT.*OK' "$log-ops.log")" = "$passes" ] || die "plugin ops mismatch; see $log-ops.log"

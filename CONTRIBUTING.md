@@ -114,6 +114,13 @@ Hosted ARM64 runners test shared and static builds with GCC and Clang,
 run sanitizers and check llama.cpp compatibility. One x86-64 GCC shared
 build checks portability. Only the RK3588 boards run NPU tests.
 
+For FreeRKNPU `MUL_MAT`, `scripts/ci_ggml_ops.sh` runs the five plain
+single-output shapes (`M=N=1`, `K=1,2,3,5,8`) through ggml with exact
+FP16-input references. A nearly cancelling dot product can make the
+normalized error against FP32 activations arbitrarily large. The scalar
+test checks rounding, cancellation and ordinary products without retries.
+All other cases use `test-backend-ops` with its original tolerances.
+
 Hosted CI builds the current runtime against the baseline and the resolved
 `freerknpu-pr1` tip, once per distinct SHA. Both boards receive those SHAs.
 Review every commit link in the candidate summary and any changes to the

@@ -209,7 +209,8 @@ jobs:
           ops=.ci/llama-build/bin/test-backend-ops
           ldd "$ops" > .ci/llama-extended-libs.log
           grep -F "=> $PWD/.ci/extended/libfreerknpu.so" .ci/llama-extended-libs.log
-          FREERKNPU_FORCE_MATMUL=1 "$ops" test -b FreeRKNPU -o MUL_MAT > .ci/llama-extended.log 2>&1
+          bash scripts/ci_ggml_ops.sh "$PWD/.ci/llama-build/bin" "$PWD/.ci/llama.cpp" \
+            .ci/extended/test-scalar > .ci/llama-extended.log 2>&1 || { tail -20 .ci/llama-extended.log; exit 1; }
           grep -E 'Backend FreeRKNPU:.*OK' .ci/llama-extended.log
           grep -E 'MUL_MAT\(type_a=f16,type_b=f32,m=1,n=3072,k=8,.*OK' .ci/llama-extended.log
           test "$(grep -c 'MUL_MAT.*OK' .ci/llama-extended.log)" -gt "$(grep -c 'MUL_MAT.*OK' .ci/llama-test-backend-ops.log)"
