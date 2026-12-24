@@ -44,6 +44,16 @@ static void check(ggml_backend_t backend, int k) {
             std::fprintf(stderr, "FreeRKNPU scalar MUL_MAT k=%d: got %a, expected %a\n", k, actual, expected);
             std::exit(1);
         }
+        if (k == 2 && input == inputs[1]) {
+            const float fp32 =
+                ggml_fp16_to_fp32(weights[0]) * input[0] + ggml_fp16_to_fp32(weights[1]) * input[1];
+            // Match test-backend-ops: normalize by the first backend's output.
+            const double relative = (actual - fp32) / actual;
+            const double nmse = relative * relative;
+            std::printf("Cancellation M=1 N=1 K=2: NPU %.13g, FP16 reference %.13g, FP32 reference %.13g. "
+                        "NMSE %.9g %s 0.0005 (FP32 comparison only, non-blocking).\n",
+                        actual, expected, fp32, nmse, nmse > 0.0005 ? "exceeds" : "is within");
+        }
     }
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);

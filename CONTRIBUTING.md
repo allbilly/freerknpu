@@ -119,6 +119,10 @@ single-output shapes (`M=N=1`, `K=1,2,3,5,8`) through ggml with exact
 FP16-input references. A nearly cancelling dot product can make the
 normalized error against FP32 activations arbitrarily large. The scalar
 test checks rounding, cancellation and ordinary products without retries.
+The hardware summary reports a deterministic reproduction of the `1×1×2`
+precision limitation: weights `[0.5, 0.5]`, activations `[0.5, -0.5003662109375]`.
+The FP32 comparison exceeds the upstream NMSE threshold (0.0625 vs 0.0005)
+and is informational. A mismatch against the FP16 reference fails the job.
 All other cases use `test-backend-ops` with its original tolerances.
 
 Hosted CI builds the current runtime against the baseline and the resolved

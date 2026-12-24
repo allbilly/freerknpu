@@ -447,7 +447,13 @@ if [ "$rc" != 0 ] || [ "$passes" -lt "$expected_mul_mat" ] \
     die "test-backend-ops failed (exit $rc, $passes MUL_MAT cases passed; expected at least $expected_mul_mat)"
 fi
 note "  [ok] FreeRKNPU MUL_MAT ($passes cases)"
+precision_note=$(grep '^Cancellation M=1 N=1 K=2:' "$backend_log") || die "missing scalar precision diagnostic"
+note "$precision_note"
 if [ "$ops_only" = 1 ]; then exit 0; fi
+if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+    printf '### FP16 rounding limitation (%s)\n\n%s\n\nThe NPU must match the FP16 reference exactly. Rounding the activations before two nearly cancelling products can amplify relative error.\n\n' \
+        "$driver" "$precision_note" >> "$GITHUB_STEP_SUMMARY" || exit 1
+fi
 
 smoke_inference() {
     local build=$1 native=$2 dl=$3 report=$4
