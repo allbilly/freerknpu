@@ -16,6 +16,24 @@ if [[ ! -r $params/rocket_npu_clk_hz ]] || ! grep -Fxq "$hz" "$params/rocket_npu
     errors+=("Expected rocket_npu_clk_hz=$hz.")
 fi
 id=$(od -An -tx1 -v -j16 "$module/notes/.note.gnu.build-id" | tr -d ' \n') || id=
+revision=$(cat "$module/version" 2>/dev/null || true)
+# The qualified synchronous module predates MODULE_VERSION. Only this
+# specific build has a recorded source revision; never infer one from HEAD.
+if [[ -z $revision && $id == aa8061aabb7c09d5296cccd70f618f6651a9f953 ]]; then
+    revision=ee750f36c88a876274a1a7750d77822ae3851ba9
+fi
+source_link="Unknown (no recorded clean revision)"
+if [[ $revision =~ ^[0-9a-f]{40}$ ]]; then
+    source_link="[$revision](https://github.com/allbilly/rocket_driver/commit/$revision)"
+elif [[ $revision == *-dirty ]]; then
+    source_link="Modified checkout (dirty)"
+fi
+{
+    printf '### Patched Rocket driver\n\n'
+    printf '| Source commit | Kernel | Requested clock | ELF build ID |\n'
+    printf '|:---|:---|---:|:---|\n'
+    printf '| %s | `%s` | %s Hz | `%s` |\n\n' "$source_link" "$(uname -r)" "$hz" "${id:-unknown}"
+} | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 if [[ -z $id ]]; then
     errors+=("Cannot identify the loaded Rocket module.")
 elif [[ ${1:-none} != rocket-patched && ${1:-none} != both ]]; then
