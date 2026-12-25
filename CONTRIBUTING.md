@@ -91,7 +91,9 @@ For a CPU-only comparison, replace `--driver rknpu` with `--cpu-only`.
 If the adapter needs a change, test and publish it in
 [allbilly/llama.cpp](https://github.com/allbilly/llama.cpp) first.
 CMake accepts patch releases in the same minor series starting at the requested
-version. Keep the adapter's minimum at 0.3.0 while it uses only that API.
+version. The frozen adapter requests 0.3.0. CI uses a CMake 3.24+ dependency
+provider to test that unchanged source against 0.4.0. The provider is never
+installed. Use separate install prefixes for the two minor versions.
 Change `BASELINE` in `.github/workflows/build.yml` when deliberately adopting a
 new regression baseline. Keep README measurements tied to the tested revision.
 

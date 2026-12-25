@@ -17,11 +17,7 @@ struct Shape {
 };
 
 static bool rejects_invalid(freerknpu_device *dev) {
-#ifdef FREERKNPU_EXTENDED
     constexpr uint32_t bad_m = 4097, bad_k = 16385;
-#else
-    constexpr uint32_t bad_m = 513, bad_k = 4097;
-#endif
     uint16_t a[32]{}, w[32 * 32]{};
     float out[32]{};
     const Shape invalid[] = {
@@ -70,7 +66,6 @@ static bool rejects_invalid(freerknpu_device *dev) {
         return false;
     if (freerknpu_matmul_prepared(dev, 32, a, nullptr, out) != -EINVAL)
         return false;
-#ifdef FREERKNPU_EXTENDED
     std::vector<uint16_t> tail(8193, 0x3c00);
     tail.back() = 0x7c00;
     if (freerknpu_weight_prepare(dev, 1, 8193, tail.data(), &weight) != -ERANGE || weight)
@@ -80,7 +75,6 @@ static bool rejects_invalid(freerknpu_device *dev) {
         return false;
     if (freerknpu_matmul(dev, 1, 1, 8193, ones.data(), ones.data(), out) || out[0] != 8193.0f)
         return false;
-#endif
     freerknpu_weight_free(dev, nullptr);
     return true;
 }
@@ -427,12 +421,10 @@ int main(int argc, char **argv) {
         {1, 4128, 32},    {3, 4100, 37},   {1, 32, 32},      {15, 31, 4095},   {16, 32, 4096},
         {17, 33, 4096},   {1, 4095, 31},   {1, 4097, 33},    {111, 63, 576},   {112, 64, 576},
         {113, 65, 576},   {127, 95, 1024}, {129, 97, 1024},  {512, 1536, 576}, {65, 576, 576},
-#ifdef FREERKNPU_EXTENDED
         {7, 32, 8191},    {8, 32, 8192},   {9, 33, 8192},    {1, 64, 4097},    {1, 96, 6144},
         {1, 8191, 32},    {1, 8192, 32},   {1, 8193, 33},    {257, 32, 8192},  {513, 33, 576},
         {1, 33, 8193},    {9, 33, 11008},  {8, 32, 16384},   {4096, 1, 32},    {513, 1, 8193},
         {8, 8192, 8192},  {1, 8193, 8193},
-#endif
     };
     bool ok = rejects_invalid(dev) && precision(dev) && lifecycle(argv[1]);
     for (Shape shape : shapes) {
@@ -441,10 +433,7 @@ int main(int argc, char **argv) {
         ok = accuracy(dev, shape, rng);
     }
     const Shape realistic[] = {
-        {1, 1536, 576}, {113, 1536, 576}, {512, 576, 576},
-#ifdef FREERKNPU_EXTENDED
-        {8, 32, 8192},  {9, 33, 11008},   {17, 96, 16384},
-#endif
+        {1, 1536, 576}, {113, 1536, 576}, {512, 576, 576}, {8, 32, 8192}, {9, 33, 11008}, {17, 96, 16384},
     };
     for (Shape shape : realistic) {
         if (!ok)

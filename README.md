@@ -4,7 +4,7 @@ FreeRKNPU runs matrix multiplication on the Rockchip RK3588/RK3588S NPU from C o
 C++. It supports both the vendor `rknpu` on Linux 6.1 and mainline `rocket` on Linux 6.18
 and needs no proprietary RKNN runtime or Mesa userspace.
 
-The CMake package version is **0.3.0**. The C API may change.
+The CMake package version is **0.4.0**. The C API may change.
 For mainline Linux, see [installing stock or patched Rocket](docs/rocket.md).
 Vendor `rknpu` users can skip the Rocket setup.
 
@@ -23,6 +23,8 @@ Vendor `rknpu` users can skip the Rocket setup.
 
 ## Quick start
 
+### Release v0.3.0
+
 On Debian or Ubuntu, start in a directory without an existing `freerknpu`
 checkout. These commands build and install [FreeRKNPU v0.3.0](https://github.com/allbilly/freerknpu/releases/tag/v0.3.0).
 
@@ -32,6 +34,19 @@ git clone --branch v0.3.0 --depth 1 https://github.com/allbilly/freerknpu.git
 cd freerknpu
 # System-wide install: omit -DCMAKE_INSTALL_PREFIX and run install with sudo.
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+cmake --build build -j "$(nproc)"
+(cd build && ctest --output-on-failure)
+cmake --install build
+```
+
+### Development build (0.4)
+
+From this 0.4 development checkout on Debian or Ubuntu, install into a
+separate prefix to preserve any existing 0.3 installation.
+
+```sh
+sudo apt-get update && sudo apt-get install -y build-essential cmake git libdrm-dev
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local/freerknpu-0.4"
 cmake --build build -j "$(nproc)"
 (cd build && ctest --output-on-failure)
 cmake --install build
@@ -71,25 +86,26 @@ preparation outside the timed call, and each row is the fastest of three runs.
 
 ### llama.cpp
 
-From the FreeRKNPU checkout after installation, build the adapter tested
-with this runtime in a fresh sibling directory. The backend is off by
+The frozen llama.cpp adapter requires FreeRKNPU 0.3.x. Use a separate install prefix for 0.4. To test the unchanged adapter with 0.4 from this checkout, use the explicit CMake 3.24+ test provider below. The backend is off by
 default. Download the [SmolLM2 F16 model](https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/resolve/9e6855bc4be717fca1ef21360a1db4b29d5c559a/SmolLM2-135M-Instruct-F16.gguf)
 to the current directory before benchmarking.
 
 ```sh
 git clone --branch freerknpu-pr1 https://github.com/allbilly/llama.cpp.git ../llama.cpp
-git -C ../llama.cpp checkout --detach da13efa539110f8e3fa35ef8bacbb253df92f3df
+git -C ../llama.cpp checkout --detach a55757ee7068815f187bf5fb66b0aaed17d273d5
 cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release \
-  -DGGML_FREERKNPU=ON -DCMAKE_PREFIX_PATH="$HOME/.local" -DLLAMA_BUILD_TESTS=ON
+  -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="$PWD/cmake/test-legacy-adapter.cmake" \
+  -DGGML_FREERKNPU=ON -DCMAKE_PREFIX_PATH="$HOME/.local/freerknpu-0.4" -DLLAMA_BUILD_TESTS=ON
 cmake --build ../llama.cpp/build -j4 --target llama-bench llama-perplexity test-backend-ops
-export LD_LIBRARY_PATH="$HOME/.local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$HOME/.local/freerknpu-0.4/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 FREERKNPU_FORCE_MATMUL=1 ../llama.cpp/build/bin/test-backend-ops test -b FreeRKNPU -o MUL_MAT
 FREERKNPU_PROFILE=1 taskset -c 4-7 ../llama.cpp/build/bin/llama-bench \
   -m SmolLM2-135M-Instruct-F16.gguf -p 512 -n 128 -r 1 -t 4 \
   -dev FreeRKNPU -ngl 99 -fa 1
 ```
 
-FreeRKNPU v0.3.0 and the adapter above passed hardware CI on
+The 0.4 development build and the adapter above passed [hardware CI on vendor `rknpu` and patched `rocket`](https://github.com/allbilly/freerknpu/actions/runs/51905259614).
+FreeRKNPU v0.3.0 and adapter `da13efa539110f8e3fa35ef8bacbb253df92f3df` passed hardware CI on
 [vendor `rknpu` and stock `rocket`](https://github.com/allbilly/freerknpu/actions/runs/51529953903)
 and on [patched `rocket`](https://github.com/allbilly/freerknpu/actions/runs/51667534961).
 See [CONTRIBUTING.md](CONTRIBUTING.md)
@@ -113,7 +129,7 @@ The [C API](include/freerknpu.h) computes `C = A W^T` synchronously.
 
 `uint16_t` holds FP16 bit pattern, not an integer value.
 
-- By default M is 1 to 512, N is >= 1 and K is 1 to 4096.
+- M is 1 to 4096, N is >= 1 and K is 1 to 16384.
 - `freerknpu_supports_matmul(m, n, k)` checks shape support offline. It does not reserve memory.
 - `freerknpu_prefers_matmul(m, n, k)` prefers the NPU for supported shapes. Single rows (`M=1`) default to NPU on vendor RKNPU and on three-core Rocket with synchronous batches enabled. Stock Rocket and older patched modules default to CPU for single rows. Set `FREERKNPU_FORCE_MATMUL=cpu` or `1` to select CPU or NPU explicitly. This hint does not change direct matmul calls.
 - The hint reads `FREERKNPU_DRIVER`. For unforced single rows, `auto` caches driver detection and `rocket` may open the device to query synchronous support. If opening fails, `auto` retains NPU preference and explicit `rocket` prefers CPU. Restart applications after changing modules.
@@ -130,7 +146,7 @@ The [C API](include/freerknpu.h) computes `C = A W^T` synchronously.
 - Functions returning `int` return 0 or a negative errno.
 - Invalid shapes return `-EINVAL`, nonfinite inputs `-ERANGE`.
 
-The experimental CMake option `-DFREERKNPU_EXTENDED=ON` permits M up to 4096 and K up to 16384. It batches rows, uses N strips and K slices up to 8192, and adds the second K slice to the first in FP32. This can change rounding. Both drivers passed the sampled [capacity tests](docs/matmul-capacity.md). Extended dimensions remain opt-in.
+The runtime batches rows and uses N strips and K slices up to 8192. For K above 8192 it adds the two partial results in FP32, which can change rounding. See [capacity tests](docs/matmul-capacity.md).
 
 ```c
 #include <freerknpu.h>

@@ -1,9 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(freerknpu VERSION 0.3.0 LANGUAGES C CXX)
-option(FREERKNPU_EXTENDED "Enable experimental 8192-wide tasks and larger logical matrices" OFF)
-if(FREERKNPU_EXTENDED)
-    add_compile_definitions(FREERKNPU_EXTENDED)
-endif()
+project(freerknpu VERSION 0.4.0 LANGUAGES C CXX)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 include(CTest)
@@ -23,7 +19,7 @@ set_target_properties(freerknpu PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     VISIBILITY_INLINES_HIDDEN ON
     VERSION ${PROJECT_VERSION}
-    SOVERSION 0)
+    SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
 target_compile_features(freerknpu PRIVATE cxx_std_17)
 target_include_directories(freerknpu
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

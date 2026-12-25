@@ -30,17 +30,10 @@ static constexpr uint32_t command_words = vendor_task_words + command_trailer_wo
 static constexpr uint32_t command_bytes = command_words * sizeof(uint64_t);
 
 static constexpr uint32_t page_bytes = 4096;
-#ifdef FREERKNPU_EXTENDED
 static constexpr uint32_t max_strip_n = 8192;
 static constexpr uint32_t max_slice_k = 8192;
 static constexpr uint32_t max_m = 4096;
 static constexpr uint32_t max_k = 16384;
-#else
-static constexpr uint32_t max_strip_n = 4096;
-static constexpr uint32_t max_slice_k = 4096;
-static constexpr uint32_t max_m = 512;
-static constexpr uint32_t max_k = 4096;
-#endif
 static constexpr uint32_t dimension_alignment = 32;
 static constexpr uint32_t cache_line_bytes = 64;
 static constexpr uint32_t max_device_nodes = 64;

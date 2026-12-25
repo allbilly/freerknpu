@@ -5,6 +5,9 @@
 int main(void) {
     if (!freerknpu_supports_matmul(512, 4097, 4096) || freerknpu_supports_matmul(0, 32, 32))
         return 1;
+    if (!freerknpu_supports_matmul(4096, 8193, 16384) || freerknpu_supports_matmul(4097, 32, 32) ||
+        freerknpu_supports_matmul(1, 32, 16385))
+        return 1;
     struct freerknpu_device *device = 0;
     if (freerknpu_open(&device, "invalid") != -EINVAL || device)
         return 1;

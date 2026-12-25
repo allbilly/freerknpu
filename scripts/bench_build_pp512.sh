@@ -35,6 +35,7 @@ nm -D "$prefix/lib/libfreerknpu.so" | grep ' T freerknpu_prefers_matmul$'
 cmake -S "$root/llama" -B "$root/build" -DCMAKE_BUILD_TYPE=Release \
     -DGGML_NATIVE=ON -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DGGML_FREERKNPU=ON \
     -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF \
+    -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="$PWD/cmake/test-legacy-adapter.cmake" \
     -Dfreerknpu_DIR:PATH="$prefix/lib/cmake/freerknpu" -DCMAKE_CXX_FLAGS:STRING="-I$prefix/include"
 cmake --build "$root/build" --target ggml-freerknpu ggml-cpu llama-bench test-backend-ops -j "$jobs"
 bin=$root/build/bin

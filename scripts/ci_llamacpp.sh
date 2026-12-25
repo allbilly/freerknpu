@@ -454,6 +454,7 @@ if [ -f "$llama_build/CMakeCache.txt" ] && \
 fi
 cmake -S "$llama_dir" -B "$llama_build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_BACKEND_DL=OFF \
     -DGGML_FREERKNPU=ON -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF \
+    -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="$PWD/cmake/test-legacy-adapter.cmake" \
     -Dfreerknpu_DIR:PATH="$prefix/lib/cmake/freerknpu" > "$log_base-configure.log" 2>&1 \
     || { tail -20 "$log_base-configure.log"; exit 1; }
 targets=(test-backend-ops)
@@ -528,7 +529,8 @@ test_plugins() {
     step "dynamic backend loading (GGML_NATIVE=$native)"
     cmake -S "$llama_dir" -B "$build" -DCMAKE_BUILD_TYPE=Release \
         -DGGML_NATIVE="$native" -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DGGML_FREERKNPU=ON \
-        -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF -Dfreerknpu_DIR:PATH="$prefix/lib/cmake/freerknpu" \
+        -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="$PWD/cmake/test-legacy-adapter.cmake" \
+        -Dfreerknpu_DIR:PATH="$prefix/lib/cmake/freerknpu" \
         > "$log-configure.log" 2>&1 || { tail -20 "$log-configure.log"; exit 1; }
     cmake --build "$build" --target ggml-freerknpu ggml-cpu test-backend-ops "$@" -j "$jobs" \
         > "$log-build.log" 2>&1 || { tail -20 "$log-build.log"; exit 1; }

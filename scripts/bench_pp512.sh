@@ -123,7 +123,7 @@ for mode in control profile; do
     src=src/freerknpu.cpp
     if [[ $mode == profile ]]; then src=$out/profile.cpp; fi
     c++ -std=c++17 -O3 -DNDEBUG -fPIC -fvisibility-inlines-hidden -fopenmp -shared \
-        -Wl,-soname,libfreerknpu.so.0 -Isrc -Iinclude "$src" -o "$out/$mode/libfreerknpu.so.0"
+        -Wl,-soname,libfreerknpu.so.0.4 -Isrc -Iinclude "$src" -o "$out/$mode/libfreerknpu.so.0.4"
 done
 for run in control1 control2 profile; do
     check >> "$out/clocks.log"
@@ -161,7 +161,7 @@ while max(temperatures()) >= limit:
         sys.exit("Board too warm")
     time.sleep(1)
 lib = Path(out, "profile" if run == "profile" else "control")
-env = dict(os.environ, LD_PRELOAD=str(lib/"libfreerknpu.so.0"), LD_LIBRARY_PATH=f"{lib}:{binary}")
+env = dict(os.environ, LD_PRELOAD=str(lib/"libfreerknpu.so.0.4"), LD_LIBRARY_PATH=f"{lib}:{binary}")
 cmd = [binary+"/llama-bench", "-m", model, "-p", "512", "-n", "0", "-r", "7",
        "-t", "4", "-fa", "1", "-ngl", "99", "-dev", "FreeRKNPU", "-o", "json"]
 before = irqs()
