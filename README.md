@@ -24,12 +24,12 @@ Vendor `rknpu` users can skip the Rocket setup.
 ## Quick start
 
 On Debian or Ubuntu, start in a directory without an existing `freerknpu`
-checkout. The commands pin the runtime tested in hardware CI.
+checkout. These commands build and install [FreeRKNPU v0.3.0](https://github.com/allbilly/freerknpu/releases/tag/v0.3.0).
+
 ```sh
 sudo apt-get update && sudo apt-get install -y build-essential cmake git libdrm-dev
-git clone https://github.com/allbilly/freerknpu.git
+git clone --branch v0.3.0 --depth 1 https://github.com/allbilly/freerknpu.git
 cd freerknpu
-git checkout --detach b5d786b0bf86ec19b959a0b312abc9a172a1917b
 # System-wide install: omit -DCMAKE_INSTALL_PREFIX and run install with sudo.
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build build -j "$(nproc)"
@@ -78,7 +78,7 @@ to the current directory before benchmarking.
 
 ```sh
 git clone --branch freerknpu-pr1 https://github.com/allbilly/llama.cpp.git ../llama.cpp
-git -C ../llama.cpp checkout --detach 0ce18b72d5a28d320f4d4ff4f85d9bbae7618601
+git -C ../llama.cpp checkout --detach da13efa539110f8e3fa35ef8bacbb253df92f3df
 cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release \
   -DGGML_FREERKNPU=ON -DCMAKE_PREFIX_PATH="$HOME/.local" -DLLAMA_BUILD_TESTS=ON
 cmake --build ../llama.cpp/build -j4 --target llama-bench llama-perplexity test-backend-ops
@@ -89,8 +89,10 @@ FREERKNPU_PROFILE=1 taskset -c 4-7 ../llama.cpp/build/bin/llama-bench \
   -dev FreeRKNPU -ngl 99 -fa 1
 ```
 
-The [hardware run for `b5d786b`](https://github.com/allbilly/freerknpu/actions/runs/51391196786)
-passed on vendor `rknpu` and patched `rocket`. See [CONTRIBUTING.md](CONTRIBUTING.md)
+FreeRKNPU v0.3.0 and the adapter above passed hardware CI on
+[vendor `rknpu` and stock `rocket`](https://github.com/allbilly/freerknpu/actions/runs/51529953903)
+and on [patched `rocket`](https://github.com/allbilly/freerknpu/actions/runs/51667534961).
+See [CONTRIBUTING.md](CONTRIBUTING.md)
 for the paired CPU benchmark and 100-chunk WikiText-2 comparison.
 
 ### Roofline
