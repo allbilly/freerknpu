@@ -160,8 +160,13 @@ jobs:
             exit 1
           }
           echo "Testing $TEST_SHA with llama.cpp $LLAMA_COMMIT"
+          report=$(mktemp -d "$RUNNER_TEMP/freerknpu-report.XXXXXXXX")
+          echo "REPORT_DIR=$report" >> "$GITHUB_ENV"
           if [[ $REQUIRE_ROCKET_SYNC == 1 ]]; then
-            bash scripts/ci_rocket_preflight.sh "$SAVE_TARGET"
+            GITHUB_STEP_SUMMARY="$report/details" bash scripts/ci_rocket_preflight.sh "$SAVE_TARGET" || {
+              cat "$report/details" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            }
           fi
       - name: Set up board-local compiler cache
         run: bash scripts/ci_ccache.sh
@@ -198,23 +203,68 @@ jobs:
             mv "$model.part" "$model"
           fi
       - name: llama.cpp integration and paired CPU/FreeRKNPU smoke benchmark
+        id: paired
         run: |
-          bash scripts/ci_llamacpp.sh --skip-build --paired --driver "${{ matrix.driver }}" \
+          GITHUB_STEP_SUMMARY="$REPORT_DIR/details" bash scripts/ci_llamacpp.sh --skip-build --paired --driver "${{ matrix.driver }}" \
             --model "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf"
           test "$(cat .ci/llama-revision.log)" = "$LLAMA_COMMIT"
       - name: Compare CPU and FreeRKNPU perplexity (100 chunks)
+        id: ppl
         run: |
-          bash scripts/ci_ppl.sh "${{ matrix.driver }}" "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf" 100
+          GITHUB_STEP_SUMMARY="$REPORT_DIR/quality" bash scripts/ci_ppl.sh "${{ matrix.driver }}" "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf" 100
       - name: Verify large row batches in the adapter
         run: grep -E 'MUL_MAT\(type_a=f16,type_b=f32,m=1,n=3072,k=8,.*OK' .ci/llama-test-backend-ops.log
       - name: Baseline adapter MUL_MAT smoke test
         if: env.BASELINE_COMMIT != env.LLAMA_COMMIT
         run: |
-          LLAMA_COMMIT="$BASELINE_COMMIT" bash scripts/ci_llamacpp.sh --skip-build --ops-only --driver "${{ matrix.driver }}"
+          GITHUB_STEP_SUMMARY="$REPORT_DIR/details" LLAMA_COMMIT="$BASELINE_COMMIT" bash scripts/ci_llamacpp.sh --skip-build --ops-only --driver "${{ matrix.driver }}"
           test "$(cat .ci/llama-baseline-revision.log)" = "$BASELINE_COMMIT"
       - name: Mali-G610 Vulkan comparison
+        id: vulkan
         timeout-minutes: 35
         run: bash scripts/ci_vulkan.sh "${{ matrix.driver }}"
+      - name: Summarize hardware results
+        if: ${{ !cancelled() && steps.revision.outcome == 'success' }}
+        env:
+          DECODE: ${{ steps.paired.outputs.decode }}
+          GPU_STATUS: ${{ steps.vulkan.outcome }}
+          GPU_PP: ${{ steps.vulkan.outputs.pp }}
+          GPU_TG: ${{ steps.vulkan.outputs.tg }}
+          GPU_DRIVER: ${{ steps.vulkan.outputs.driver }}
+          GPU_UB: ${{ steps.vulkan.outputs.pp_ub }}
+        run: |
+          {
+            echo "### SmolLM2-135M-Instruct-F16 · ${{ matrix.variant }}"
+            echo
+            if [[ ${{ steps.perf.outcome }} == failure ]]; then
+              echo "**Performance gate failed.** See the performance gate log."
+              echo
+            fi
+            if [[ -n $DECODE ]]; then
+              gpu=()
+              if [[ $GPU_STATUS == success ]]; then gpu=("$GPU_PP" "$GPU_TG"); fi
+              python3 scripts/ci_quality.py throughput .ci/llama-rates.log "$BENCH_ROUNDS" "$DECODE" "${gpu[@]}"
+              echo
+              if [[ $GPU_STATUS != success ]]; then echo "Vulkan unavailable ($GPU_STATUS)."; fi
+              if [[ -f .ci/llama-cpu-limited ]]; then echo "**CPU thermally limited.** Speedups are indicative."; fi
+            else
+              echo "Paired benchmark unavailable (${{ steps.paired.outcome }})."
+            fi
+            echo
+            if [[ -s $REPORT_DIR/quality ]]; then cat "$REPORT_DIR/quality"; fi
+            if [[ ${{ steps.paired.outcome }} == failure ]]; then echo "- **Adapter integration failed.** See the paired benchmark log."; fi
+            if [[ ${{ steps.ppl.outcome }} == failure ]]; then echo "- **Perplexity check failed.** See the WikiText-2 log."; fi
+            echo
+            echo "<details><summary>Drivers, adapter checks and FP16 rounding</summary>"
+            echo
+            if [[ $GPU_STATUS == success ]]; then
+              echo "Mali-G610 MC4 ($GPU_DRIVER) · 31/31 layers offloaded · one warmed sample vs median CPU-only · requested microbatch $GPU_UB (pp512), 512 (tg128)."
+              echo
+            fi
+            if [[ -s $REPORT_DIR/details ]]; then cat "$REPORT_DIR/details"; fi
+            echo
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Require performance gate
         # A failed prerequisite already fails the job. Still enforce an unexpected
         # skip and any real benchmark failure, even if a later step also failed.

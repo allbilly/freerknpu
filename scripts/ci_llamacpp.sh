@@ -209,8 +209,10 @@ greedy_parity() {
             die "unexpected NPU in greedy CPU control"
         fi
     done
+    local quality=${GITHUB_STEP_SUMMARY:-/dev/null}
+    if [[ -n ${REPORT_DIR:-} ]]; then quality=$REPORT_DIR/quality; fi
     python3 scripts/ci_quality.py parity .ci/llama-greedy-{CPU,FreeRKNPU}-ids.log \
-        | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || die "greedy token parity failed"
+        | tee -a "$quality" || die "greedy token parity failed"
 }
 
 bench_sample() {
@@ -342,7 +344,12 @@ paired_bench() {
     done
     local table
     table=$(python3 scripts/ci_quality.py throughput "$rates" "$rounds" "$default") || die "invalid paired results"
-    printf '%s\n\n%s\n' "$summary" "$table" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1
+    printf '%s\n\n%s\n' "$summary" "$table"
+    if [[ -n ${REPORT_DIR:-} ]]; then
+        echo "decode=$default" >> "$GITHUB_OUTPUT" || exit 1
+    elif [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+        printf '%s\n\n%s\n' "$summary" "$table" >> "$GITHUB_STEP_SUMMARY" || exit 1
+    fi
     if [[ $driver == rocket ]]; then
         if (( sync_total )); then
             printf '\n| Synchronous batches | Scheduled fallbacks | Wait (µs) |\n|---:|---:|---:|\n| %s | %s | %s |\n' \
@@ -351,7 +358,7 @@ paired_bench() {
             printf '\nRocket decode: scheduled submission (synchronous batches unavailable or disabled).\n'
         fi
     fi | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1
-    if [ -f .ci/llama-cpu-limited ]; then
+    if [[ -z ${REPORT_DIR:-} && -f .ci/llama-cpu-limited ]]; then
         printf '\n**Thermally limited:** CPU rates and speedups are indicative.\n' | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" || exit 1
         rm -f .ci/llama-cpu-limited
     fi
@@ -490,7 +497,8 @@ note "  [ok] FreeRKNPU MUL_MAT ($passes cases)"
 precision_note=$(grep '^Cancellation M=1 N=1 K=2:' "$backend_log") || die "missing scalar precision diagnostic"
 note "$precision_note"
 if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
-    printf '### Adapter `%s` · %s\n\n' "$llama_commit" "$driver" >> "$GITHUB_STEP_SUMMARY" || exit 1
+    printf '\n**Adapter [`%.7s`](https://github.com/allbilly/llama.cpp/commit/%s)** · %s\n\n' \
+        "$llama_commit" "$llama_commit" "$driver" >> "$GITHUB_STEP_SUMMARY" || exit 1
     if [[ $ops_only == 0 ]]; then
         awk '{gsub(/,/, ""); sub(/\.$/, "", $12);
             print "| FP16 rounding · M=1, N=1, K=2 | NPU | FP16 reference | FP32 reference | FP32 NMSE |"

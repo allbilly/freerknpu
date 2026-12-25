@@ -22,10 +22,8 @@ def perplexity(driver, chunks, cpu_log, npu_log):
     npu, npu_err = estimate(npu_log)
     delta = abs(npu - cpu) * 100
     passed = delta <= cpu
-    print(f"### WikiText-2 · {driver} · {chunks} × 512 tokens\n")
-    print("| CPU-only PPL | FreeRKNPU PPL | Absolute difference vs CPU | Limit | Result |")
-    print("|---:|---:|---:|---:|:---|")
-    print(f"| {cpu} ± {cpu_err} | {npu} ± {npu_err} | {delta / cpu:.4f}% | 1% | {'Pass' if passed else 'Fail'} |\n")
+    print(f"- **WikiText-2 perplexity ({chunks} × 512): {'pass' if passed else 'fail'}.** "
+          f"CPU {cpu} ± {cpu_err}, FreeRKNPU {npu} ± {npu_err}. Difference {delta / cpu:.4f}% (limit 1%).")
     return passed
 
 
@@ -39,18 +37,16 @@ def token_ids(path):
 def parity(cpu_log, npu_log):
     cpu, npu = token_ids(cpu_log), token_ids(npu_log)
     diff = [i for i in range(len(cpu)) if cpu[i] != npu[i]]
-    detail = "None"
+    detail = ""
     if diff:
         i = diff[0]
-        detail = f"Token {i + 1}: CPU {cpu[i]}, NPU {npu[i]}"
-    print("\n### Greedy decoding · forced NPU vs CPU-only\n")
-    print("| Matching token IDs | First difference | Result |")
-    print("|---:|:---|:---|")
-    print(f"| {len(cpu) - len(diff)}/{len(cpu)} | {detail} | {'Fail' if diff else 'Pass'} |\n")
+        detail = f" First difference at token {i + 1}: CPU {cpu[i]}, NPU {npu[i]}."
+    print(f"- **Greedy decoding: {'fail' if diff else 'pass'}.** "
+          f"{len(cpu) - len(diff)}/{len(cpu)} token IDs matched between CPU and forced NPU.{detail}")
     return not diff
 
 
-def throughput(path, rounds, default):
+def throughput(path, rounds, default, gpu_pp=None, gpu_tg=None):
     rows = [list(map(Decimal, line.split())) for line in Path(path).read_text().splitlines()]
     if len(rows) != int(rounds) or any(len(row) != 5 or any(not v.is_finite() or v <= 0 for v in row) for row in rows):
         raise ValueError("invalid or incomplete benchmark round")
@@ -58,17 +54,34 @@ def throughput(path, rounds, default):
 
     def rate(values):
         if len(values) == 1:
-            return f"{values[0]:.2f}"
-        return f"{median(values):.2f} ({min(values):.2f}–{max(values):.2f})"
+            return f"{values[0]:,.2f}"
+        return f"{median(values):,.2f} ({min(values):,.2f}–{max(values):,.2f})"
 
     label = "median (min–max), three paired rounds" if len(rows) == 3 else "one paired round"
-    print(f"Tokens/s after warmup · {label} · flash attention on · default decode **{default}**\n")
-    print("| Test | FreeRKNPU placement | FreeRKNPU | CPU-only | Speedup vs CPU-only |")
-    print("|:---|:---|---:|---:|---:|")
-    for name, mode, values, control in (("pp512", "NPU", pp, pp_cpu), ("tg128", "CPU", tg_host, tg_cpu),
-                                        ("tg128", "NPU", tg_npu, tg_cpu)):
-        speedup = median(v / c for v, c in zip(values, control))
-        print(f"| {name} | {mode} | {rate(values)} | {rate(control)} | {speedup:.2f}× |")
+    print(f"FreeRKNPU default decode **{default}** · flash attention on · {label} after warmup\n")
+    print("| Test | Configuration | Tokens/s | vs. CPU-only |")
+    print("|:---|:---|---:|---:|")
+    prefill = decode = None
+    if gpu_pp is not None or gpu_tg is not None:
+        if gpu_pp is None or gpu_tg is None:
+            raise ValueError("incomplete Vulkan results")
+        prefill, decode = Decimal(gpu_pp), Decimal(gpu_tg)
+        if any(not v.is_finite() or v <= 0 for v in (prefill, decode)):
+            raise ValueError("invalid Vulkan rate")
+
+    def group(test, control, configurations, gpu):
+        results = [("CPU-only (baseline)", control, Decimal(1))]
+        for name, values in configurations:
+            speedup = median(v / c for v, c in zip(values, control))
+            results.append((name, values, speedup))
+        if gpu is not None:
+            results.append(("Vulkan (GPU)", (gpu,), gpu / median(control)))
+        results.sort(key=lambda row: median(row[1]), reverse=True)
+        for i, (name, values, speedup) in enumerate(results):
+            print(f"| {test if i == 0 else ''} | {name} | {rate(values)} | {speedup:.2f}× |")
+
+    group("pp512", pp_cpu, [("FreeRKNPU (NPU)", pp)], prefill)
+    group("tg128", tg_cpu, [("FreeRKNPU (NPU)", tg_npu), ("FreeRKNPU (CPU)", tg_host)], decode)
     return True
 
 

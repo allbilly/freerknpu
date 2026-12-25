@@ -178,7 +178,10 @@ The vendor step verifies SHA-256 checksums for the downloaded G610 library
 and Vulkan headers before use. Both boards require the expected Mali-G610
 driver, 31/31 layers offloaded and flash attention enabled. The summary
 reports one warmed sample each for pp512 and tg128 (`-ub 512` requested for
-generation), even on three-round runs. GPU speed has no regression threshold.
+generation), even on three-round runs. The same table shows FreeRKNPU and
+Vulkan against the CPU-only control for each workload. Vulkan speedup uses
+the median CPU-only rate. If Vulkan fails or is skipped, the table still
+shows the paired results. GPU speed has no regression threshold.
 The `.ci/llama-vulkan-*.log` artifacts include the device list, clock checks
 and raw output. The Arm driver writes release banners into the JSON stream;
 the parser ignores only lines matching the expected banner.

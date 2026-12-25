@@ -127,14 +127,7 @@ done
 pp=$(sample 512 0 "$pp_ub")
 tg=$(sample 0 128 512)
 scripts/clock_check.sh 2>&1 | tee -a "$log-clocks.log"
-tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" <<EOF
-
-### SmolLM2-135M-Instruct-F16 · Mali-G610 MC4 ($driver)
-
-| Backend | pp512 (tokens/s) | tg128 (tokens/s) |
-|:---|---:|---:|
-| Vulkan | $pp | $tg |
-
-FA on, 31/31 layers offloaded, one warmed sample each. Requested microbatch:
-pp512 \`-ub $pp_ub\`, tg128 \`-ub 512\`. Rates are indicative.
-EOF
+echo "Mali-G610 MC4 ($driver): pp512 $pp, tg128 $tg tokens/s"
+if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+    printf 'pp=%s\ntg=%s\ndriver=%s\npp_ub=%s\n' "$pp" "$tg" "$driver" "$pp_ub" >> "$GITHUB_OUTPUT"
+fi
