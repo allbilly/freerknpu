@@ -152,14 +152,25 @@ that policy for the matching run. The `rocket-patched` job label alone
 does not establish synchronous decode support. The NPU sample reports
 completed synchronous batches and scheduled fallbacks when supported.
 
-Every hardware workflow also runs `scripts/ci_vulkan.sh` on the Rocket board
-after CPU/NPU measurements. It uses the paired build's llama-bench and builds
-the Vulkan plugin from the same adapter SHA. The runner needs Vulkan headers,
-the Vulkan loader, Panthor render-node access and the pinned Ubuntu arm64
-packages available via APT. The script extracts those packages temporarily.
-It requires Mali-G610 PanVK and full model offload. The summary reports one
-warmed sample each for pp512 (`-ub 8` to avoid allocation failures) and tg128
-(`-ub 512`), even on three-round runs. GPU speed has no regression threshold.
+After CPU/NPU measurements, both boards run `scripts/ci_vulkan.sh` with the
+matrix driver. It uses the paired build's llama-bench and builds the Vulkan
+plugin from the same adapter SHA. Each run extracts its dependencies into
+a temporary directory under `.ci` and selects the Vulkan driver for that
+step only. It does not install packages or replace system drivers.
+
+| Runner | Requirements | Vulkan driver | pp512 |
+| --- | --- | --- | --- |
+| `rocket` | Panthor render node, Vulkan headers and loader, pinned Ubuntu arm64 Mesa and shaderc packages via APT | PanVK 26.2.4 | `-ub 8` to avoid allocation failures |
+| `rknpu` | `/dev/mali0` access, Jammy arm64 `libvulkan1=1.3.204.1-2` via APT, GitHub downloads | Arm g29p1-11eac1 revision 21 | `-ub 512` |
+
+The vendor step verifies SHA-256 checksums for the downloaded G610 library
+and Vulkan headers before use. Both boards require the expected Mali-G610
+driver, 31/31 layers offloaded and flash attention enabled. The summary
+reports one warmed sample each for pp512 and tg128 (`-ub 512` requested for
+generation), even on three-round runs. GPU speed has no regression threshold.
+The `.ci/llama-vulkan-*.log` artifacts include the device list, clock checks
+and raw output. The Arm driver writes release banners into the JSON stream;
+the parser ignores only lines matching the expected banner.
 
 Every hardware run, including feature-branch pushes, compares CPU and
 FreeRKNPU perplexity on the first 100 512-token chunks of the checksum-verified
