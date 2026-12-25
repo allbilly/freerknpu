@@ -151,6 +151,16 @@ the CPU-only baseline. CI probes the adapter's single-row default and uses
 that policy for the matching run. The `rocket-patched` job label alone
 does not establish synchronous decode support. The NPU sample reports
 completed synchronous batches and scheduled fallbacks when supported.
+
+Every hardware workflow also runs `scripts/ci_vulkan.sh` on the Rocket board
+after CPU/NPU measurements. It uses the paired build's llama-bench and builds
+the Vulkan plugin from the same adapter SHA. The runner needs Vulkan headers,
+the Vulkan loader, Panthor render-node access and the pinned Ubuntu arm64
+packages available via APT. The script extracts those packages temporarily.
+It requires Mali-G610 PanVK and full model offload. The summary reports one
+warmed sample each for pp512 (`-ub 8` to avoid allocation failures) and tg128
+(`-ub 512`), even on three-round runs. GPU speed has no regression threshold.
+
 Every hardware run, including feature-branch pushes, compares CPU and
 FreeRKNPU perplexity on the first 100 512-token chunks of the checksum-verified
 WikiText-2 raw test split. Use these results in the PR description.
