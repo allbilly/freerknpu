@@ -11,7 +11,11 @@ log=$PWD/.ci/llama-vulkan
 [[ $(git -C "$src" rev-parse HEAD) == "${LLAMA_COMMIT:?}" ]]
 [[ $(cat .ci/llama-revision.log) == "$LLAMA_COMMIT" ]]
 work=$(mktemp -d "$PWD/.ci/vulkan.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
+storage() {
+    { df -h "$work"; df -i "$work"; } | tee -a "$log-storage.log"
+}
+trap 'storage || true; rm -rf "$work"' EXIT
+storage
 unset VK_DRIVER_FILES VK_ICD_FILENAMES VK_ADD_DRIVER_FILES
 vulkan_args=()
 case ${1:-} in
@@ -52,10 +56,33 @@ SUMS
         printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s/libmali.so","api_version":"1.4.305"}}\n' "$work" > mali.json
     fi
     for pkg in *.deb; do dpkg-deb -x "$pkg" .; done
+
+    # Use the adapter's pinned sources with GNU tar instead of CMake's archive extractor.
+    manifest=$src/ggml/src/ggml-vulkan/cmake/shaderc/sources.json
+    if [[ -f $manifest ]]; then
+        python3 - "$manifest" <<'PY'
+import json, pathlib, subprocess, sys
+
+with open(sys.argv[1]) as f:
+    sources = json.load(f)
+root = pathlib.Path("shaderc")
+for name in ("shaderc", "glslang", "spirv-tools", "spirv-headers"):
+    entry = sources[name]
+    dest = root if name == "shaderc" else root / "third_party" / name
+    dest.mkdir(parents=True, exist_ok=True)
+    archive = name + ".tar.gz"
+    subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", archive, entry["url"]], check=True)
+    subprocess.run(["sha256sum", "-c", "-"], input=f"{entry['sha256']}  {archive}\n", text=True, check=True)
+    subprocess.run(["tar", "-xzf", archive, "--strip-components=1", "-C", dest], check=True)
+    pathlib.Path(archive).unlink()
+PY
+    fi
 ) 2>&1 | tee "$log-packages.log"
+if [[ -d $work/shaderc ]]; then
+    vulkan_args+=("-DGGML_VULKAN_SHADERC_SOURCE_DIR=$work/shaderc")
+fi
 export PATH="$work/usr/bin:$PATH"
 export LD_LIBRARY_PATH="$work/usr/lib/aarch64-linux-gnu:$dl/bin"
-export VK_DRIVER_FILES="$work/usr/share/vulkan/icd.d/panfrost_icd.json"
 export XDG_CACHE_HOME="$work/cache"
 cmake -S "$src" -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DGGML_BACKEND_DL=ON \
     -DBUILD_SHARED_LIBS=ON -DGGML_VULKAN=ON -DGGML_FREERKNPU=OFF \

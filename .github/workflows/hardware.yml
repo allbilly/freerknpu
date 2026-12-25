@@ -152,6 +152,13 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$TEST_SHA"
           [[ $LLAMA_COMMIT =~ ^[0-9a-f]{40}$ ]]
+          source scripts/ci_toolchain.sh
+          echo "PATH=$PATH" >> "$GITHUB_ENV"
+          cmake --version
+          cmake --help-variable CMAKE_PROJECT_TOP_LEVEL_INCLUDES >/dev/null || {
+            echo "::error::The frozen adapter dependency provider requires CMake 3.24+"
+            exit 1
+          }
           echo "Testing $TEST_SHA with llama.cpp $LLAMA_COMMIT"
           if [[ $REQUIRE_ROCKET_SYNC == 1 ]]; then
             bash scripts/ci_rocket_preflight.sh "$SAVE_TARGET"

@@ -21,4 +21,8 @@ GIT_WORK_TREE=$snapshot
 export GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
 
 bash "$snapshot/scripts/ci_format.sh"
+source "$snapshot/scripts/ci_toolchain.sh"
 bash "$snapshot/scripts/ci_build.sh"
+cmake -S "$snapshot/tests/legacy-adapter" -B "$snapshot/.ci/legacy-adapter" \
+    -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="$snapshot/cmake/test-legacy-adapter.cmake" \
+    -DTEST_PREFIX="$snapshot/.ci/build/install"

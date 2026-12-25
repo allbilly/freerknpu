@@ -17,6 +17,8 @@ From the repository root, run:
 The build tests the runtime and checks that C and C++ programs can use the
 installed library. Tests for unavailable drivers are skipped. To run both
 scripts before each commit, use `git config core.hooksPath .githooks`.
+The hook also requires CMake 3.24+ to check offline that the frozen adapter's
+0.3.0 request selects the staged 0.4 package through the test provider.
 
 ## Test on a board
 
@@ -94,6 +96,12 @@ CMake accepts patch releases in the same minor series starting at the requested
 version. The frozen adapter requests 0.3.0. CI uses a CMake 3.24+ dependency
 provider to test that unchanged source against 0.4.0. The provider is never
 installed. Use separate install prefixes for the two minor versions.
+Put CMake 3.24+ on PATH for adapter checks. The hardware workflow checks
+the runner's CMake before the build. Ubuntu 22.04 ships CMake 3.22, which
+ignores the provider and can select an unrelated 0.3.x installation.
+If Linuxbrew supplies CMake, run `source scripts/ci_toolchain.sh` before
+local builds. The hook and hardware workflow do this automatically so Ubuntu
+GCC uses the system linker and OpenMP runtime.
 Change `BASELINE` in `.github/workflows/build.yml` when deliberately adopting a
 new regression baseline. Keep README measurements tied to the tested revision.
 
@@ -163,6 +171,9 @@ step only. It does not install packages or replace system drivers.
 | `rocket` | Panthor render node, Vulkan headers and loader, pinned Ubuntu arm64 Mesa and shaderc packages via APT | PanVK 26.2.4 | `-ub 8` to avoid allocation failures |
 | `rknpu` | `/dev/mali0` access, Jammy arm64 `libvulkan1=1.3.204.1-2` via APT, GitHub downloads | Arm g29p1-11eac1 revision 21 | `-ub 512` |
 
+For adapters with a Shaderc source manifest, both boards verify its archive
+checksums and extract the sources with GNU tar. The Vulkan step records free
+space and inode counts before setup and before cleanup.
 The vendor step verifies SHA-256 checksums for the downloaded G610 library
 and Vulkan headers before use. Both boards require the expected Mali-G610
 driver, 31/31 layers offloaded and flash attention enabled. The summary

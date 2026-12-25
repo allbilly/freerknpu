@@ -98,6 +98,8 @@ note "llama.cpp revision: $llama_commit"
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}
 
 if [ "$cpu_only" = 0 ]; then
+    cmake --help-variable CMAKE_PROJECT_TOP_LEVEL_INCLUDES >/dev/null 2>&1 \
+        || die "CMake 3.24+ is required for the frozen adapter dependency provider"
     step "FreeRKNPU build"
     if [ "$skip_build" = 1 ]; then
         [ -e "$prefix/lib/libfreerknpu.so" ] || [ -e "$prefix/lib/libfreerknpu.a" ] \
