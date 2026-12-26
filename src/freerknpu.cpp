@@ -699,19 +699,13 @@ struct submit_context {
         int bad = 0;
         if (count == 1 && k == kp && m > 1 && m * kp >= parallel_input_elements) {
             FAST_OMP(omp parallel for num_threads(transfer_threads) reduction(|:bad))
-            for (uint32_t p = 0; p < kp; p += 32) {
-                u16x8 maxima[4] = {};
-                for (uint32_t r = 0; r < m; r += tile) {
-                    const uint32_t rows = min_u32(tile, m - r);
-                    auto *dst = in + r * kp + p * rows;
-                    for (uint32_t i = 0; i < rows; ++i) {
-                        const auto *row = src + size_t(r + i) * stride + p;
-                        for (uint32_t j = 0; j < 4; ++j)
-                            copy_fp16x8(dst + 8 * (j * rows + i), row + 8 * j, maxima[j]);
-                    }
-                }
-                for (auto bits : maxima)
-                    bad |= has_nonfinite_fp16(bits);
+            for (uint32_t p = 0; p < kp / 8; ++p) {
+                u16x8 max_abs_bits = {};
+                for (uint32_t r = 0; r < m; r += tile)
+                    for (uint32_t i = 0, rows = min_u32(tile, m - r); i < rows; ++i)
+                        copy_fp16x8(in + r * kp + 8 * (p * rows + i), src + size_t(r + i) * stride + p * 8,
+                                    max_abs_bits);
+                bad |= has_nonfinite_fp16(max_abs_bits);
             }
             return bad ? nonfinite_input : 0;
         }
