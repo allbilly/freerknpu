@@ -12,7 +12,7 @@
 #   --cpu-only             build with GGML_FREERKNPU=OFF and run the CPU llama-bench
 #   --paired               run integration and compare CPU and FreeRKNPU plugins
 #
-# Set LLAMA_COMMIT to a full SHA to override the freerknpu-pr1 branch tip.
+# Set LLAMA_COMMIT to a full SHA to override the freerknpu branch tip.
 # The backend supports F16 weights only;
 # Q8_0 models do not offload to the NPU.
 #
@@ -25,7 +25,7 @@ source scripts/board_lock.sh
 source scripts/ci_profile.sh || exit 1
 
 llama_repo=https://github.com/allbilly/llama.cpp
-llama_branch=freerknpu-pr1
+llama_branch=freerknpu
 expected_mul_mat=86
 llama_build=$PWD/.ci/llama-build
 llama_build_cpu=$PWD/.ci/llama-build-cpu
@@ -95,6 +95,11 @@ fi
 [[ $llama_commit =~ ^[0-9a-f]{40}$ ]] || die "expected a full llama.cpp commit SHA"
 printf '%s\n' "$llama_commit" > "$log_base-revision.log" || exit 1
 note "llama.cpp revision: $llama_commit"
+provider=
+case "$llama_commit" in
+    3688d7f62ea1a9aaa145dc78fa22491c15787018|a55757ee7068815f187bf5fb66b0aaed17d273d5)
+        provider=$PWD/cmake/test-legacy-adapter.cmake ;;
+esac
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}
 
 if [ "$cpu_only" = 0 ]; then
@@ -463,7 +468,7 @@ if [ -f "$llama_build/CMakeCache.txt" ] && \
 fi
 cmake -S "$llama_dir" -B "$llama_build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_BACKEND_DL=OFF \
     -DGGML_FREERKNPU=ON -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF \
-    -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="$PWD/cmake/test-legacy-adapter.cmake" \
+    -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="$provider" \
     -Dfreerknpu_DIR:PATH="$prefix/lib/cmake/freerknpu" > "$log_base-configure.log" 2>&1 \
     || { tail -20 "$log_base-configure.log"; exit 1; }
 targets=(test-backend-ops)
@@ -539,7 +544,7 @@ test_plugins() {
     step "dynamic backend loading (GGML_NATIVE=$native)"
     cmake -S "$llama_dir" -B "$build" -DCMAKE_BUILD_TYPE=Release \
         -DGGML_NATIVE="$native" -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DGGML_FREERKNPU=ON \
-        -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="$PWD/cmake/test-legacy-adapter.cmake" \
+        -DLLAMA_BUILD_TESTS=ON -DGGML_BUILD_TESTS=OFF -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="$provider" \
         -Dfreerknpu_DIR:PATH="$prefix/lib/cmake/freerknpu" \
         > "$log-configure.log" 2>&1 || { tail -20 "$log-configure.log"; exit 1; }
     cmake --build "$build" --target ggml-freerknpu ggml-cpu test-backend-ops "$@" -j "$jobs" \

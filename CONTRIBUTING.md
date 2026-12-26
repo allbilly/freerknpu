@@ -75,7 +75,7 @@ The lock is released when the subshell and its children exit.
 
 ## Test llama.cpp integration
 
-Run `./scripts/ci_llamacpp.sh --build-only` to check the latest `freerknpu-pr1` branch of `allbilly/llama.cpp`
+Run `./scripts/ci_llamacpp.sh --build-only` to check the latest `freerknpu` branch of `allbilly/llama.cpp`
 without hardware. On a board, use an F16 model to test native and dynamic
 backend loading, matrix multiplication and inference:
 
@@ -93,8 +93,9 @@ For a CPU-only comparison, replace `--driver rknpu` with `--cpu-only`.
 If the adapter needs a change, test and publish it in
 [allbilly/llama.cpp](https://github.com/allbilly/llama.cpp) first.
 CMake accepts patch releases in the same minor series starting at the requested
-version. The frozen adapter requests 0.3.0. CI uses a CMake 3.24+ dependency
-provider to test that unchanged source against 0.4.0. The provider is never
+version. The development adapter requests 0.4.0 directly. Only the pinned
+baseline and frozen PR revisions use the CMake 3.24+ dependency provider
+to test their 0.3.0 request against 0.4.0. The provider is never
 installed. Use separate install prefixes for the two minor versions.
 Put CMake 3.24+ on PATH for adapter checks. The hardware workflow checks
 the runner's CMake before the build. Ubuntu 22.04 ships CMake 3.22, which
@@ -135,8 +136,9 @@ The FP32 comparison exceeds the upstream NMSE threshold (0.0625 vs 0.0005)
 and is informational. A mismatch against the FP16 reference fails the job.
 All other cases use `test-backend-ops` with its original tolerances.
 
-Hosted CI builds the current runtime against the baseline and the resolved
-`freerknpu-pr1` tip, once per distinct SHA. Both boards receive those SHAs.
+Hosted CI builds the current runtime against the baseline, frozen PR
+`a55757e`, and the resolved `freerknpu` tip. Both boards receive the
+baseline and development SHAs.
 Review every commit link in the candidate summary and any changes to the
 pushed branch's workflows and scripts before approving. Both boards run full
 integration on the resolved tip and `--ops-only` on a distinct baseline. That smoke

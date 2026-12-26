@@ -83,15 +83,17 @@ jobs:
         id: resolve
         env:
           BASELINE: 3688d7f62ea1a9aaa145dc78fa22491c15787018
+          FROZEN: a55757ee7068815f187bf5fb66b0aaed17d273d5
         run: |
-          ref=$(git ls-remote --exit-code https://github.com/allbilly/llama.cpp refs/heads/freerknpu-pr1)
+          ref=$(git ls-remote --exit-code https://github.com/allbilly/llama.cpp refs/heads/freerknpu)
           rolling=${ref%%$'\t'*}
-          [[ $BASELINE =~ ^[0-9a-f]{40}$ && $rolling =~ ^[0-9a-f]{40}$ ]]
+          [[ $BASELINE =~ ^[0-9a-f]{40}$ && $FROZEN =~ ^[0-9a-f]{40}$ && $rolling =~ ^[0-9a-f]{40}$ ]]
+          [[ $rolling != "$BASELINE" && $rolling != "$FROZEN" ]]
           echo "baseline=$BASELINE" >> "$GITHUB_OUTPUT"
           echo "rolling=$rolling" >> "$GITHUB_OUTPUT"
-          revisions=$(printf '%s\n' "$BASELINE" "$rolling" | sort -u | jq -Rc . | jq -sc .)
+          revisions=$(printf '%s\n' "$BASELINE" "$FROZEN" "$rolling" | sort -u | jq -Rc . | jq -sc .)
           echo "revisions=$revisions" >> "$GITHUB_OUTPUT"
-          echo "Adapter baseline: $BASELINE; freerknpu-pr1: $rolling" >> "$GITHUB_STEP_SUMMARY"
+          echo "Adapter baseline: $BASELINE; frozen PR: $FROZEN; freerknpu: $rolling" >> "$GITHUB_STEP_SUMMARY"
 
   llama:
     needs: adapters

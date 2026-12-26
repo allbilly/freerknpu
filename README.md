@@ -86,15 +86,18 @@ preparation outside the timed call, and each row is the fastest of three runs.
 
 ### llama.cpp
 
-The frozen llama.cpp adapter requires FreeRKNPU 0.3.x. Use a separate install prefix for 0.4. To test the unchanged adapter with 0.4 from this checkout, use the explicit CMake 3.24+ test provider below. The backend is off by
+| llama.cpp branch | FreeRKNPU package |
+|---|---|
+| `freerknpu-pr1` (frozen PR) | 0.3.x |
+| `freerknpu` (development) | 0.4.x |
+
+The following commands use the 0.4 development build above. The backend is off by
 default. Download the [SmolLM2 F16 model](https://huggingface.co/unsloth/SmolLM2-135M-Instruct-GGUF/resolve/9e6855bc4be717fca1ef21360a1db4b29d5c559a/SmolLM2-135M-Instruct-F16.gguf)
 to the current directory before benchmarking.
 
 ```sh
-git clone --branch freerknpu-pr1 https://github.com/allbilly/llama.cpp.git ../llama.cpp
-git -C ../llama.cpp checkout --detach a55757ee7068815f187bf5fb66b0aaed17d273d5
+git clone --branch freerknpu https://github.com/allbilly/llama.cpp.git ../llama.cpp
 cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES="$PWD/cmake/test-legacy-adapter.cmake" \
   -DGGML_FREERKNPU=ON -DCMAKE_PREFIX_PATH="$HOME/.local/freerknpu-0.4" -DLLAMA_BUILD_TESTS=ON
 cmake --build ../llama.cpp/build -j4 --target llama-bench llama-perplexity test-backend-ops
 export LD_LIBRARY_PATH="$HOME/.local/freerknpu-0.4/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -104,7 +107,7 @@ FREERKNPU_PROFILE=1 taskset -c 4-7 ../llama.cpp/build/bin/llama-bench \
   -dev FreeRKNPU -ngl 99 -fa 1
 ```
 
-The 0.4 development build and the adapter above passed [hardware CI on vendor `rknpu` and patched `rocket`](https://github.com/allbilly/freerknpu/actions/runs/51905259614).
+FreeRKNPU `54785fa` and frozen adapter `a55757e` passed [hardware CI on vendor `rknpu` and patched `rocket`](https://github.com/allbilly/freerknpu/actions/runs/51905259614) using the test dependency provider.
 FreeRKNPU v0.3.0 and adapter `da13efa539110f8e3fa35ef8bacbb253df92f3df` passed hardware CI on
 [vendor `rknpu` and stock `rocket`](https://github.com/allbilly/freerknpu/actions/runs/51529953903)
 and on [patched `rocket`](https://github.com/allbilly/freerknpu/actions/runs/51667534961).
