@@ -536,6 +536,24 @@ static bool accuracy_i8(freerknpu_device *dev, std::mt19937 &rng) {
             ok = false;
             break;
         }
+        if (freerknpu_ffn_glu_i8(dev, m, a.data(), pwg, pwu, pwd, FREERKNPU_GLU_GEGLU_ERF, ffn_got.data())) {
+            ok = false;
+            break;
+        }
+        for (size_t i = 0; i < g_m.size(); ++i)
+            g_ref[i] = 0.5f * g_m[i] * (1.0f + std::erf(g_m[i] * 0.7071067811865475f)) * u_m[i];
+        if (freerknpu_matmul_prepared_i8(dev, m, g_ref.data(), pwd, ffn_ref.data())) {
+            ok = false;
+            break;
+        }
+        max_diff = 0.0f;
+        for (size_t i = 0; i < ffn_ref.size(); ++i)
+            max_diff = std::max(max_diff, std::fabs(ffn_got[i] - ffn_ref[i]));
+        if (max_diff > 1e-2f) {
+            std::fprintf(stderr, "i8 ffn_geglu_erf M=%u max_diff=%g\n", m, max_diff);
+            ok = false;
+            break;
+        }
     }
     freerknpu_weight_free(dev, pwg);
     freerknpu_weight_free(dev, pwu);

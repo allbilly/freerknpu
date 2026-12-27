@@ -2678,9 +2678,29 @@ static inline float32x4_t geglu_mul_f32x4(float32x4_t g, float32x4_t u) {
     return vmulq_f32(vmulq_f32(vmulq_f32(vdupq_n_f32(0.5f), g), vaddq_f32(one, t)), u);
 }
 
-template <bool IsGeglu> static inline float32x4_t glu_mul_f32x4(float32x4_t g, float32x4_t u) {
-    if constexpr (IsGeglu)
+static inline float32x4_t geglu_erf_mul_f32x4(float32x4_t g, float32x4_t u) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    float32x4_t z = vmulq_f32(vabsq_f32(g), vdupq_n_f32(0.7071067811865475f));
+    float32x4_t d = vfmaq_f32(one, z, vdupq_n_f32(0.3275911f));
+    float32x4_t t = vrecpeq_f32(d);
+    t = vmulq_f32(t, vrecpsq_f32(d, t));
+    t = vmulq_f32(t, vrecpsq_f32(d, t));
+    float32x4_t p = vfmaq_f32(vdupq_n_f32(-1.453152027f), t, vdupq_n_f32(1.061405429f));
+    p = vfmaq_f32(vdupq_n_f32(1.421413741f), t, p);
+    p = vfmaq_f32(vdupq_n_f32(-0.284496736f), t, p);
+    p = vfmaq_f32(vdupq_n_f32(0.254829592f), t, p);
+    float32x4_t erfc_z = vmulq_f32(
+        vmulq_f32(t, p), fast_exp2_f32x4(vmulq_f32(vmulq_f32(z, z), vdupq_n_f32(-1.4426950408889634f))));
+    float32x4_t factor =
+        vbslq_f32(vcltq_f32(g, vdupq_n_f32(0.0f)), erfc_z, vsubq_f32(vdupq_n_f32(2.0f), erfc_z));
+    return vmulq_f32(vmulq_f32(vmulq_f32(vdupq_n_f32(0.5f), g), factor), u);
+}
+
+template <int GluOp> static inline float32x4_t glu_mul_f32x4(float32x4_t g, float32x4_t u) {
+    if constexpr (GluOp == FREERKNPU_GLU_GEGLU)
         return geglu_mul_f32x4(g, u);
+    else if constexpr (GluOp == FREERKNPU_GLU_GEGLU_ERF)
+        return geglu_erf_mul_f32x4(g, u);
     else
         return silu_mul_f32x4(g, u);
 }
@@ -2694,14 +2714,22 @@ static inline float geglu_mul_scalar(float g, float u) {
     return 0.5f * g * (1.0f + std::tanh(0.7978845608028654f * g * (1.0f + 0.044715f * g * g))) * u;
 }
 
-template <bool IsGeglu> static inline float glu_mul_scalar(float g, float u) {
-    if constexpr (IsGeglu)
+static inline float geglu_erf_mul_scalar(float g, float u) {
+    float act = g < -5.5f ? 0.5f * g * std::erfc(-g * 0.7071067811865475f)
+                          : 0.5f * g * (1.0f + std::erf(g * 0.7071067811865475f));
+    return act * u;
+}
+
+template <int GluOp> static inline float glu_mul_scalar(float g, float u) {
+    if constexpr (GluOp == FREERKNPU_GLU_GEGLU)
         return geglu_mul_scalar(g, u);
+    else if constexpr (GluOp == FREERKNPU_GLU_GEGLU_ERF)
+        return geglu_erf_mul_scalar(g, u);
     else
         return silu_mul_scalar(g, u);
 }
 
-template <bool IsGeglu>
+template <int GluOp>
 static int run_ffn_glu_i8_vendor(freerknpu_device *device, uint32_t mb, const float *a_batch,
                                  const freerknpu_weight *w_gate, const freerknpu_weight *w_up,
                                  const freerknpu_weight *w_down, float *c_batch) {
@@ -2854,16 +2882,16 @@ static int run_ffn_glu_i8_vendor(freerknpu_device *device, uint32_t mb, const fl
                             __builtin_prefetch(pu + step * 4, 0, 0);
                             const float32x4_t vwg = wg ? vld1q_f32(wg + col) : vdupq_n_f32(1.0f);
                             const float32x4_t vwu = wu ? vld1q_f32(wu + col) : vdupq_n_f32(1.0f);
-                            float32x4_t s0 = glu_mul_f32x4<IsGeglu>(
+                            float32x4_t s0 = glu_mul_f32x4<GluOp>(
                                 vmulq_f32(vcvtq_f32_s32(vld1q_s32(pg + 0)), vmulq_f32(vsa0, vwg)),
                                 vmulq_f32(vcvtq_f32_s32(vld1q_s32(pu + 0)), vwu));
-                            float32x4_t s1 = glu_mul_f32x4<IsGeglu>(
+                            float32x4_t s1 = glu_mul_f32x4<GluOp>(
                                 vmulq_f32(vcvtq_f32_s32(vld1q_s32(pg + 4)), vmulq_f32(vsa1, vwg)),
                                 vmulq_f32(vcvtq_f32_s32(vld1q_s32(pu + 4)), vwu));
-                            float32x4_t s2 = glu_mul_f32x4<IsGeglu>(
+                            float32x4_t s2 = glu_mul_f32x4<GluOp>(
                                 vmulq_f32(vcvtq_f32_s32(vld1q_s32(pg + 8)), vmulq_f32(vsa2, vwg)),
                                 vmulq_f32(vcvtq_f32_s32(vld1q_s32(pu + 8)), vwu));
-                            float32x4_t s3 = glu_mul_f32x4<IsGeglu>(
+                            float32x4_t s3 = glu_mul_f32x4<GluOp>(
                                 vmulq_f32(vcvtq_f32_s32(vld1q_s32(pg + 12)), vmulq_f32(vsa3, vwg)),
                                 vmulq_f32(vcvtq_f32_s32(vld1q_s32(pu + 12)), vwu));
                             const uint32_t c_off = col - kt.k_off;
@@ -2885,7 +2913,7 @@ static int run_ffn_glu_i8_vendor(freerknpu_device *device, uint32_t mb, const fl
                                 float g = float(c_out[sl_g[pi].c_off + off_el + size_t(l) * 4]) *
                                           (sc_in[r0 + l] * wgc);
                                 float u = float(c_out[sl_u[pi].c_off + off_el + size_t(l) * 4]) * wuc;
-                                float v = glu_mul_scalar<IsGeglu>(g, u);
+                                float v = glu_mul_scalar<GluOp>(g, u);
                                 act4[l][col - kt.k_off] = v;
                                 mv[l] = std::max(mv[l], std::fabs(v));
                             }
@@ -2974,9 +3002,9 @@ static int run_ffn_glu_i8_vendor(freerknpu_device *device, uint32_t mb, const fl
                     const float32x4_t vwg1 = wg ? vld1q_f32(wg + col + 4) : vdupq_n_f32(1.0f);
                     const float32x4_t vwu1 = wu ? vld1q_f32(wu + col + 4) : vdupq_n_f32(1.0f);
                     float32x4_t r0 =
-                        glu_mul_f32x4<IsGeglu>(vmulq_f32(vcvtq_f32_s32(vld1q_s32(pg)), vmulq_f32(vsa, vwg0)),
-                                               vmulq_f32(vcvtq_f32_s32(vld1q_s32(pu)), vwu0));
-                    float32x4_t r1 = glu_mul_f32x4<IsGeglu>(
+                        glu_mul_f32x4<GluOp>(vmulq_f32(vcvtq_f32_s32(vld1q_s32(pg)), vmulq_f32(vsa, vwg0)),
+                                             vmulq_f32(vcvtq_f32_s32(vld1q_s32(pu)), vwu0));
+                    float32x4_t r1 = glu_mul_f32x4<GluOp>(
                         vmulq_f32(vcvtq_f32_s32(vld1q_s32(pg + 4)), vmulq_f32(vsa, vwg1)),
                         vmulq_f32(vcvtq_f32_s32(vld1q_s32(pu + 4)), vwu1));
                     vst1q_f32(act + (col - kt.k_off), r0);
@@ -2988,7 +3016,7 @@ static int run_ffn_glu_i8_vendor(freerknpu_device *device, uint32_t mb, const fl
                 for (; col < hi; ++col, ++pg, ++pu) {
                     float g = float(*pg) * (sa_in * (wg ? wg[col] : 1.0f));
                     float u = float(*pu) * (wu ? wu[col] : 1.0f);
-                    float v = glu_mul_scalar<IsGeglu>(g, u);
+                    float v = glu_mul_scalar<GluOp>(g, u);
                     act[col - kt.k_off] = v;
                     amax = std::max(amax, std::fabs(v));
                 }
@@ -3389,12 +3417,12 @@ int freerknpu_ffn_glu_i8(freerknpu_device *device, uint32_t m, const float *a, c
     if (!device || !a || !c || !w_gate || !w_up || !w_down || w_gate->dev != device || w_up->dev != device ||
         w_down->dev != device || !w_gate->int8 || !w_up->int8 || !w_down->int8 || w_gate->k != w_up->k ||
         w_gate->n != w_up->n || w_down->k != w_gate->n ||
-        (glu_op != FREERKNPU_GLU_SWIGLU && glu_op != FREERKNPU_GLU_GEGLU) ||
+        (glu_op != FREERKNPU_GLU_SWIGLU && glu_op != FREERKNPU_GLU_GEGLU &&
+         glu_op != FREERKNPU_GLU_GEGLU_ERF) ||
         !freerknpu_supports_matmul(m, w_gate->n, w_gate->k) ||
         !freerknpu_supports_matmul(m, w_down->n, w_down->k))
         return -EINVAL;
 
-    const bool is_geglu = glu_op == FREERKNPU_GLU_GEGLU;
     const uint32_t k_in = w_gate->k, n_ff = w_gate->n, n_out = w_down->n;
     const uint32_t kp_in = k_in <= int8_max_slice_k ? int8_padded_depth(k_in) : 0;
     const uint32_t tile_m = kp_in <= 2048u ? 128u : 64u;
@@ -3413,7 +3441,9 @@ int freerknpu_ffn_glu_i8(freerknpu_device *device, uint32_t m, const float *a, c
         if (int rc = freerknpu_matmul_prepared_i8_multi(device, mb, a + size_t(row) * k_in, 2, ws, outs))
             return rc;
         for (size_t idx = 0; idx < g.size(); ++idx)
-            g[idx] = is_geglu ? geglu_mul_scalar(g[idx], u[idx]) : silu_mul_scalar(g[idx], u[idx]);
+            g[idx] = glu_op == FREERKNPU_GLU_GEGLU       ? geglu_mul_scalar(g[idx], u[idx])
+                     : glu_op == FREERKNPU_GLU_GEGLU_ERF ? geglu_erf_mul_scalar(g[idx], u[idx])
+                                                         : silu_mul_scalar(g[idx], u[idx]);
         return freerknpu_matmul_prepared_i8(device, mb, g.data(), w_down, c + size_t(row) * n_out);
     };
 
@@ -3455,10 +3485,17 @@ int freerknpu_ffn_glu_i8(freerknpu_device *device, uint32_t m, const float *a, c
                     if ((rc = submit_guard.acquire()) || (rc = lock_fd(device->fd, LOCK_EX)))
                         return rc;
                 }
-                rc = is_geglu ? run_ffn_glu_i8_vendor<true>(device, mb, a + size_t(row) * k_in, w_gate, w_up,
-                                                            w_down, c + size_t(row) * n_out)
-                              : run_ffn_glu_i8_vendor<false>(device, mb, a + size_t(row) * k_in, w_gate, w_up,
-                                                             w_down, c + size_t(row) * n_out);
+                rc = glu_op == FREERKNPU_GLU_GEGLU
+                         ? run_ffn_glu_i8_vendor<FREERKNPU_GLU_GEGLU>(device, mb, a + size_t(row) * k_in,
+                                                                      w_gate, w_up, w_down,
+                                                                      c + size_t(row) * n_out)
+                     : glu_op == FREERKNPU_GLU_GEGLU_ERF
+                         ? run_ffn_glu_i8_vendor<FREERKNPU_GLU_GEGLU_ERF>(device, mb, a + size_t(row) * k_in,
+                                                                          w_gate, w_up, w_down,
+                                                                          c + size_t(row) * n_out)
+                         : run_ffn_glu_i8_vendor<FREERKNPU_GLU_SWIGLU>(device, mb, a + size_t(row) * k_in,
+                                                                       w_gate, w_up, w_down,
+                                                                       c + size_t(row) * n_out);
                 if (device->lock_per_submit) {
                     int unlock_rc = lock_fd(device->fd, LOCK_UN);
                     if (!rc && unlock_rc)
