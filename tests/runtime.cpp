@@ -28,6 +28,8 @@ static unsigned outputs;
 static unsigned prepared_command_finis;
 static unsigned started, waited;
 static int owner[32];
+static int32_t last_create_domain, last_submit_domain;
+static unsigned domain_resets;
 
 extern "C" FILE *__wrap_fopen(const char *path, const char *) {
     CHECK(!strcmp(path, "/proc/device-tree/compatible"));
@@ -160,8 +162,15 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
             ++index;
     CHECK(index < 3 && dev->lane(index).fd == fd);
     switch (request) {
+    case _IOWR('d', 0x40, vendor_action): {
+        auto &act = *static_cast<vendor_action *>(data);
+        CHECK(vendor && act.flags == vendor_act_set_domain && act.value == 0);
+        ++domain_resets;
+        return 0;
+    }
     case _IOWR('d', 0x42, mem_create): {
         auto &bo = *static_cast<mem_create *>(data);
+        last_create_domain = bo.iommu_domain_id;
         bo.handle = ++created;
         bo.obj_addr = bo.dma_addr = created << 20;
         return 0;
@@ -218,6 +227,8 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
     case _IOW('d', 0x41, rocket_submit): {
         ++submit_ioctls;
         ++submitted;
+        if (vendor)
+            last_submit_domain = int32_t(static_cast<vendor_submit *>(data)->iommu_domain_id);
         if (multi) {
             auto &lane = dev->lane(index);
             auto *submit = static_cast<rocket_submit *>(data);
@@ -652,6 +663,24 @@ int main() {
     if (!fast_cache_enabled)
         exercise(Fault::wait);
     exercise(Fault::none);
+    // Multi-IOMMU domain allocation, submission, and reset-on-close.
+    {
+        created = released = submitted = domain_resets = 0;
+        last_create_domain = last_submit_domain = -1;
+        CHECK(!freerknpu_open(&dev, "rknpu"));
+        dev->domain_used[0] = iommu_domain_budget;
+        std::vector<int8_t> w_i8(96 * 512, 1);
+        std::vector<float> a_f32(512, 1.0f), c_f32(96, 0.0f);
+        freerknpu_weight *w_dom1 = nullptr;
+        CHECK(!freerknpu_weight_prepare_i8(dev, 96, 512, w_i8.data(), nullptr, &w_dom1));
+        CHECK(w_dom1->domain == 1 && last_create_domain == 1 && dev->max_domain == 1);
+        CHECK(!freerknpu_matmul_prepared_i8(dev, 1, a_f32.data(), w_dom1, c_f32.data()));
+        CHECK(last_submit_domain == 1 && dev->extra_input[0].handle && dev->extra_output[0].handle);
+        freerknpu_weight_free(dev, w_dom1);
+        freerknpu_close(dev);
+        dev = nullptr;
+        CHECK(domain_resets == 1 && released == created);
+    }
     uint64_t cmd[113] = {};
     cmd[112] = 42;
     CHECK(emit_task(cmd, 64, 32, 2048, 0, 0, 0, 0x1000, false));

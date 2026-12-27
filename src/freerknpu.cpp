@@ -86,10 +86,17 @@ static constexpr uint32_t submit_flags = 5;
 static constexpr uint32_t task_enable_mask = 0xd;
 static constexpr uint32_t task_interrupt_mask = 0x300;
 static constexpr uint32_t task_interrupt_clear = 0x1ffff;
+static constexpr uint32_t max_iommu_domains = 16;
+static constexpr uint64_t iommu_domain_budget = 3ULL << 30;
+static constexpr uint32_t vendor_act_set_domain = 25;
 
 using u16x8 = uint16_t __attribute__((vector_size(16)));
 
 // Vendor DRM ABI (drivers/gpu/drm/rockchip/rknpu).
+struct vendor_action {
+    uint32_t flags, value;
+};
+
 struct mem_create {
     uint32_t handle, flags;
     uint64_t size, obj_addr, dma_addr, sram_size;
@@ -170,8 +177,8 @@ static constexpr uint64_t rocket_chain = 1;
 static constexpr uint64_t rocket_cap_output = 2;
 static constexpr uint64_t rocket_sync_batch = 4;
 
-static_assert(sizeof(mem_create) == 48 && sizeof(mem_map) == 16 && sizeof(mem_destroy) == 16 &&
-              sizeof(mem_sync) == 32);
+static_assert(sizeof(vendor_action) == 8 && sizeof(mem_create) == 48 && sizeof(mem_map) == 16 &&
+              sizeof(mem_destroy) == 16 && sizeof(mem_sync) == 32);
 static_assert(sizeof(vendor_task) == 40 && offsetof(vendor_task, regcmd_addr) == 32);
 static_assert(sizeof(vendor_submit) == 104 && offsetof(vendor_submit, task_obj_addr) == 24 &&
               offsetof(vendor_submit, subcore_task) == 64);
@@ -183,6 +190,7 @@ struct buffer {
     void *ptr = nullptr;
     uint64_t object = 0;
     uint32_t handle = 0, dma = 0, size = 0, active = 0, clean = 0;
+    int32_t domain = 0;
     bool device_owned = false;
 };
 
@@ -464,6 +472,7 @@ struct freerknpu_weight {
     freerknpu_weight *next;
     std::unique_ptr<command_cache[]> commands;
     uint32_t decode_lanes = 0;
+    int32_t domain = 0;
     bool int8 = false;
     uint32_t i8_strip_n = 0;
     std::vector<float> scales{};
@@ -496,8 +505,32 @@ struct submit_context {
     unsigned long long submissions = 0;
     buffer input_buf{}, weight_buf{}, output_buf{}, task_buf{};
     buffer spare_input{}, spare_output{};
+    buffer extra_input[max_iommu_domains - 1]{};
+    buffer extra_output[max_iommu_domains - 1]{};
+    uint64_t domain_used[max_iommu_domains]{};
+    int32_t max_domain = 0;
     command_cache commands{};
     vendor_submit cached_submit{};
+
+    buffer &input_for(int32_t domain) {
+        return domain > 0 ? extra_input[domain - 1] : input_buf;
+    }
+
+    buffer &output_for(int32_t domain) {
+        return domain > 0 ? extra_output[domain - 1] : output_buf;
+    }
+
+    bool is_output_buf(const buffer &buf) const {
+        return &buf == &output_buf || (&buf >= extra_output && &buf < extra_output + (max_iommu_domains - 1));
+    }
+
+    int32_t pick_domain(uint64_t need) const {
+        for (uint32_t d = 0; d < max_iommu_domains; ++d) {
+            if (domain_used[d] + need <= iommu_domain_budget)
+                return int32_t(d);
+        }
+        return -1;
+    }
 
     void shutdown() {
         if (fd < 0)
@@ -505,6 +538,16 @@ struct submit_context {
         for (buffer *buf :
              {&task_buf, &commands.buf, &output_buf, &weight_buf, &input_buf, &spare_input, &spare_output})
             release(*buf);
+        for (uint32_t i = 0; i < max_iommu_domains - 1; ++i) {
+            release(extra_output[i]);
+            release(extra_input[i]);
+        }
+        if (!use_rocket && max_domain > 0) {
+            vendor_action act = {vendor_act_set_domain, 0};
+            drm_ioctl(fd, _IOWR('d', 0x40, vendor_action), &act);
+        }
+        memset(domain_used, 0, sizeof(domain_used));
+        max_domain = 0;
         if (!borrowed_fd)
             close(fd);
         fd = -1;
@@ -522,6 +565,9 @@ struct submit_context {
         memset(commands.key, 0, sizeof(commands.key));
         if (!buf.handle)
             return 0;
+        if (!use_rocket && buf.domain >= 0 && uint32_t(buf.domain) < max_iommu_domains &&
+            domain_used[buf.domain] >= buf.size)
+            domain_used[buf.domain] -= buf.size;
         if (buf.ptr) {
             munmap(buf.ptr, buf.size);
         }
@@ -543,7 +589,9 @@ struct submit_context {
         return rc;
     }
 
-    int reserve(buffer &buf, uint32_t bytes, bool kernel_map = false) {
+    int reserve(buffer &buf, uint32_t bytes, bool kernel_map = false, int32_t domain = 0) {
+        if (domain < 0 || uint32_t(domain) >= max_iommu_domains)
+            return -EINVAL;
         // Rocket PREP/FINI sync the entire allocation, even for smaller projections.
         if (use_rocket && (&buf == &input_buf || &buf == &output_buf)) {
             auto &spare = &buf == &input_buf ? spare_input : spare_output;
@@ -552,7 +600,7 @@ struct submit_context {
                 std::swap(buf, spare);
         }
         buf.active = bytes;
-        if (bytes <= buf.size)
+        if (bytes <= buf.size && buf.domain == domain)
             return 0;
         if (int rc = release(buf))
             return rc;
@@ -578,6 +626,7 @@ struct submit_context {
             create.flags = mem_non_contiguous | mem_cacheable | mem_iommu_limit_alignment |
                            ((kernel_map || &buf == &task_buf) ? mem_kernel_mapping : 0);
             create.size = size;
+            create.iommu_domain_id = domain;
             if (int rc = drm_ioctl(fd, _IOWR('d', 0x42, mem_create), &create))
                 return rc;
             buf.handle = create.handle;
@@ -607,7 +656,13 @@ struct submit_context {
         buf.size = size;
         buf.active = bytes;
         buf.clean = 0;
+        buf.domain = domain;
         buf.device_owned = use_rocket;
+        if (!use_rocket) {
+            domain_used[domain] += size;
+            if (domain > max_domain)
+                max_domain = domain;
+        }
         // Output-only BOs stay device-owned until the first completion.
         return use_rocket && !output ? sync(buf, false) : 0;
     }
@@ -640,7 +695,7 @@ struct submit_context {
             return rc;
         }
         if (fast_cache_enabled) {
-            if (&buf == &output_buf && to_device) {
+            if (is_output_buf(buf) && to_device) {
                 if (buf.active <= buf.clean)
                     return 0;
                 buf.clean = buf.active;
@@ -667,15 +722,16 @@ struct submit_context {
         return drm_ioctl(fd, _IOWR('d', 0x45, mem_sync), &sync_args);
     }
 
-    int prepare_write(buffer &buf, uint32_t bytes) {
-        if (int rc = reserve(buf, bytes))
+    int prepare_write(buffer &buf, uint32_t bytes, int32_t domain = 0) {
+        if (int rc = reserve(buf, bytes, false, domain))
             return rc;
         return buf.device_owned ? sync(buf, false) : 0;
     }
 
-    int pack_weights(buffer &buf, uint32_t n, uint32_t k, uint32_t stride, const uint16_t *src) {
+    int pack_weights(buffer &buf, uint32_t n, uint32_t k, uint32_t stride, const uint16_t *src,
+                     int32_t domain = 0) {
         uint32_t np = align_up(n), kp = align_up(k);
-        if (int rc = prepare_write(buf, np * kp * 2))
+        if (int rc = prepare_write(buf, np * kp * 2, domain))
             return rc;
         auto *dst = static_cast<uint16_t *>(buf.ptr);
         int bad = 0;
@@ -761,28 +817,29 @@ struct submit_context {
     }
 
     int submit_strip(uint32_t m, uint32_t n, uint32_t kp, uint32_t tile, uint32_t tiles, const buffer &input,
-                     const buffer &weight, rocket_job &job, command_cache &cache) {
+                     const buffer &weight, rocket_job &job, command_cache &cache, int32_t domain = 0) {
         auto &command_buf = cache.buf;
         auto &cached_key = cache.key;
         auto &cached_tasks = cache.tasks;
+        auto &out_buf = output_for(domain);
         uint32_t np = align_up(n);
         uint32_t cores = use_rocket ? 1 : core_count(np);
         uint32_t total = cores * tiles;
         if (use_rocket && tiles > max_rocket_tasks)
             return -EINVAL;
-        if (int rc = reserve(output_buf, m * np * 4))
+        if (int rc = reserve(out_buf, m * np * 4, false, domain))
             return rc;
-        if (int rc = reserve(command_buf, total * command_bytes))
+        if (int rc = reserve(command_buf, total * command_bytes, false, domain))
             return rc;
         if (!use_rocket) {
-            if (int rc = reserve(task_buf, total * sizeof(vendor_task)))
+            if (int rc = reserve(task_buf, total * sizeof(vendor_task), true, domain))
                 return rc;
         }
 
-        if (int rc = sync(output_buf, true))
+        if (int rc = sync(out_buf, true))
             return rc;
 
-        uint32_t current_key[6] = {m, np, kp, input.dma, weight.dma, output_buf.dma};
+        uint32_t current_key[6] = {m, np, kp, input.dma, weight.dma, out_buf.dma};
         if (memcmp(current_key, cached_key, sizeof(current_key))) {
             if (command_buf.device_owned)
                 if (int rc = sync(command_buf, false))
@@ -798,7 +855,7 @@ struct submit_context {
                         (!use_rocket || chained) && t + 1 < tiles ? command_address + command_bytes : 0;
                     if (!emit_task(words + idx * command_words, rows, bank_width, kp,
                                    input.dma + row * kp * 2, weight.dma + bank_start * kp * 2,
-                                   output_buf.dma + row * np * 4 + bank_start * rows * 4, next_command,
+                                   out_buf.dma + row * np * 4 + bank_start * rows * 4, next_command,
                                    use_rocket))
                         return -EOVERFLOW;
                     if (use_rocket) {
@@ -828,6 +885,7 @@ struct submit_context {
                 cached_submit.timeout = submit_timeout_ms;
                 cached_submit.task_number = total;
                 cached_submit.task_obj_addr = task_buf.object;
+                cached_submit.iommu_domain_id = uint32_t(domain);
                 cached_submit.core_mask = (1u << cores) - 1u;
                 cached_submit.fence_fd = -1;
                 // Three-core jobs use subcore slots 2-4; one- and two-core
@@ -846,7 +904,7 @@ struct submit_context {
             input_handles[2] = weight.handle;
             job.tasks = uintptr_t(cached_tasks);
             job.in_bo_handles = uintptr_t(input_handles);
-            job.out_bo_handles = uintptr_t(&output_buf.handle);
+            job.out_bo_handles = uintptr_t(&out_buf.handle);
             job.task_count = tiles;
             job.task_struct_size = sizeof(rocket_task);
             job.in_bo_handle_count = 3;
@@ -872,7 +930,7 @@ struct submit_context {
             if (profile)
                 ++submissions;
             if (!fast_cache_enabled || m == 1)
-                if (int rc = sync(output_buf, false)) {
+                if (int rc = sync(out_buf, false)) {
                     // The job was submitted, so the kernel may still own the BOs.
                     submit_failed = true;
                     return rc;
@@ -882,15 +940,16 @@ struct submit_context {
     }
 
     int finish_strip(uint32_t m, uint32_t n, uint32_t dst_stride, uint32_t n0, uint32_t tile, uint32_t tiles,
-                     float *dst, bool accumulate) {
-        if (use_rocket && output_buf.device_owned) {
-            if (int rc = sync(output_buf, false)) {
+                     float *dst, bool accumulate, int32_t domain = 0) {
+        auto &out_buf = output_for(domain);
+        if (use_rocket && out_buf.device_owned) {
+            if (int rc = sync(out_buf, false)) {
                 submit_failed = true;
                 return rc;
             }
         }
         const uint32_t np = align_up(n), strips = np / 16;
-        auto *out = static_cast<float *>(output_buf.ptr);
+        auto *out = static_cast<float *>(out_buf.ptr);
         if (m == 1) {
             if (accumulate) {
                 for (uint32_t j = 0; j < n; ++j)
@@ -952,11 +1011,12 @@ struct freerknpu_device : submit_context {
         return extra ? core_count(n) : 1;
     }
 
-    int sync_inputs(uint32_t count, bool to_device) {
+    int sync_inputs(uint32_t count, bool to_device, int32_t domain = 0) {
         if (shared_vm || count == 1) {
-            if (!to_device && (!use_rocket || submit_failed || !input_buf.device_owned))
+            auto &in_buf = input_for(domain);
+            if (!to_device && (!use_rocket || submit_failed || !in_buf.device_owned))
                 return 0;
-            int rc = sync(input_buf, to_device);
+            int rc = sync(in_buf, to_device);
             if (rc && !to_device)
                 submit_failed = true;
             return rc;
@@ -1038,12 +1098,14 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
     const uint32_t kp = align_up(width);
     const uint32_t stride = device->lanes(n);
     const uint32_t copies = device->shared_vm ? 1 : stride;
+    const int32_t domain = (!device->use_rocket && packed) ? packed->domain : 0;
     uint16_t *inputs[3];
     for (uint32_t i = 0; i < copies; ++i) {
         auto &ctx = device->lane(i);
-        if (int rc = ctx.prepare_write(ctx.input_buf, plan.rows * kp * 2))
+        auto &in_buf = ctx.input_for(domain);
+        if (int rc = ctx.prepare_write(in_buf, plan.rows * kp * 2, domain))
             return rc;
-        inputs[i] = static_cast<uint16_t *>(ctx.input_buf.ptr);
+        inputs[i] = static_cast<uint16_t *>(in_buf.ptr);
     }
     if (int rc = device->pack_input(inputs, copies, plan.rows, width, kp, plan.tile, k, a + k0))
         return rc;
@@ -1066,21 +1128,21 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
             }
         }
         if (!direct && s == 0)
-            if (int rc = device->sync_inputs(lanes, true))
+            if (int rc = device->sync_inputs(lanes, true, domain))
                 return rc;
         rocket_job jobs[3]{};
         uint32_t queued = 0;
         int rc = 0;
         for (; queued < lanes; ++queued) {
             auto &ctx = device->lane(queued);
-            const auto &input = device->shared_vm ? device->input_buf : ctx.input_buf;
+            const auto &input = device->shared_vm ? device->input_buf : ctx.input_for(domain);
             buffer weight = packed ? packed->strips[base + (compact ? 0 : queued)] : ctx.weight_buf;
             if (compact)
                 weight.dma += columns[queued].start * kp * 2;
             const bool reuse = packed && packed->commands && plan.tiles * command_bytes <= max_cached_bytes;
             auto &cache = reuse ? packed->commands[base + queued] : ctx.commands;
             rc = ctx.submit_strip(plan.rows, columns[queued].width, kp, plan.tile, plan.tiles, input, weight,
-                                  jobs[queued], cache);
+                                  jobs[queued], cache, domain);
             if (rc)
                 break;
         }
@@ -1124,7 +1186,7 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
         // Drain earlier jobs even when a later submission or wait fails.
         for (uint32_t i = 0; i < queued; ++i) {
             int result = device->lane(i).finish_strip(plan.rows, columns[i].width, n, n0 + columns[i].start,
-                                                      plan.tile, plan.tiles, c, k0 != 0);
+                                                      plan.tile, plan.tiles, c, k0 != 0, domain);
             if (!rc)
                 rc = result;
         }
@@ -1467,10 +1529,25 @@ int freerknpu_weight_prepare(freerknpu_device *device, uint32_t n, uint32_t k, c
         std::unique_ptr<command_cache[]> commands;
         if (strips.size() <= device->command_slots)
             commands.reset(new (std::nothrow) command_cache[strips.size()]);
+        uint64_t total_weight_bytes = 0;
+        if (!device->use_rocket) {
+            for (uint32_t s = 0; s < num_strips; ++s) {
+                const uint32_t n0 = s % strip_count(n) * max_strip_n;
+                const uint32_t k0 = s / strip_count(n) * max_slice_k;
+                const uint32_t chunk = min_u32(max_strip_n, n - n0);
+                const uint32_t width = min_u32(max_slice_k, k - k0);
+                uint64_t bo_bytes = uint64_t(align_up(chunk)) * align_up(width) * 2;
+                total_weight_bytes += (bo_bytes + page_bytes - 1) & ~uint64_t(page_bytes - 1);
+            }
+        }
+        const int32_t domain = device->use_rocket ? 0 : device->pick_domain(total_weight_bytes);
+        if (domain < 0)
+            return -ENOMEM;
         auto *weight = new (std::nothrow)
             freerknpu_weight{device, std::move(strips), n, k, device->weights, std::move(commands)};
         if (!weight)
             return -ENOMEM;
+        weight->domain = domain;
         if (weight->commands)
             device->command_slots -= weight->strips.size();
         // A single mapping lets short decode projections avoid extra scheduler
@@ -1490,7 +1567,7 @@ int freerknpu_weight_prepare(freerknpu_device *device, uint32_t n, uint32_t k, c
                 const auto part = split_columns(chunk, i, lanes);
                 const auto *src = w + size_t(n0 + part.start) * k + k0;
                 if (int rc = device->lane(i).pack_weights(weight->strips[s * stride + i], part.width, width,
-                                                          k, src)) {
+                                                          k, src, domain)) {
                     device->failed = rc < 0;
                     device->release_weight(weight);
                     return rc == nonfinite_input ? -ERANGE : rc;
@@ -1851,12 +1928,12 @@ static void dequant_4rows_sdk(const int32_t *const srcs[], uint32_t nk, const fl
 }
 
 static int pack_weights_i8(submit_context &ctx, buffer &buf, uint32_t n, uint32_t kl, uint32_t kp,
-                           uint32_t stride, const int8_t *src) {
+                           uint32_t stride, const int8_t *src, int32_t domain = 0) {
     const uint32_t np = align_up(n);
     const uint64_t total_bytes = uint64_t(np) * kp;
     if (total_bytes > UINT32_MAX - page_bytes)
         return -EOVERFLOW;
-    if (int rc = ctx.prepare_write(buf, uint32_t(total_bytes)))
+    if (int rc = ctx.prepare_write(buf, uint32_t(total_bytes), domain))
         return rc;
     auto *dst = static_cast<int8_t *>(buf.ptr);
     const uint32_t nblocks = np >> 5;
@@ -1908,13 +1985,13 @@ struct i8_ktile {
     size_t a_off;
 };
 
-static int quantize_i8_vendor_input(freerknpu_device *device, uint32_t m_batch, uint32_t k,
-                                    const float *a_batch, const i8_ktile ktiles[4], uint32_t nk,
-                                    uint32_t max_kp, uint32_t max_m, size_t a_total, bool use_sdk,
-                                    float *scales_a) {
-    if (int rc = device->prepare_write(device->input_buf, uint32_t(a_total)))
+static int quantize_i8_vendor_input(freerknpu_device *device, buffer &in_buf, int32_t domain,
+                                    uint32_t m_batch, uint32_t k, const float *a_batch,
+                                    const i8_ktile ktiles[4], uint32_t nk, uint32_t max_kp, uint32_t max_m,
+                                    size_t a_total, bool use_sdk, float *scales_a) {
+    if (int rc = device->prepare_write(in_buf, uint32_t(a_total), domain))
         return rc;
-    auto *a_base = static_cast<int8_t *>(device->input_buf.ptr);
+    auto *a_base = static_cast<int8_t *>(in_buf.ptr);
     int bad = 0;
     const bool inline_clean = fast_cache_enabled;
 
@@ -1990,7 +2067,7 @@ static int quantize_i8_vendor_input(freerknpu_device *device, uint32_t m_batch, 
     if (bad)
         return nonfinite_input;
     if (!inline_clean)
-        return device->sync(device->input_buf, true);
+        return device->sync(in_buf, true);
     return 0;
 }
 
@@ -2136,6 +2213,10 @@ static int run_i8_vendor(freerknpu_device *device, uint32_t m_batch, uint32_t n,
         }
     }
 
+    const int32_t domain = packed ? packed->domain : 0;
+    buffer &in_buf = device->input_for(domain);
+    buffer &out_buf = device->output_for(domain);
+
     float scales_stack[512];
     std::vector<float> scales_heap;
     float *scales_a = scales_stack;
@@ -2143,8 +2224,8 @@ static int run_i8_vendor(freerknpu_device *device, uint32_t m_batch, uint32_t n,
         scales_heap.resize(size_t(nk) * m_batch);
         scales_a = scales_heap.data();
     }
-    if (int rc = quantize_i8_vendor_input(device, m_batch, k, a_batch, ktiles, nk, max_kp, max_m, a_total,
-                                          use_sdk, scales_a))
+    if (int rc = quantize_i8_vendor_input(device, in_buf, domain, m_batch, k, a_batch, ktiles, nk, max_kp,
+                                          max_m, a_total, use_sdk, scales_a))
         return rc;
 
     const uint32_t bo_strip_n = packed ? packed->i8_strip_n : int8_bo_strip_n(false, k);
@@ -2180,16 +2261,15 @@ static int run_i8_vendor(freerknpu_device *device, uint32_t m_batch, uint32_t n,
                 const uint64_t out_bytes = uint64_t(ki_cnt) * m_batch * chunk_np * sizeof(int32_t);
                 if (out_bytes > UINT32_MAX - page_bytes)
                     return -EOVERFLOW;
-                if (int rc = device->reserve(device->output_buf, uint32_t(out_bytes)))
+                if (int rc = device->reserve(out_buf, uint32_t(out_bytes), false, domain))
                     return rc;
-                if (int rc = device->sync(device->output_buf, true))
+                if (int rc = device->sync(out_buf, true))
                     return rc;
 
                 const bool can_cache = packed && n_bo_strips == 1 && ch_off == 0 && chunk_n == bo_n;
                 vendor_i8_cache *vc = can_cache ? &packed->vendor_i8[m_batch == 1 ? 0 : 1] : nullptr;
-                const uint32_t cur_key[6] = {
-                    m_batch, bo_n0 + ch_off, chunk_n, device->input_buf.dma, device->output_buf.dma,
-                    w_dma[0]};
+                const uint32_t cur_key[6] = {m_batch,    bo_n0 + ch_off, chunk_n,
+                                             in_buf.dma, out_buf.dma,    w_dma[0]};
                 const bool cache_hit =
                     vc && vc->cmd.handle && vc->task.handle && memcmp(vc->key, cur_key, sizeof(cur_key)) == 0;
 
@@ -2240,8 +2320,7 @@ static int run_i8_vendor(freerknpu_device *device, uint32_t m_batch, uint32_t n,
                             uint32_t sh = 0, sw = 0, sdb = 0;
                             if (use_sdk)
                                 pick_int8_sdk_hw(mr, kt.k_pad, sh, sw, sdb);
-                            const uint32_t lhs =
-                                device->input_buf.dma + uint32_t(kt.a_off + size_t(r0) * kt.k_pad);
+                            const uint32_t lhs = in_buf.dma + uint32_t(kt.a_off + size_t(r0) * kt.k_pad);
                             size_t s_idx = (size_t(ri) * ki_cnt + local_ki) * slices_per_rk;
                             for (uint32_t cti = 0; cti < n_ctiles; ++cti) {
                                 const uint32_t c0 = ctiles[cti].start, cw = ctiles[cti].width;
@@ -2250,10 +2329,9 @@ static int run_i8_vendor(freerknpu_device *device, uint32_t m_batch, uint32_t n,
                                     const auto part = split_columns(cw, ci, cores);
                                     const uint32_t col = c0 + part.start;
                                     slices_vec[s_idx++] = {col, part.width, c_cur};
-                                    cb[ci].push_back(
-                                        {mr, part.width, kt.k_pad, sh, sw, sdb, reuse, lhs,
-                                         w_dma[local_ki] + col * kt.k_pad,
-                                         device->output_buf.dma + uint32_t(c_cur * sizeof(int32_t))});
+                                    cb[ci].push_back({mr, part.width, kt.k_pad, sh, sw, sdb, reuse, lhs,
+                                                      w_dma[local_ki] + col * kt.k_pad,
+                                                      out_buf.dma + uint32_t(c_cur * sizeof(int32_t))});
                                     c_cur += size_t(mr) * part.width;
                                 }
                             }
@@ -2262,9 +2340,9 @@ static int run_i8_vendor(freerknpu_device *device, uint32_t m_batch, uint32_t n,
 
                     buffer &cmd_buf = vc ? vc->cmd : device->commands.buf;
                     buffer &tsk_buf = vc ? vc->task : device->task_buf;
-                    if (int rc = device->reserve(cmd_buf, ntasks * command_bytes))
+                    if (int rc = device->reserve(cmd_buf, ntasks * command_bytes, false, domain))
                         return rc;
-                    if (int rc = device->reserve(tsk_buf, ntasks * sizeof(vendor_task), true))
+                    if (int rc = device->reserve(tsk_buf, ntasks * sizeof(vendor_task), true, domain))
                         return rc;
                     if (!vc)
                         memset(device->commands.key, 0, sizeof(device->commands.key));
@@ -2299,6 +2377,7 @@ static int run_i8_vendor(freerknpu_device *device, uint32_t m_batch, uint32_t n,
                     submit.timeout = submit_timeout_ms;
                     submit.task_number = ntasks;
                     submit.task_obj_addr = tsk_buf.object;
+                    submit.iommu_domain_id = uint32_t(domain);
                     submit.core_mask = (1u << cores) - 1u;
                     submit.fence_fd = -1;
                     for (uint32_t ci = 0; ci < cores; ++ci) {
@@ -2322,13 +2401,13 @@ static int run_i8_vendor(freerknpu_device *device, uint32_t m_batch, uint32_t n,
                     ++device->submissions;
                 const bool inline_inval = fast_cache_enabled && (use_sdk || m_batch == 1);
                 if (!inline_inval) {
-                    if (int rc = device->sync(device->output_buf, false)) {
+                    if (int rc = device->sync(out_buf, false)) {
                         device->submit_failed = true;
                         return rc;
                     }
                 }
 
-                const auto *c_out = static_cast<const int32_t *>(device->output_buf.ptr);
+                const auto *c_out = static_cast<const int32_t *>(out_buf.ptr);
                 const float *ws_chunk =
                     packed ? (packed->scales.empty() ? nullptr : packed->scales.data() + bo_n0 + ch_off)
                            : (w_scale ? w_scale + bo_n0 + ch_off : nullptr);
@@ -2346,15 +2425,14 @@ static int submit_i8_vendor_multi_cached(freerknpu_device *device, uint32_t m_ba
                                          uint32_t nk, uint32_t max_m, uint32_t n_rtiles, bool use_sdk,
                                          uint32_t count, const freerknpu_weight *const *weights,
                                          vendor_i8_cache &vc) {
+    const int32_t domain = weights[0]->domain;
+    const buffer &in_buf = device->input_for(domain);
+    const buffer &out_buf = device->output_for(domain);
     uint32_t w_hash = 0;
     for (uint32_t wi = 0; wi < count; ++wi)
         w_hash = w_hash * 1315423911u ^ weights[wi]->strips[0].dma ^ (weights[wi]->n << 1);
-    const uint32_t cur_key[6] = {m_batch,
-                                 count,
-                                 w_hash,
-                                 device->input_buf.dma,
-                                 device->output_buf.dma,
-                                 weights[count - 1]->strips[0].dma};
+    const uint32_t cur_key[6] = {m_batch,    count,       w_hash,
+                                 in_buf.dma, out_buf.dma, weights[count - 1]->strips[0].dma};
     const bool cache_hit = vc.cmd.handle && vc.task.handle && memcmp(vc.key, cur_key, sizeof(cur_key)) == 0;
 
     vendor_submit submit{};
@@ -2396,7 +2474,7 @@ static int submit_i8_vendor_multi_cached(freerknpu_device *device, uint32_t m_ba
                     uint32_t sh = 0, sw = 0, sdb = 0;
                     if (use_sdk)
                         pick_int8_sdk_hw(mr, kt.k_pad, sh, sw, sdb);
-                    const uint32_t lhs = device->input_buf.dma + uint32_t(kt.a_off + size_t(r0) * kt.k_pad);
+                    const uint32_t lhs = in_buf.dma + uint32_t(kt.a_off + size_t(r0) * kt.k_pad);
                     size_t s_idx = vc.item_slice_base[wi] + (size_t(ri) * nk + ki) * vc.slices_per_rk[wi];
                     for (uint32_t cti = 0; cti < n_ctiles; ++cti) {
                         const uint32_t c0 = ctiles[cti].start, cw = ctiles[cti].width;
@@ -2407,7 +2485,7 @@ static int submit_i8_vendor_multi_cached(freerknpu_device *device, uint32_t m_ba
                             vc.slices[s_idx++] = {col, part.width, c_cur};
                             cb[ci].push_back({mr, part.width, kt.k_pad, sh, sw, sdb, reuse, lhs,
                                               weights[wi]->strips[ki].dma + col * kt.k_pad,
-                                              device->output_buf.dma + uint32_t(c_cur * sizeof(int32_t))});
+                                              out_buf.dma + uint32_t(c_cur * sizeof(int32_t))});
                             c_cur += size_t(mr) * part.width;
                         }
                     }
@@ -2416,9 +2494,9 @@ static int submit_i8_vendor_multi_cached(freerknpu_device *device, uint32_t m_ba
         }
         const uint32_t per_core = uint32_t(cb[0].size());
         const uint32_t ntasks = per_core * cores;
-        if (int rc = device->reserve(vc.cmd, ntasks * command_bytes))
+        if (int rc = device->reserve(vc.cmd, ntasks * command_bytes, false, domain))
             return rc;
-        if (int rc = device->reserve(vc.task, ntasks * sizeof(vendor_task), true))
+        if (int rc = device->reserve(vc.task, ntasks * sizeof(vendor_task), true, domain))
             return rc;
         auto *words = static_cast<uint64_t *>(vc.cmd.ptr);
         auto *descs = static_cast<vendor_task *>(vc.task.ptr);
@@ -2450,6 +2528,7 @@ static int submit_i8_vendor_multi_cached(freerknpu_device *device, uint32_t m_ba
         submit.timeout = submit_timeout_ms;
         submit.task_number = ntasks;
         submit.task_obj_addr = vc.task.object;
+        submit.iommu_domain_id = uint32_t(domain);
         submit.core_mask = 7u;
         submit.fence_fd = -1;
         for (uint32_t ci = 0; ci < cores; ++ci) {
@@ -2501,6 +2580,10 @@ static int run_i8_vendor_multi(freerknpu_device *device, uint32_t m_batch, uint3
         }
     }
 
+    const int32_t domain = weights[0]->domain;
+    buffer &in_buf = device->input_for(domain);
+    buffer &out_buf = device->output_for(domain);
+
     float scales_stack[512];
     std::vector<float> scales_heap;
     float *scales_a = scales_stack;
@@ -2508,8 +2591,8 @@ static int run_i8_vendor_multi(freerknpu_device *device, uint32_t m_batch, uint3
         scales_heap.resize(size_t(nk) * m_batch);
         scales_a = scales_heap.data();
     }
-    if (int rc = quantize_i8_vendor_input(device, m_batch, k, a_batch, ktiles, nk, max_kp, max_m, a_total,
-                                          use_sdk, scales_a))
+    if (int rc = quantize_i8_vendor_input(device, in_buf, domain, m_batch, k, a_batch, ktiles, nk, max_kp,
+                                          max_m, a_total, use_sdk, scales_a))
         return rc;
 
     uint64_t total_out_elems = 0;
@@ -2518,9 +2601,9 @@ static int run_i8_vendor_multi(freerknpu_device *device, uint32_t m_batch, uint3
     const uint64_t out_bytes = total_out_elems * sizeof(int32_t);
     if (out_bytes > UINT32_MAX - page_bytes)
         return -EOVERFLOW;
-    if (int rc = device->reserve(device->output_buf, uint32_t(out_bytes)))
+    if (int rc = device->reserve(out_buf, uint32_t(out_bytes), false, domain))
         return rc;
-    if (int rc = device->sync(device->output_buf, true))
+    if (int rc = device->sync(out_buf, true))
         return rc;
 
     vendor_i8_cache &vc = weights[0]->vendor_i8_multi[m_batch == 1 ? 0 : 1];
@@ -2530,13 +2613,13 @@ static int run_i8_vendor_multi(freerknpu_device *device, uint32_t m_batch, uint3
 
     const bool inline_inval = fast_cache_enabled && (use_sdk || m_batch == 1);
     if (!inline_inval) {
-        if (int rc = device->sync(device->output_buf, false)) {
+        if (int rc = device->sync(out_buf, false)) {
             device->submit_failed = true;
             return rc;
         }
     }
 
-    const auto *c_out = static_cast<const int32_t *>(device->output_buf.ptr);
+    const auto *c_out = static_cast<const int32_t *>(out_buf.ptr);
     if (use_sdk) {
         const uint32_t n_blk = m_batch / 4u;
         FAST_OMP(omp parallel for num_threads(transfer_threads) if (n_blk > 1))
@@ -2621,23 +2704,44 @@ static int run_ffn_swiglu_i8_vendor(freerknpu_device *device, uint32_t mb, const
         }
     }
 
-    // Reserve shared input/output buffers to the max of both stages so DMA addresses stay stable.
+    // Reserve scratch buffers for both stages (handling same or split IOMMU domains) so DMA addresses stay
+    // stable across cached submits.
+    const int32_t d_gu = w_gate->domain, d_dn = w_down->domain;
+    buffer &in_gu = device->input_for(d_gu);
+    buffer &out_gu_buf = device->output_for(d_gu);
+    buffer &in_dn = device->input_for(d_dn);
+    buffer &out_dn_buf = device->output_for(d_dn);
     const uint64_t a_max = std::max(a_total_gu, a_total_dn);
     const uint64_t out_gu = uint64_t(2u) * mb * align_up(n_ff) * sizeof(int32_t);
     const uint64_t out_dn = uint64_t(nk_dn) * mb * align_up(n_out) * sizeof(int32_t);
     const uint64_t out_max = std::max(out_gu, out_dn);
     if (a_max > UINT32_MAX - page_bytes || out_max > UINT32_MAX - page_bytes)
         return -EOVERFLOW;
-    if (int rc = device->reserve(device->input_buf, uint32_t(a_max)))
-        return rc;
-    if (int rc = device->reserve(device->output_buf, uint32_t(out_max)))
-        return rc;
-    if (int rc = device->sync(device->output_buf, true))
-        return rc;
+    if (d_gu == d_dn) {
+        if (int rc = device->reserve(in_gu, uint32_t(a_max), false, d_gu))
+            return rc;
+        if (int rc = device->reserve(out_gu_buf, uint32_t(out_max), false, d_gu))
+            return rc;
+        if (int rc = device->sync(out_gu_buf, true))
+            return rc;
+    } else {
+        if (int rc = device->reserve(in_gu, uint32_t(a_total_gu), false, d_gu))
+            return rc;
+        if (int rc = device->reserve(out_gu_buf, uint32_t(out_gu), false, d_gu))
+            return rc;
+        if (int rc = device->sync(out_gu_buf, true))
+            return rc;
+        if (int rc = device->reserve(in_dn, uint32_t(a_total_dn), false, d_dn))
+            return rc;
+        if (int rc = device->reserve(out_dn_buf, uint32_t(out_dn), false, d_dn))
+            return rc;
+        if (int rc = device->sync(out_dn_buf, true))
+            return rc;
+    }
 
     float sc_in[128]{}, sc_mid[512]{};
-    if (int rc = quantize_i8_vendor_input(device, mb, k_in, a_batch, kt_in, 1, kp_in, max_m_gu, a_total_gu,
-                                          use_sdk_gu, sc_in))
+    if (int rc = quantize_i8_vendor_input(device, in_gu, d_gu, mb, k_in, a_batch, kt_in, 1, kp_in, max_m_gu,
+                                          a_total_gu, use_sdk_gu, sc_in))
         return rc;
 
     const freerknpu_weight *gu_w[2] = {w_gate, w_up};
@@ -2647,14 +2751,14 @@ static int run_ffn_swiglu_i8_vendor(freerknpu_device *device, uint32_t mb, const
 
     const bool inline_cache = fast_cache_enabled;
     if (!inline_cache) {
-        if (int rc = device->sync(device->output_buf, false)) {
+        if (int rc = device->sync(out_gu_buf, false)) {
             device->submit_failed = true;
             return rc;
         }
     }
 
-    const auto *c_out = static_cast<const int32_t *>(device->output_buf.ptr);
-    auto *a_base = static_cast<int8_t *>(device->input_buf.ptr);
+    const auto *c_out = static_cast<const int32_t *>(out_gu_buf.ptr);
+    auto *a_base = static_cast<int8_t *>(in_dn.ptr);
     const float *wg = w_gate->scales.empty() ? nullptr : w_gate->scales.data();
     const float *wu = w_up->scales.empty() ? nullptr : w_up->scales.data();
     const size_t spr = vc_gu.slices_per_rk[0];
@@ -2871,7 +2975,8 @@ static int run_ffn_swiglu_i8_vendor(freerknpu_device *device, uint32_t mb, const
             CACHE_SYNC();
     }
     if (!inline_cache) {
-        if (int rc = device->sync(device->input_buf, true))
+        in_dn.active = uint32_t(a_total_dn);
+        if (int rc = device->sync(in_dn, true))
             return rc;
     }
 
@@ -2883,13 +2988,15 @@ static int run_ffn_swiglu_i8_vendor(freerknpu_device *device, uint32_t mb, const
 
     const bool inline_inval_dn = inline_cache && (use_sdk_dn || mb == 1);
     if (!inline_inval_dn) {
-        if (int rc = device->sync(device->output_buf, false)) {
+        out_dn_buf.active = uint32_t(out_dn);
+        if (int rc = device->sync(out_dn_buf, false)) {
             device->submit_failed = true;
             return rc;
         }
     }
+    const auto *c_out_dn = static_cast<const int32_t *>(out_dn_buf.ptr);
     const float *ws_dn = w_down->scales.empty() ? nullptr : w_down->scales.data();
-    dequant_i8_vendor_item(c_out, vc_dn.slices.data(), vc_dn.slices_per_rk[0], 0, nk_dn, mb, max_m_dn,
+    dequant_i8_vendor_item(c_out_dn, vc_dn.slices.data(), vc_dn.slices_per_rk[0], 0, nk_dn, mb, max_m_dn,
                            use_sdk_dn, inline_inval_dn, sc_mid, ws_dn, c_batch, n_out, 0, n_out, false);
     return 0;
 }
@@ -3186,7 +3293,7 @@ int freerknpu_matmul_prepared_i8_multi(freerknpu_device *device, uint32_t m, con
             !freerknpu_supports_matmul(m, w->n, k))
             return -EINVAL;
         const uint32_t np = align_up(w->n);
-        if (w->n > w->i8_strip_n || np < 96u)
+        if (w->n > w->i8_strip_n || np < 96u || w->domain != weights[0]->domain)
             can_chain = false;
         sum_np += np;
     }
@@ -3257,8 +3364,9 @@ int freerknpu_ffn_swiglu_i8(freerknpu_device *device, uint32_t m, const float *a
     const uint32_t tile_m = kp_in <= 2048u ? 128u : 64u;
     const uint32_t nk_dn = 1u + (n_ff - 1u) / int8_max_slice_k;
     const bool can_fuse =
-        !device->use_rocket && k_in <= int8_max_slice_k && n_ff <= w_gate->i8_strip_n &&
-        n_out <= w_down->i8_strip_n && align_up(n_ff) >= 96u && align_up(n_out) >= 96u &&
+        !device->use_rocket && w_gate->domain == w_up->domain && k_in <= int8_max_slice_k &&
+        n_ff <= w_gate->i8_strip_n && n_out <= w_down->i8_strip_n && align_up(n_ff) >= 96u &&
+        align_up(n_out) >= 96u &&
         uint64_t(2u) * min_u32(m, tile_m) * align_up(n_ff) * sizeof(int32_t) <= int8_max_output_bytes &&
         uint64_t(nk_dn) * min_u32(m, tile_m) * align_up(n_out) * sizeof(int32_t) <= int8_max_output_bytes;
 
@@ -3355,10 +3463,28 @@ int freerknpu_weight_prepare_i8(freerknpu_device *device, uint32_t n, uint32_t k
         const uint32_t n_strips = 1u + (n - 1u) / strip_n;
         const uint32_t stride = device->lanes(n);
         std::vector<buffer> strips(size_t(nk) * n_strips * stride);
+        uint64_t total_weight_bytes = 0;
+        if (!device->use_rocket) {
+            for (uint32_t ki = 0; ki < nk; ++ki) {
+                const uint32_t k0 = ki * int8_max_slice_k;
+                const uint32_t kl = min_u32(int8_max_slice_k, k - k0);
+                const uint32_t kp = int8_padded_depth(kl);
+                for (uint32_t s = 0; s < n_strips; ++s) {
+                    const uint32_t n0 = s * strip_n;
+                    const uint32_t chunk = min_u32(strip_n, n - n0);
+                    uint64_t bo_bytes = uint64_t(align_up(chunk)) * kp;
+                    total_weight_bytes += (bo_bytes + page_bytes - 1) & ~uint64_t(page_bytes - 1);
+                }
+            }
+        }
+        const int32_t domain = device->use_rocket ? 0 : device->pick_domain(total_weight_bytes);
+        if (domain < 0)
+            return -ENOMEM;
         auto *weight =
             new (std::nothrow) freerknpu_weight{device, std::move(strips), n, k, device->weights, nullptr};
         if (!weight)
             return -ENOMEM;
+        weight->domain = domain;
         weight->int8 = true;
         weight->i8_strip_n = strip_n;
         if (w_scale)
@@ -3376,7 +3502,7 @@ int freerknpu_weight_prepare_i8(freerknpu_device *device, uint32_t n, uint32_t k
                     const auto *src = w + size_t(n0 + part.start) * k + k0;
                     if (int rc =
                             pack_weights_i8(device->lane(i), weight->strips[(ki * n_strips + s) * stride + i],
-                                            part.width, kl, kp, k, src)) {
+                                            part.width, kl, kp, k, src, domain)) {
                         device->failed = rc < 0;
                         device->release_weight(weight);
                         return rc;
