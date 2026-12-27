@@ -551,6 +551,16 @@ int main(int argc, char **argv) {
         {8, 8192, 8192},  {1, 8193, 8193},
     };
     bool ok = rejects_invalid(dev) && precision(dev) && lifecycle(argv[1]) && accuracy_i8(dev, rng);
+    // Wide decode INT8 (N >= 24576) must keep per-core N < 8192 so subsequent FP16 tasks stay in FP16 mode.
+    if (ok) {
+        const uint32_t wn = 24576, wk = 512;
+        std::vector<int8_t> wi(size_t(wn) * wk, 0);
+        std::vector<float> af(wk, 1.0f), ws(wn, 0.01f), cf(wn, NAN);
+        freerknpu_weight *pw = nullptr;
+        ok = freerknpu_weight_prepare_i8(dev, wn, wk, wi.data(), ws.data(), &pw) == 0 &&
+             freerknpu_matmul_prepared_i8(dev, 1, af.data(), pw, cf.data()) == 0;
+        freerknpu_weight_free(dev, pw);
+    }
     for (Shape shape : shapes) {
         if (!ok)
             break;

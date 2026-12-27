@@ -1644,7 +1644,7 @@ static bool emit_int8_task(uint64_t *dst, uint32_t m, uint32_t n, uint32_t k, ui
                            uint32_t sdb, bool data_reuse) {
     uint32_t word_count = 0;
     bool overflow = false;
-    if (!m || !n || n % cna_weight_bank || n > (m == 1 ? 8192u : 4096u) || k < 512 || k > int8_max_slice_k ||
+    if (!m || !n || n % cna_weight_bank || n > (m == 1 ? 8160u : 4096u) || k < 512 || k > int8_max_slice_k ||
         k % 64u)
         return false;
 
@@ -1976,8 +1976,8 @@ static uint32_t int8_bo_strip_n(bool use_rocket, uint32_t k) {
     if (use_rocket)
         return 12288u;
     const uint32_t max_kp = k > int8_max_slice_k ? int8_max_slice_k : int8_padded_depth(k);
-    const uint32_t units = (512u << 20) / (24576u * max_kp);
-    return std::max(1u, units) * 24576u;
+    const uint32_t units = (512u << 20) / (24384u * max_kp);
+    return std::max(1u, units) * 24384u;
 }
 
 struct i8_ktile {
@@ -2230,7 +2230,7 @@ static int run_i8_vendor(freerknpu_device *device, uint32_t m_batch, uint32_t n,
 
     const uint32_t bo_strip_n = packed ? packed->i8_strip_n : int8_bo_strip_n(false, k);
     const uint32_t n_bo_strips = 1u + (n - 1u) / bo_strip_n;
-    const uint32_t max_nt = m_batch == 1 ? 24576u : 12288u;
+    const uint32_t max_nt = m_batch == 1 ? 24384u : 12288u;
     const uint32_t max_chunk_by_out =
         std::max(max_nt, uint32_t(int8_max_output_bytes / (size_t(nk) * m_batch * sizeof(int32_t))) & ~31u);
 
@@ -2440,7 +2440,7 @@ static int submit_i8_vendor_multi_cached(freerknpu_device *device, uint32_t m_ba
         submit = vc.submit;
     } else {
         const uint32_t cores = 3u;
-        const uint32_t max_nt = m_batch == 1 ? 24576u : 12288u;
+        const uint32_t max_nt = m_batch == 1 ? 24384u : 12288u;
 
         struct body_spec {
             uint32_t mr, width, kp, sh, sw, sdb;
