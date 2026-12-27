@@ -397,6 +397,130 @@ static bool shared_device(freerknpu_device *dev, std::mt19937 &rng) {
     return results[0] && results[1];
 }
 
+static bool accuracy_i8(freerknpu_device *dev, std::mt19937 &rng) {
+    const Shape shapes[] = {
+        {1, 32, 32},    {1, 128, 896},   {1, 896, 4864},   {1, 4864, 896}, {8, 96, 512},
+        {16, 128, 896}, {128, 896, 896}, {128, 896, 4864}, {5, 33, 600},   {129, 97, 1024},
+    };
+    for (auto [m, n, k] : shapes) {
+        std::vector<float> a(size_t(m) * k), ws(n), out(size_t(m) * n, NAN);
+        std::vector<int8_t> w(size_t(n) * k);
+        // Use integer values in [-127, 127] with max=127 in each 4096-element K-slice so scale=1 is exact.
+        for (uint32_t r = 0; r < m; ++r) {
+            for (uint32_t p = 0; p < k; ++p)
+                a[size_t(r) * k + p] = float(int(rng() % 9) - 4);
+            for (uint32_t k0 = 0; k0 < k; k0 += 4096)
+                a[size_t(r) * k + k0] = 127.0f;
+        }
+        for (uint32_t j = 0; j < n; ++j) {
+            ws[j] = 0.25f * float((j % 4) + 1);
+            for (uint32_t p = 0; p < k; ++p)
+                w[size_t(j) * k + p] = int8_t(int(rng() % 7) - 3);
+        }
+        auto check = [&](const char *tag) {
+            for (uint32_t r = 0; r < m; ++r)
+                for (uint32_t j = 0; j < n; ++j) {
+                    int32_t acc = 0;
+                    for (uint32_t p = 0; p < k; ++p)
+                        acc += int32_t(a[size_t(r) * k + p]) * int32_t(w[size_t(j) * k + p]);
+                    float expected = float(acc) * ws[j];
+                    if (out[size_t(r) * n + j] != expected) {
+                        std::fprintf(stderr, "i8 %s M=%u N=%u K=%u [%u,%u] got %g expected %g\n", tag, m, n,
+                                     k, r, j, out[size_t(r) * n + j], expected);
+                        return false;
+                    }
+                }
+            return true;
+        };
+        if (freerknpu_matmul_i8(dev, m, n, k, a.data(), w.data(), ws.data(), out.data()) != 0 ||
+            !check("unprepared"))
+            return false;
+        freerknpu_weight *pw = nullptr;
+        if (freerknpu_weight_prepare_i8(dev, n, k, w.data(), ws.data(), &pw) != 0)
+            return false;
+        std::vector<uint16_t> a16(size_t(m) * k, 0);
+        if (freerknpu_matmul_prepared(dev, m, a16.data(), pw, out.data()) != -EINVAL) {
+            freerknpu_weight_free(dev, pw);
+            return false;
+        }
+        std::fill(out.begin(), out.end(), NAN);
+        int rc = freerknpu_matmul_prepared_i8(dev, m, a.data(), pw, out.data());
+        freerknpu_weight_free(dev, pw);
+        if (rc != 0 || !check("prepared"))
+            return false;
+    }
+
+    float bad_a[32]{}, bad_s[32]{}, out[32]{};
+    int8_t w0[32 * 32]{};
+    bad_a[0] = NAN;
+    if (freerknpu_matmul_i8(dev, 1, 32, 32, bad_a, w0, nullptr, out) != -ERANGE)
+        return false;
+    bad_a[0] = 0.0f;
+    bad_s[0] = INFINITY;
+    freerknpu_weight *pw_bad = nullptr;
+    if (freerknpu_weight_prepare_i8(dev, 32, 32, w0, bad_s, &pw_bad) != -ERANGE || pw_bad)
+        return false;
+
+    const uint32_t k_in = 128, n_ff = 256, n_out = 128;
+    std::vector<int8_t> wg(n_ff * k_in), wu(n_ff * k_in), wd(n_out * n_ff);
+    std::vector<float> sg(n_ff, 0.02f), su(n_ff, 0.02f), sd(n_out, 0.02f);
+    for (auto &v : wg)
+        v = int8_t(int(rng() % 11) - 5);
+    for (auto &v : wu)
+        v = int8_t(int(rng() % 11) - 5);
+    for (auto &v : wd)
+        v = int8_t(int(rng() % 11) - 5);
+    freerknpu_weight *pwg = nullptr, *pwu = nullptr, *pwd = nullptr;
+    if (freerknpu_weight_prepare_i8(dev, n_ff, k_in, wg.data(), sg.data(), &pwg) ||
+        freerknpu_weight_prepare_i8(dev, n_ff, k_in, wu.data(), su.data(), &pwu) ||
+        freerknpu_weight_prepare_i8(dev, n_out, n_ff, wd.data(), sd.data(), &pwd)) {
+        freerknpu_weight_free(dev, pwg);
+        freerknpu_weight_free(dev, pwu);
+        freerknpu_weight_free(dev, pwd);
+        return false;
+    }
+    bool ok = true;
+    for (uint32_t m : {1u, 16u}) {
+        std::vector<float> a(m * k_in), g_ref(m * n_ff), u_ref(m * n_ff), g_m(m * n_ff), u_m(m * n_ff),
+            ffn_ref(m * n_out), ffn_got(m * n_out);
+        for (auto &v : a)
+            v = 0.05f * float(int(rng() % 21) - 10);
+        const freerknpu_weight *ws2[2] = {pwg, pwu};
+        float *outs2[2] = {g_m.data(), u_m.data()};
+        if (freerknpu_matmul_prepared_i8(dev, m, a.data(), pwg, g_ref.data()) ||
+            freerknpu_matmul_prepared_i8(dev, m, a.data(), pwu, u_ref.data()) ||
+            freerknpu_matmul_prepared_i8_multi(dev, m, a.data(), 2, ws2, outs2) ||
+            freerknpu_ffn_swiglu_i8(dev, m, a.data(), pwg, pwu, pwd, ffn_got.data())) {
+            ok = false;
+            break;
+        }
+        for (size_t i = 0; i < g_ref.size(); ++i) {
+            if (g_m[i] != g_ref[i] || u_m[i] != u_ref[i]) {
+                std::fprintf(stderr, "i8 multi mismatch at M=%u idx=%zu\n", m, i);
+                ok = false;
+                break;
+            }
+            g_ref[i] = (g_ref[i] / (1.0f + std::exp(-g_ref[i]))) * u_ref[i];
+        }
+        if (!ok || freerknpu_matmul_prepared_i8(dev, m, g_ref.data(), pwd, ffn_ref.data())) {
+            ok = false;
+            break;
+        }
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < ffn_ref.size(); ++i)
+            max_diff = std::max(max_diff, std::fabs(ffn_got[i] - ffn_ref[i]));
+        if (max_diff > 1e-2f) {
+            std::fprintf(stderr, "i8 ffn_swiglu M=%u max_diff=%g\n", m, max_diff);
+            ok = false;
+            break;
+        }
+    }
+    freerknpu_weight_free(dev, pwg);
+    freerknpu_weight_free(dev, pwu);
+    freerknpu_weight_free(dev, pwd);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 || (std::strcmp(argv[1], "rknpu") && std::strcmp(argv[1], "rocket"))) {
         std::fprintf(stderr, "usage: %s rknpu|rocket\n", argv[0]);
@@ -426,7 +550,7 @@ int main(int argc, char **argv) {
         {1, 33, 8193},    {9, 33, 11008},  {8, 32, 16384},   {4096, 1, 32},    {513, 1, 8193},
         {8, 8192, 8192},  {1, 8193, 8193},
     };
-    bool ok = rejects_invalid(dev) && precision(dev) && lifecycle(argv[1]);
+    bool ok = rejects_invalid(dev) && precision(dev) && lifecycle(argv[1]) && accuracy_i8(dev, rng);
     for (Shape shape : shapes) {
         if (!ok)
             break;

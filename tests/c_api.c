@@ -13,5 +13,9 @@ int main(void) {
         return 1;
     if (freerknpu_matmul(0, 32, 32, 32, 0, 0, 0) != -EINVAL)
         return 1;
+    if (freerknpu_matmul_i8(0, 32, 32, 32, 0, 0, 0, 0) != -EINVAL)
+        return 1;
+    if (freerknpu_ffn_swiglu_i8(0, 1, 0, 0, 0, 0, 0) != -EINVAL)
+        return 1;
     return 0;
 }
