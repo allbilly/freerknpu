@@ -64,10 +64,21 @@ int freerknpu_matmul_prepared_i8(struct freerknpu_device *device, uint32_t m, co
 int freerknpu_matmul_prepared_i8_multi(struct freerknpu_device *device, uint32_t m, const float *a,
                                        uint32_t count, const struct freerknpu_weight *const *weights,
                                        float *const *outputs);
+
+// Fused GLU FFN activation selector for freerknpu_ffn_glu_i8.
+enum freerknpu_glu_op {
+    FREERKNPU_GLU_SWIGLU = 0,
+    FREERKNPU_GLU_GEGLU = 1,
+};
+
 // Fused SwiGLU FFN: C[M,N_out] = (silu(A W_gate^T) * (A W_up^T)) W_down^T
 int freerknpu_ffn_swiglu_i8(struct freerknpu_device *device, uint32_t m, const float *a,
                             const struct freerknpu_weight *w_gate, const struct freerknpu_weight *w_up,
                             const struct freerknpu_weight *w_down, float *c);
+// Fused GLU FFN supporting SWIGLU and GEGLU (tanh approximation).
+int freerknpu_ffn_glu_i8(struct freerknpu_device *device, uint32_t m, const float *a,
+                         const struct freerknpu_weight *w_gate, const struct freerknpu_weight *w_up,
+                         const struct freerknpu_weight *w_down, int glu_op, float *c);
 
 // Thread safety: calls on one device are serialized by an internal lock, so one device
 // may be shared between threads but gains no parallelism. Different devices are
