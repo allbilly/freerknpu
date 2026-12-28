@@ -108,6 +108,16 @@ int freerknpu_flash_attn_f16(struct freerknpu_device *device, uint32_t n_kv, uin
                              int32_t causal_base, float logit_softcap, float *out, uint32_t out_h_stride,
                              uint32_t out_q_stride);
 
+// Fused FP16 prefill attention reading strided FP32 Q (scaled by q_scale) and strided FP16 K/V
+// directly from the caller's layout (strides in elements) without intermediate copies.
+int freerknpu_flash_attn_strided(struct freerknpu_device *device, uint32_t n_kv, uint32_t gh, uint32_t n_q,
+                                 uint32_t dk, uint32_t dv, uint32_t j_len, const float *q_f32,
+                                 uint32_t q_h_stride, uint32_t q_q_stride, float q_scale, const uint16_t *k,
+                                 uint32_t k_h_stride, uint32_t k_tok_stride, const uint16_t *v,
+                                 uint32_t v_h_stride, uint32_t v_tok_stride, const uint16_t *mask,
+                                 uint32_t mask_stride, int32_t causal_base, float logit_softcap, float *out,
+                                 uint32_t out_h_stride, uint32_t out_q_stride);
+
 // Thread safety: calls on one device are serialized by an internal lock, so one device
 // may be shared between threads but gains no parallelism. Different devices are
 // independent. close and weight_free must not run concurrently with calls that use

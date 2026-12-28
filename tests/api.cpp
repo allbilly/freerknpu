@@ -42,7 +42,9 @@ int main() {
         freerknpu_moe_ffn_glu_batched_i8(nullptr, 1, nullptr, nullptr, nullptr, nullptr, nullptr,
                                          FREERKNPU_GLU_SWIGLU, nullptr) != -EINVAL ||
         freerknpu_flash_attn_f16(nullptr, 1, 1, 1, 32, 32, 32, a, w, w, nullptr, 0, -1, 0.0f, c, 0, 0) !=
-            -EINVAL) {
+            -EINVAL ||
+        freerknpu_flash_attn_strided(nullptr, 1, 1, 1, 32, 32, 32, af, 32, 32, 1.0f, w, 32, 32, w, 32, 32,
+                                     nullptr, 0, -1, 0.0f, c, 0, 0) != -EINVAL) {
         return 1;
     }
     freerknpu_weight_free(nullptr, nullptr);

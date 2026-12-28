@@ -23,5 +23,8 @@ int main(void) {
         return 1;
     if (freerknpu_moe_ffn_glu_batched_i8(0, 1, 0, 0, 0, 0, 0, FREERKNPU_GLU_SWIGLU, 0) != -EINVAL)
         return 1;
+    if (freerknpu_flash_attn_strided(0, 1, 1, 1, 32, 32, 32, 0, 32, 32, 1.0f, 0, 32, 32, 0, 32, 32, 0, 0, -1,
+                                     0.0f, 0, 0, 0) != -EINVAL)
+        return 1;
     return 0;
 }

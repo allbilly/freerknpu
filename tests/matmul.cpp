@@ -718,6 +718,58 @@ static bool accuracy_i8(freerknpu_device *dev, std::mt19937 &rng) {
     freerknpu_weight_free(dev, pwg3);
     freerknpu_weight_free(dev, pwu3);
     freerknpu_weight_free(dev, pwd3);
+    if (ok) {
+        // Verify freerknpu_flash_attn_strided (chained vtpt+qkt + direct strided Q/K/V) matches
+        // freerknpu_flash_attn_f16 across multi-block GQA causal attention.
+        const uint32_t n_kv = 4, gh = 2, n_q = 256, dk = 128, dv = 128, j_len = 512;
+        const float q_scale = 0.08838835f;
+        const uint32_t k_tok_stride = n_kv * dk, k_h_stride = dk;
+        const uint32_t v_tok_stride = n_kv * dv, v_h_stride = dv;
+        std::vector<float> q_f32(size_t(n_kv * gh) * n_q * dk);
+        std::vector<uint16_t> q_f16(q_f32.size());
+        std::vector<uint16_t> k_str(size_t(j_len) * k_tok_stride), v_str(size_t(j_len) * v_tok_stride);
+        std::vector<uint16_t> k_pack(size_t(n_kv) * j_len * dk), vt_pack(size_t(n_kv) * dv * j_len);
+        for (size_t i = 0; i < q_f32.size(); ++i) {
+            q_f16[i] = random_half(rng);
+            q_f32[i] = half_to_float(q_f16[i]) / q_scale;
+        }
+        for (uint32_t j = 0; j < j_len; ++j) {
+            for (uint32_t h = 0; h < n_kv; ++h) {
+                for (uint32_t d = 0; d < dk; ++d) {
+                    uint16_t hv = random_half(rng);
+                    k_str[size_t(j) * k_tok_stride + size_t(h) * k_h_stride + d] = hv;
+                    k_pack[(size_t(h) * j_len + j) * dk + d] = hv;
+                }
+                for (uint32_t d = 0; d < dv; ++d) {
+                    uint16_t hv = random_half(rng);
+                    v_str[size_t(j) * v_tok_stride + size_t(h) * v_h_stride + d] = hv;
+                    vt_pack[(size_t(h) * dv + d) * j_len + j] = hv;
+                }
+            }
+        }
+        std::vector<float> out_ref(size_t(n_kv * gh) * n_q * dv, 0.0f);
+        std::vector<float> out_str(out_ref.size(), 0.0f);
+        int rc1 = freerknpu_flash_attn_f16(dev, n_kv, gh, n_q, dk, dv, j_len, q_f16.data(), k_pack.data(),
+                                           vt_pack.data(), nullptr, 0, 256, 0.0f, out_ref.data(), 0, 0);
+        int rc2 = freerknpu_flash_attn_strided(dev, n_kv, gh, n_q, dk, dv, j_len, q_f32.data(), n_q * dk, dk,
+                                               q_scale, k_str.data(), k_h_stride, k_tok_stride, v_str.data(),
+                                               v_h_stride, v_tok_stride, nullptr, 0, 256, 0.0f,
+                                               out_str.data(), 0, 0);
+        if (rc1 == 0 || rc2 == 0) {
+            if (rc1 != 0 || rc2 != 0) {
+                std::fprintf(stderr, "flash_attn_strided rc1=%d rc2=%d\n", rc1, rc2);
+                ok = false;
+            } else {
+                float max_diff = 0.0f;
+                for (size_t i = 0; i < out_ref.size(); ++i)
+                    max_diff = std::max(max_diff, std::fabs(out_ref[i] - out_str[i]));
+                if (max_diff > 1e-3f) {
+                    std::fprintf(stderr, "flash_attn_strided max_diff=%g\n", max_diff);
+                    ok = false;
+                }
+            }
+        }
+    }
     return ok;
 }
 
