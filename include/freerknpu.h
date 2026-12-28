@@ -81,6 +81,19 @@ int freerknpu_ffn_glu_i8(struct freerknpu_device *device, uint32_t m, const floa
                          const struct freerknpu_weight *w_gate, const struct freerknpu_weight *w_up,
                          const struct freerknpu_weight *w_down, int glu_op, float *c);
 
+// Fused FP16 prefill attention for n_kv KV-head groups (each with gh query heads):
+//   Q [n_kv, gh, n_q, dk], K [n_kv, j_len, dk], Vt [n_kv, dv, j_len] (FP16),
+//   optional mask [n_q, mask_stride] (FP16 additive, NULL if none),
+//   causal_base: >= 0 selects pure causal prefix j <= causal_base + qi (ignoring mask), < 0 uses mask,
+//   O written to out[(h * gh + u) * out_h_stride + qi * out_q_stride + d] (FP32; 0 defaults to [n_kv*gh, n_q,
+//   dv]).
+// Returns -ENOTSUP when the active driver or shape cannot use the fused path.
+int freerknpu_flash_attn_f16(struct freerknpu_device *device, uint32_t n_kv, uint32_t gh, uint32_t n_q,
+                             uint32_t dk, uint32_t dv, uint32_t j_len, const uint16_t *q, const uint16_t *k,
+                             const uint16_t *vt, const uint16_t *mask, uint32_t mask_stride,
+                             int32_t causal_base, float logit_softcap, float *out, uint32_t out_h_stride,
+                             uint32_t out_q_stride);
+
 // Thread safety: calls on one device are serialized by an internal lock, so one device
 // may be shared between threads but gains no parallelism. Different devices are
 // independent. close and weight_free must not run concurrently with calls that use
