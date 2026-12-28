@@ -85,6 +85,15 @@ int freerknpu_moe_ffn_glu_i8(struct freerknpu_device *device, uint32_t n_experts
                              const struct freerknpu_weight *const *w_gate,
                              const struct freerknpu_weight *const *w_up,
                              const struct freerknpu_weight *const *w_down, int glu_op, float *const *outputs);
+// Batched multi-token fused GLU FFN across n_experts active experts.
+// Expert e processes m_per_expert[e] rows from inputs[e][m_per_expert[e], K_in]
+// and writes outputs[e][m_per_expert[e], N_out].
+int freerknpu_moe_ffn_glu_batched_i8(struct freerknpu_device *device, uint32_t n_experts,
+                                     const uint32_t *m_per_expert, const float *const *inputs,
+                                     const struct freerknpu_weight *const *w_gate,
+                                     const struct freerknpu_weight *const *w_up,
+                                     const struct freerknpu_weight *const *w_down, int glu_op,
+                                     float *const *outputs);
 
 // Fused FP16 prefill attention for n_kv KV-head groups (each with gh query heads):
 //   Q [n_kv, gh, n_q, dk], K [n_kv, j_len, dk], Vt [n_kv, dv, j_len] (FP16),

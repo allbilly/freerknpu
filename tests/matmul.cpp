@@ -583,9 +583,141 @@ static bool accuracy_i8(freerknpu_device *dev, std::mt19937 &rng) {
                 break;
         }
     }
+    if (ok) {
+        // Batched multi-token MoE FFN with mixed m=1 and SDK padded m_per_expert (up to 64 experts).
+        const uint32_t ne_b = 64;
+        std::vector<uint32_t> m_list(ne_b);
+        std::vector<std::vector<float>> in_b(ne_b), out_b(ne_b), ref_b(ne_b);
+        std::vector<const float *> in_ptrs(ne_b);
+        std::vector<float *> out_ptrs(ne_b);
+        std::vector<const freerknpu_weight *> wg_b(ne_b), wu_b(ne_b), wd_b(ne_b);
+        const uint32_t m_pat[4] = {1u, 5u, 12u, 16u};
+        for (uint32_t e = 0; e < ne_b; ++e) {
+            m_list[e] = m_pat[e & 3u];
+            in_b[e].resize(size_t(m_list[e]) * k_in);
+            out_b[e].resize(size_t(m_list[e]) * n_out);
+            ref_b[e].resize(size_t(m_list[e]) * n_out);
+            for (auto &v : in_b[e])
+                v = 0.05f * float(int(rng() % 21) - 10);
+            in_ptrs[e] = in_b[e].data();
+            out_ptrs[e] = out_b[e].data();
+            wg_b[e] = (e & 1u) ? pwu : pwg;
+            wu_b[e] = (e & 1u) ? pwg : pwu;
+            wd_b[e] = pwd;
+        }
+        if (freerknpu_moe_ffn_glu_batched_i8(dev, ne_b, m_list.data(), in_ptrs.data(), wg_b.data(),
+                                             wu_b.data(), wd_b.data(), FREERKNPU_GLU_SWIGLU,
+                                             out_ptrs.data())) {
+            std::fprintf(stderr, "i8 moe_ffn_glu_batched failed\n");
+            ok = false;
+        }
+        for (uint32_t e = 0; e < 8 && ok; ++e) {
+            if (freerknpu_ffn_glu_i8(dev, m_list[e], in_ptrs[e], wg_b[e], wu_b[e], wd_b[e],
+                                     FREERKNPU_GLU_SWIGLU, ref_b[e].data())) {
+                ok = false;
+                break;
+            }
+            float md = 0.0f;
+            for (size_t i = 0; i < ref_b[e].size(); ++i)
+                md = std::max(md, std::fabs(out_b[e][i] - ref_b[e][i]));
+            if (md > 1e-3f) {
+                std::fprintf(stderr, "i8 moe_ffn_glu_batched e=%u m=%u max_diff=%g\n", e, m_list[e], md);
+                ok = false;
+                break;
+            }
+        }
+    }
     freerknpu_weight_free(dev, pwg);
     freerknpu_weight_free(dev, pwu);
     freerknpu_weight_free(dev, pwd);
+
+    // k > 2048 exercises the 2048-slice gate/up and down k-split at m=128.
+    const uint32_t k2 = 3072, n_ff2 = 256, n_out2 = 128;
+    std::vector<int8_t> wg2(n_ff2 * k2), wu2(n_ff2 * k2), wd2(n_out2 * n_ff2);
+    std::vector<float> sg2(n_ff2, 0.02f), su2(n_ff2, 0.02f), sd2(n_out2, 0.02f);
+    for (auto &v : wg2)
+        v = int8_t(int(rng() % 11) - 5);
+    for (auto &v : wu2)
+        v = int8_t(int(rng() % 11) - 5);
+    for (auto &v : wd2)
+        v = int8_t(int(rng() % 11) - 5);
+    freerknpu_weight *pwg2 = nullptr, *pwu2 = nullptr, *pwd2 = nullptr;
+    if (freerknpu_weight_prepare_i8(dev, n_ff2, k2, wg2.data(), sg2.data(), &pwg2) ||
+        freerknpu_weight_prepare_i8(dev, n_ff2, k2, wu2.data(), su2.data(), &pwu2) ||
+        freerknpu_weight_prepare_i8(dev, n_out2, n_ff2, wd2.data(), sd2.data(), &pwd2)) {
+        freerknpu_weight_free(dev, pwg2);
+        freerknpu_weight_free(dev, pwu2);
+        freerknpu_weight_free(dev, pwd2);
+        return false;
+    }
+    for (uint32_t m : {1u, 128u}) {
+        std::vector<float> a(m * k2), g_ref(m * n_ff2), u_ref(m * n_ff2), ffn_ref(m * n_out2),
+            ffn_got(m * n_out2);
+        for (auto &v : a)
+            v = 0.05f * float(int(rng() % 21) - 10);
+        if (freerknpu_matmul_prepared_i8(dev, m, a.data(), pwg2, g_ref.data()) ||
+            freerknpu_matmul_prepared_i8(dev, m, a.data(), pwu2, u_ref.data()) ||
+            freerknpu_ffn_swiglu_i8(dev, m, a.data(), pwg2, pwu2, pwd2, ffn_got.data()))
+            return false;
+        for (size_t i = 0; i < g_ref.size(); ++i)
+            g_ref[i] = (g_ref[i] / (1.0f + std::exp(-g_ref[i]))) * u_ref[i];
+        if (freerknpu_matmul_prepared_i8(dev, m, g_ref.data(), pwd2, ffn_ref.data()))
+            return false;
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < ffn_ref.size(); ++i)
+            max_diff = std::max(max_diff, std::fabs(ffn_got[i] - ffn_ref[i]));
+        if (max_diff > 1e-2f) {
+            std::fprintf(stderr, "i8 ffn_swiglu k3072 M=%u max_diff=%g\n", m, max_diff);
+            return false;
+        }
+    }
+    freerknpu_weight_free(dev, pwg2);
+    freerknpu_weight_free(dev, pwu2);
+    freerknpu_weight_free(dev, pwd2);
+
+    // n_ff > 4096 exercises the 2048-slice down k-split at m=128.
+    const uint32_t k3 = 128, n_ff3 = 4096, n_out3 = 128;
+    std::vector<int8_t> wg3(n_ff3 * k3), wu3(n_ff3 * k3), wd3(n_out3 * n_ff3);
+    std::vector<float> sg3(n_ff3, 0.02f), su3(n_ff3, 0.02f), sd3(n_out3, 0.02f);
+    for (auto &v : wg3)
+        v = int8_t(int(rng() % 11) - 5);
+    for (auto &v : wu3)
+        v = int8_t(int(rng() % 11) - 5);
+    for (auto &v : wd3)
+        v = int8_t(int(rng() % 11) - 5);
+    freerknpu_weight *pwg3 = nullptr, *pwu3 = nullptr, *pwd3 = nullptr;
+    if (freerknpu_weight_prepare_i8(dev, n_ff3, k3, wg3.data(), sg3.data(), &pwg3) ||
+        freerknpu_weight_prepare_i8(dev, n_ff3, k3, wu3.data(), su3.data(), &pwu3) ||
+        freerknpu_weight_prepare_i8(dev, n_out3, n_ff3, wd3.data(), sd3.data(), &pwd3)) {
+        freerknpu_weight_free(dev, pwg3);
+        freerknpu_weight_free(dev, pwu3);
+        freerknpu_weight_free(dev, pwd3);
+        return false;
+    }
+    for (uint32_t m : {1u, 128u}) {
+        std::vector<float> a(m * k3), g_ref(m * n_ff3), u_ref(m * n_ff3), ffn_ref(m * n_out3),
+            ffn_got(m * n_out3);
+        for (auto &v : a)
+            v = 0.05f * float(int(rng() % 21) - 10);
+        if (freerknpu_matmul_prepared_i8(dev, m, a.data(), pwg3, g_ref.data()) ||
+            freerknpu_matmul_prepared_i8(dev, m, a.data(), pwu3, u_ref.data()) ||
+            freerknpu_ffn_swiglu_i8(dev, m, a.data(), pwg3, pwu3, pwd3, ffn_got.data()))
+            return false;
+        for (size_t i = 0; i < g_ref.size(); ++i)
+            g_ref[i] = (g_ref[i] / (1.0f + std::exp(-g_ref[i]))) * u_ref[i];
+        if (freerknpu_matmul_prepared_i8(dev, m, g_ref.data(), pwd3, ffn_ref.data()))
+            return false;
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < ffn_ref.size(); ++i)
+            max_diff = std::max(max_diff, std::fabs(ffn_got[i] - ffn_ref[i]));
+        if (max_diff > 1e-2f) {
+            std::fprintf(stderr, "i8 ffn_swiglu nff4096 M=%u max_diff=%g\n", m, max_diff);
+            return false;
+        }
+    }
+    freerknpu_weight_free(dev, pwg3);
+    freerknpu_weight_free(dev, pwu3);
+    freerknpu_weight_free(dev, pwd3);
     return ok;
 }
 

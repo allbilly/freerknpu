@@ -3413,6 +3413,423 @@ static int run_moe_ffn_glu_i8_vendor_domain(freerknpu_device *device, int32_t do
     return 0;
 }
 
+template <int GluOp>
+static int run_moe_ffn_glu_batched_i8_vendor_domain(freerknpu_device *device, int32_t domain, uint32_t cnt,
+                                                    const uint32_t *m_per_expert, const float *const *inputs,
+                                                    const freerknpu_weight *const *w_gate,
+                                                    const freerknpu_weight *const *w_up,
+                                                    const freerknpu_weight *const *w_down,
+                                                    float *const *outputs) {
+    const uint32_t k_in = w_gate[0]->k, n_ff = w_gate[0]->n, n_out = w_down[0]->n;
+    const uint32_t kp_in = int8_padded_depth(k_in);
+    const uint32_t kp_dn = int8_padded_depth(n_ff);
+    const uint32_t n_ff_p = align_up(n_ff), n_out_p = align_up(n_out);
+
+    struct expert_meta {
+        uint32_t m_orig, m_pad;
+        bool use_sdk;
+        uint32_t sh_in, sw_in, sdb_in;
+        uint32_t sh_dn, sw_dn, sdb_dn;
+        size_t a_in_off, a_dn_off;
+        size_t c_gu_off, c_dn_off;
+        uint32_t row_off;
+    };
+
+    std::vector<expert_meta> meta(cnt);
+    size_t a_in_total = 0, a_dn_total = 0, c_gu_total = 0, c_dn_total = 0;
+    uint32_t total_rows = 0;
+    for (uint32_t ei = 0; ei < cnt; ++ei) {
+        auto &em = meta[ei];
+        em.m_orig = m_per_expert[ei];
+        em.use_sdk = em.m_orig >= 2u;
+        em.m_pad = em.use_sdk ? std::max<uint32_t>(8u, (em.m_orig + 3u) & ~3u) : 1u;
+        em.sh_in = em.sw_in = em.sdb_in = 0;
+        em.sh_dn = em.sw_dn = em.sdb_dn = 0;
+        if (em.use_sdk) {
+            if (!pick_int8_sdk_hw(em.m_pad, kp_in, em.sh_in, em.sw_in, em.sdb_in) ||
+                !pick_int8_sdk_hw(em.m_pad, kp_dn, em.sh_dn, em.sw_dn, em.sdb_dn))
+                return -EINVAL;
+        }
+        em.a_in_off = a_in_total;
+        em.a_dn_off = a_dn_total;
+        em.c_gu_off = c_gu_total;
+        em.c_dn_off = c_dn_total;
+        em.row_off = total_rows;
+        a_in_total += size_t(em.m_pad) * kp_in;
+        a_dn_total += size_t(em.m_pad) * kp_dn;
+        c_gu_total += size_t(2u) * em.m_pad * n_ff_p;
+        c_dn_total += size_t(em.m_pad) * n_out_p;
+        total_rows += em.m_pad;
+    }
+
+    const uint64_t a_bytes = std::max(uint64_t(a_in_total), uint64_t(a_dn_total));
+    const uint64_t out_gu_bytes = uint64_t(c_gu_total) * sizeof(int32_t);
+    const uint64_t out_dn_bytes = uint64_t(c_dn_total) * sizeof(int32_t);
+    const uint64_t out_max = std::max(out_gu_bytes, out_dn_bytes);
+    if (a_bytes > UINT32_MAX - page_bytes || out_max > UINT32_MAX - page_bytes)
+        return -EOVERFLOW;
+
+    buffer &in_buf = device->input_for(domain);
+    buffer &out_buf = device->output_for(domain);
+    if (int rc = device->prepare_write(in_buf, uint32_t(a_bytes), domain))
+        return rc;
+    if (int rc = device->reserve(out_buf, uint32_t(out_max), false, domain))
+        return rc;
+    if (int rc = device->sync(out_buf, true))
+        return rc;
+
+    std::vector<float> sc_in(total_rows, 0.0f);
+    std::vector<float> sc_mid(total_rows, 0.0f);
+    auto *a_base = static_cast<int8_t *>(in_buf.ptr);
+    const bool inline_cache = fast_cache_enabled;
+
+    int bad_input = 0;
+    FAST_OMP(omp parallel for num_threads(transfer_threads) schedule(dynamic, 1) reduction(| : bad_input) if (cnt > 1))
+    for (uint32_t ei = 0; ei < cnt; ++ei) {
+        const auto &em = meta[ei];
+        const float *x_in = inputs[ei];
+        float inv_rows[128]{};
+        for (uint32_t r = 0; r < em.m_orig; ++r) {
+            float amax = 0.0f;
+            if (!row_amax_finite(x_in + size_t(r) * k_in, k_in, amax)) {
+                bad_input = 1;
+                break;
+            }
+            const float sc = (amax / 127.0f) > 1e-30f ? (amax / 127.0f) : 0.0f;
+            sc_in[em.row_off + r] = sc;
+            inv_rows[r] = sc > 0.0f ? (1.0f / sc) : 0.0f;
+        }
+        if (bad_input)
+            continue;
+        int8_t *dst_a = a_base + em.a_in_off;
+        if (em.use_sdk) {
+            for (uint32_t r0 = 0; r0 < em.m_pad; r0 += 4) {
+                const float *ar[4];
+                float inv4[4];
+                for (uint32_t l = 0; l < 4; ++l) {
+                    const uint32_t rr = r0 + l;
+                    ar[l] = rr < em.m_orig ? (x_in + size_t(rr) * k_in) : x_in;
+                    inv4[l] = rr < em.m_orig ? inv_rows[rr] : 0.0f;
+                }
+                quantize_4rows_sdk(ar, inv4, k_in, kp_in, em.m_pad, r0, dst_a, inline_cache);
+            }
+        } else {
+            quantize_row_1d(x_in, k_in, kp_in, inv_rows[0], dst_a);
+            if (inline_cache) {
+                for (uint32_t off = 0; off < kp_in; off += cache_line_bytes)
+                    cache_line_sync(dst_a + off, true);
+            }
+        }
+    }
+    if (bad_input)
+        return nonfinite_input;
+    if (inline_cache) {
+        CACHE_SYNC();
+    } else {
+        in_buf.active = uint32_t(a_in_total);
+        if (int rc = device->sync(in_buf, true))
+            return rc;
+    }
+
+    auto submit_batch = [&](uint32_t per_core, uint32_t out_cols_p, uint32_t kp, auto get_task) -> int {
+        const uint32_t cores = 3u;
+        const uint32_t ntasks = per_core * cores;
+        buffer &cmd_buf = device->commands.buf;
+        buffer &tsk_buf = device->task_buf;
+        if (int rc = device->reserve(cmd_buf, ntasks * command_bytes, false, domain))
+            return rc;
+        if (int rc = device->reserve(tsk_buf, ntasks * sizeof(vendor_task), true, domain))
+            return rc;
+        memset(device->commands.key, 0, sizeof(device->commands.key));
+        auto *words = static_cast<uint64_t *>(cmd_buf.ptr);
+        auto *descs = static_cast<vendor_task *>(tsk_buf.ptr);
+        for (uint32_t ci = 0, tid = 0; ci < cores; ++ci) {
+            const auto part = split_columns(out_cols_p, ci, cores);
+            for (uint32_t j = 0; j < per_core; ++j, ++tid) {
+                uint32_t m_t = 0, lhs = 0, rhs = 0, dst = 0, sh = 0, sw = 0, sdb = 0;
+                bool sdk = false;
+                get_task(j, part.start, m_t, sdk, sh, sw, sdb, lhs, rhs, dst);
+                const uint32_t cmd_addr = cmd_buf.dma + tid * command_bytes;
+                const uint32_t next_cmd = j + 1 < per_core ? cmd_addr + command_bytes : 0;
+                if (!emit_int8_task(words + size_t(tid) * command_words, m_t, part.width, kp, lhs, rhs, dst,
+                                    next_cmd, false, sdk, sh, sw, sdb, false))
+                    return -EOVERFLOW;
+                vendor_task &desc = descs[tid];
+                desc.flags = 0;
+                desc.op_idx = 0;
+                desc.enable_mask = task_enable_mask;
+                desc.int_mask = task_interrupt_mask;
+                desc.int_clear = task_interrupt_clear;
+                desc.int_status = 0;
+                desc.regcfg_amount = vendor_task_words;
+                desc.regcfg_offset = 0;
+                desc.regcmd_addr = cmd_addr;
+            }
+        }
+        if (int rc = device->sync(cmd_buf, true))
+            return rc;
+        if (int rc = device->sync(tsk_buf, true))
+            return rc;
+        vendor_submit submit{};
+        submit.flags = submit_flags;
+        submit.timeout = submit_timeout_ms;
+        submit.task_number = ntasks;
+        submit.task_obj_addr = tsk_buf.object;
+        submit.iommu_domain_id = uint32_t(domain);
+        submit.core_mask = 7u;
+        submit.fence_fd = -1;
+        for (uint32_t ci = 0; ci < cores; ++ci) {
+            submit.subcore_task[2 + ci].task_start = ci * per_core;
+            submit.subcore_task[2 + ci].task_number = per_core;
+        }
+        if (int rc = drm_ioctl(device->fd, _IOWR('d', 0x41, vendor_submit), &submit)) {
+            device->submit_failed = true;
+            return rc;
+        }
+        if (device->profile)
+            ++device->submissions;
+        return 0;
+    };
+
+    // Stage 1: all active experts' gate and up projections in one 3-core submit.
+    if (int rc = submit_batch(2u * cnt, n_ff_p, kp_in,
+                              [&](uint32_t j, uint32_t col, uint32_t &m_t, bool &sdk, uint32_t &sh,
+                                  uint32_t &sw, uint32_t &sdb, uint32_t &lhs, uint32_t &rhs, uint32_t &dst) {
+                                  const uint32_t ei = j >> 1;
+                                  const bool is_up = (j & 1u) != 0;
+                                  const auto &em = meta[ei];
+                                  const freerknpu_weight *wt = is_up ? w_up[ei] : w_gate[ei];
+                                  m_t = em.m_pad;
+                                  sdk = em.use_sdk;
+                                  sh = em.sh_in;
+                                  sw = em.sw_in;
+                                  sdb = em.sdb_in;
+                                  lhs = in_buf.dma + uint32_t(em.a_in_off);
+                                  rhs = wt->strips[0].dma + col * kp_in;
+                                  const size_t dst_el = em.c_gu_off +
+                                                        (is_up ? size_t(em.m_pad) * n_ff_p : 0u) +
+                                                        (sdk ? size_t(col) * em.m_pad : size_t(col));
+                                  dst = out_buf.dma + uint32_t(dst_el * sizeof(int32_t));
+                              }))
+        return rc;
+
+    if (!inline_cache) {
+        out_buf.active = uint32_t(out_gu_bytes);
+        if (int rc = device->sync(out_buf, false)) {
+            device->submit_failed = true;
+            return rc;
+        }
+    }
+
+    const auto *c_out = static_cast<const int32_t *>(out_buf.ptr);
+    FAST_OMP(omp parallel num_threads(transfer_threads) if (cnt > 1)) {
+        alignas(16) float act4[4][int8_max_slice_k];
+        FAST_OMP(omp for schedule(dynamic, 1))
+        for (uint32_t ei = 0; ei < cnt; ++ei) {
+            const auto &em = meta[ei];
+            const int32_t *pg_base = c_out + em.c_gu_off;
+            const int32_t *pu_base = pg_base + size_t(em.m_pad) * n_ff_p;
+            const float *wg = w_gate[ei]->scales.empty() ? nullptr : w_gate[ei]->scales.data();
+            const float *wu = w_up[ei]->scales.empty() ? nullptr : w_up[ei]->scales.data();
+            int8_t *dst_a = a_base + em.a_dn_off;
+            if (inline_cache) {
+                cache_range_sync(const_cast<int32_t *>(pg_base),
+                                 uint32_t(size_t(2u) * em.m_pad * n_ff_p * sizeof(int32_t)), false);
+            }
+            if (em.use_sdk) {
+                for (uint32_t r0 = 0; r0 < em.m_pad; r0 += 4) {
+                    const uint32_t r_valid = r0 < em.m_orig ? min_u32(4u, em.m_orig - r0) : 0u;
+                    float mv[4] = {};
+                    if (r_valid > 0) {
+                        const float s0_in = sc_in[em.row_off + r0 + 0];
+                        const float s1_in = sc_in[em.row_off + r0 + 1];
+                        const float s2_in = sc_in[em.row_off + r0 + 2];
+                        const float s3_in = sc_in[em.row_off + r0 + 3];
+                        uint32_t col = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                        const float32x4_t vs0 = vdupq_n_f32(s0_in), vs1 = vdupq_n_f32(s1_in);
+                        const float32x4_t vs2 = vdupq_n_f32(s2_in), vs3 = vdupq_n_f32(s3_in);
+                        float32x4_t vm0 = vdupq_n_f32(0.0f), vm1 = vdupq_n_f32(0.0f);
+                        float32x4_t vm2 = vdupq_n_f32(0.0f), vm3 = vdupq_n_f32(0.0f);
+                        for (; col + 4 <= n_ff; col += 4) {
+                            const float32x4_t vwg = wg ? vld1q_f32(wg + col) : vdupq_n_f32(1.0f);
+                            const float32x4_t vwu = wu ? vld1q_f32(wu + col) : vdupq_n_f32(1.0f);
+                            const size_t base_off = (size_t(col >> 2) * em.m_pad + r0) * 4;
+                            const int32_t *pg = pg_base + base_off;
+                            const int32_t *pu = pu_base + base_off;
+                            float32x4_t r_0 = glu_mul_f32x4<GluOp>(
+                                vmulq_f32(vcvtq_f32_s32(vld1q_s32(pg + 0)), vmulq_f32(vs0, vwg)),
+                                vmulq_f32(vcvtq_f32_s32(vld1q_s32(pu + 0)), vmulq_f32(vs0, vwu)));
+                            float32x4_t r_1 = glu_mul_f32x4<GluOp>(
+                                vmulq_f32(vcvtq_f32_s32(vld1q_s32(pg + 4)), vmulq_f32(vs1, vwg)),
+                                vmulq_f32(vcvtq_f32_s32(vld1q_s32(pu + 4)), vmulq_f32(vs1, vwu)));
+                            float32x4_t r_2 = glu_mul_f32x4<GluOp>(
+                                vmulq_f32(vcvtq_f32_s32(vld1q_s32(pg + 8)), vmulq_f32(vs2, vwg)),
+                                vmulq_f32(vcvtq_f32_s32(vld1q_s32(pu + 8)), vmulq_f32(vs2, vwu)));
+                            float32x4_t r_3 = glu_mul_f32x4<GluOp>(
+                                vmulq_f32(vcvtq_f32_s32(vld1q_s32(pg + 12)), vmulq_f32(vs3, vwg)),
+                                vmulq_f32(vcvtq_f32_s32(vld1q_s32(pu + 12)), vmulq_f32(vs3, vwu)));
+                            vst1q_f32(act4[0] + col, r_0);
+                            vst1q_f32(act4[1] + col, r_1);
+                            vst1q_f32(act4[2] + col, r_2);
+                            vst1q_f32(act4[3] + col, r_3);
+                            vm0 = vmaxq_f32(vm0, vabsq_f32(r_0));
+                            vm1 = vmaxq_f32(vm1, vabsq_f32(r_1));
+                            vm2 = vmaxq_f32(vm2, vabsq_f32(r_2));
+                            vm3 = vmaxq_f32(vm3, vabsq_f32(r_3));
+                        }
+                        mv[0] = vmaxvq_f32(vm0);
+                        mv[1] = vmaxvq_f32(vm1);
+                        mv[2] = vmaxvq_f32(vm2);
+                        mv[3] = vmaxvq_f32(vm3);
+#endif
+                        for (; col < n_ff; ++col) {
+                            const size_t off_el = (size_t(col >> 2) * em.m_pad + r0) * 4 + (col & 3u);
+                            const float wgc = wg ? wg[col] : 1.0f, wuc = wu ? wu[col] : 1.0f;
+                            for (uint32_t l = 0; l < 4; ++l) {
+                                const float sin_l = sc_in[em.row_off + r0 + l];
+                                float g = float(pg_base[off_el + size_t(l) * 4]) * (sin_l * wgc);
+                                float u = float(pu_base[off_el + size_t(l) * 4]) * (sin_l * wuc);
+                                float v = glu_mul_scalar<GluOp>(g, u);
+                                act4[l][col] = v;
+                                mv[l] = std::max(mv[l], std::fabs(v));
+                            }
+                        }
+                    } else {
+                        memset(act4[0], 0, size_t(n_ff) * sizeof(float));
+                    }
+                    float inv_q[4]{};
+                    const float *ar[4] = {act4[0], act4[1], act4[2], act4[3]};
+                    for (uint32_t l = 0; l < 4; ++l) {
+                        if (r0 + l >= em.m_orig) {
+                            ar[l] = act4[0];
+                            sc_mid[em.row_off + r0 + l] = 0.0f;
+                            inv_q[l] = 0.0f;
+                            continue;
+                        }
+                        const float sc = mv[l] / 127.0f;
+                        if (sc > 1e-30f) {
+                            sc_mid[em.row_off + r0 + l] = sc;
+                            inv_q[l] = 1.0f / sc;
+                        } else {
+                            sc_mid[em.row_off + r0 + l] = 0.0f;
+                            inv_q[l] = 0.0f;
+                        }
+                    }
+                    quantize_4rows_sdk(ar, inv_q, n_ff, kp_dn, em.m_pad, r0, dst_a, inline_cache);
+                }
+            } else {
+                const float sin0 = sc_in[em.row_off];
+                float amax = 0.0f;
+                uint32_t col = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                const float32x4_t vsa = vdupq_n_f32(sin0);
+                float32x4_t vm0 = vdupq_n_f32(0.0f), vm1 = vdupq_n_f32(0.0f);
+                for (; col + 8 <= n_ff; col += 8) {
+                    const float32x4_t vwg0 = wg ? vld1q_f32(wg + col) : vdupq_n_f32(1.0f);
+                    const float32x4_t vwu0 = wu ? vld1q_f32(wu + col) : vdupq_n_f32(1.0f);
+                    const float32x4_t vwg1 = wg ? vld1q_f32(wg + col + 4) : vdupq_n_f32(1.0f);
+                    const float32x4_t vwu1 = wu ? vld1q_f32(wu + col + 4) : vdupq_n_f32(1.0f);
+                    float32x4_t r0 = glu_mul_f32x4<GluOp>(
+                        vmulq_f32(vcvtq_f32_s32(vld1q_s32(pg_base + col)), vmulq_f32(vsa, vwg0)),
+                        vmulq_f32(vcvtq_f32_s32(vld1q_s32(pu_base + col)), vmulq_f32(vsa, vwu0)));
+                    float32x4_t r1 = glu_mul_f32x4<GluOp>(
+                        vmulq_f32(vcvtq_f32_s32(vld1q_s32(pg_base + col + 4)), vmulq_f32(vsa, vwg1)),
+                        vmulq_f32(vcvtq_f32_s32(vld1q_s32(pu_base + col + 4)), vmulq_f32(vsa, vwu1)));
+                    vst1q_f32(act4[0] + col, r0);
+                    vst1q_f32(act4[0] + col + 4, r1);
+                    vm0 = vmaxq_f32(vm0, vabsq_f32(r0));
+                    vm1 = vmaxq_f32(vm1, vabsq_f32(r1));
+                }
+                amax = vmaxvq_f32(vmaxq_f32(vm0, vm1));
+#endif
+                for (; col < n_ff; ++col) {
+                    float g = float(pg_base[col]) * (sin0 * (wg ? wg[col] : 1.0f));
+                    float u = float(pu_base[col]) * (sin0 * (wu ? wu[col] : 1.0f));
+                    float v = glu_mul_scalar<GluOp>(g, u);
+                    act4[0][col] = v;
+                    amax = std::max(amax, std::fabs(v));
+                }
+                const float sc = amax / 127.0f;
+                const float inv = sc > 1e-30f ? (1.0f / sc) : 0.0f;
+                sc_mid[em.row_off] = sc > 1e-30f ? sc : 0.0f;
+                quantize_row_1d(act4[0], n_ff, kp_dn, inv, dst_a);
+                if (inline_cache) {
+                    for (uint32_t off = 0; off < kp_dn; off += cache_line_bytes)
+                        cache_line_sync(dst_a + off, true);
+                }
+            }
+        }
+    }
+    if (inline_cache) {
+        CACHE_SYNC();
+    } else {
+        in_buf.active = uint32_t(a_dn_total);
+        if (int rc = device->sync(in_buf, true))
+            return rc;
+    }
+
+    // Stage 2: all active experts' down projections in one 3-core submit.
+    if (int rc = submit_batch(cnt, n_out_p, kp_dn,
+                              [&](uint32_t ei, uint32_t col, uint32_t &m_t, bool &sdk, uint32_t &sh,
+                                  uint32_t &sw, uint32_t &sdb, uint32_t &lhs, uint32_t &rhs, uint32_t &dst) {
+                                  const auto &em = meta[ei];
+                                  m_t = em.m_pad;
+                                  sdk = em.use_sdk;
+                                  sh = em.sh_dn;
+                                  sw = em.sw_dn;
+                                  sdb = em.sdb_dn;
+                                  lhs = in_buf.dma + uint32_t(em.a_dn_off);
+                                  rhs = w_down[ei]->strips[0].dma + col * kp_dn;
+                                  const size_t dst_el =
+                                      em.c_dn_off + (sdk ? size_t(col) * em.m_pad : size_t(col));
+                                  dst = out_buf.dma + uint32_t(dst_el * sizeof(int32_t));
+                              }))
+        return rc;
+
+    if (!inline_cache) {
+        out_buf.active = uint32_t(out_dn_bytes);
+        if (int rc = device->sync(out_buf, false)) {
+            device->submit_failed = true;
+            return rc;
+        }
+    }
+
+    const auto *c_out_dn = static_cast<const int32_t *>(out_buf.ptr);
+    FAST_OMP(omp parallel for num_threads(transfer_threads) schedule(dynamic, 1) if (cnt > 1))
+    for (uint32_t ei = 0; ei < cnt; ++ei) {
+        const auto &em = meta[ei];
+        const int32_t *src = c_out_dn + em.c_dn_off;
+        const float *ws_dn = w_down[ei]->scales.empty() ? nullptr : w_down[ei]->scales.data();
+        if (inline_cache) {
+            cache_range_sync(const_cast<int32_t *>(src),
+                             uint32_t(size_t(em.m_pad) * n_out_p * sizeof(int32_t)), false);
+        }
+        if (em.use_sdk) {
+            for (uint32_t r = 0; r < em.m_orig; ++r) {
+                const float sa = sc_mid[em.row_off + r];
+                float *dst_r = outputs[ei] + size_t(r) * n_out;
+                uint32_t col = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                const float32x4_t vsa = vdupq_n_f32(sa);
+                for (; col + 4 <= n_out; col += 4) {
+                    const float32x4_t vw = ws_dn ? vld1q_f32(ws_dn + col) : vdupq_n_f32(1.0f);
+                    const int32_t *p = src + (size_t(col >> 2) * em.m_pad + r) * 4;
+                    vst1q_f32(dst_r + col, vmulq_f32(vcvtq_f32_s32(vld1q_s32(p)), vmulq_f32(vsa, vw)));
+                }
+#endif
+                for (; col < n_out; ++col) {
+                    const size_t off_el = (size_t(col >> 2) * em.m_pad + r) * 4 + (col & 3u);
+                    dst_r[col] = float(src[off_el]) * (sa * (ws_dn ? ws_dn[col] : 1.0f));
+                }
+            }
+        } else {
+            dequant_row_1d(&src, 1, &sc_mid[em.row_off], ws_dn, outputs[ei], n_out, false);
+        }
+    }
+    return 0;
+}
+
 static int run_i8_rocket(freerknpu_device *device, uint32_t m_batch, uint32_t n, uint32_t k,
                          const float *a_batch, const int8_t *w, const freerknpu_weight *packed,
                          const float *w_scale, float *c_batch) {
@@ -3974,6 +4391,138 @@ int freerknpu_moe_ffn_glu_i8(freerknpu_device *device, uint32_t n_experts, const
                                                                                      bu, bd, bo)
                          : run_moe_ffn_glu_i8_vendor_domain<FREERKNPU_GLU_SWIGLU>(device, dom, cnt, a, bg, bu,
                                                                                   bd, bo);
+                if (device->lock_per_submit) {
+                    int unlock_rc = lock_fd(device->fd, LOCK_UN);
+                    if (!rc && unlock_rc)
+                        rc = unlock_rc;
+                }
+                device->failed = rc < 0;
+                if (!rc && device->profile)
+                    device->matmuls += 3u * cnt;
+            }
+            if (rc)
+                return rc == nonfinite_input ? -ERANGE : rc;
+        } catch (const std::bad_alloc &) {
+            return -ENOMEM;
+        } catch (...) {
+            return -EIO;
+        }
+    }
+    return 0;
+}
+
+int freerknpu_moe_ffn_glu_batched_i8(freerknpu_device *device, uint32_t n_experts,
+                                     const uint32_t *m_per_expert, const float *const *inputs,
+                                     const freerknpu_weight *const *w_gate,
+                                     const freerknpu_weight *const *w_up,
+                                     const freerknpu_weight *const *w_down, int glu_op,
+                                     float *const *outputs) {
+    if (!device || !n_experts || !m_per_expert || !inputs || !w_gate || !w_up || !w_down || !outputs ||
+        (glu_op != FREERKNPU_GLU_SWIGLU && glu_op != FREERKNPU_GLU_GEGLU &&
+         glu_op != FREERKNPU_GLU_GEGLU_ERF))
+        return -EINVAL;
+    const uint32_t k_in = w_gate[0] ? w_gate[0]->k : 0;
+    const uint32_t n_ff = w_gate[0] ? w_gate[0]->n : 0;
+    const uint32_t n_out = w_down[0] ? w_down[0]->n : 0;
+    for (uint32_t e = 0; e < n_experts; ++e) {
+        if (!m_per_expert[e] || !inputs[e] || !w_gate[e] || !w_up[e] || !w_down[e] || !outputs[e] ||
+            w_gate[e]->dev != device || w_up[e]->dev != device || w_down[e]->dev != device ||
+            !w_gate[e]->int8 || !w_up[e]->int8 || !w_down[e]->int8 || w_gate[e]->k != k_in ||
+            w_up[e]->k != k_in || w_gate[e]->n != n_ff || w_up[e]->n != n_ff || w_down[e]->k != n_ff ||
+            w_down[e]->n != n_out || !freerknpu_supports_matmul(m_per_expert[e], n_ff, k_in) ||
+            !freerknpu_supports_matmul(m_per_expert[e], n_out, n_ff))
+            return -EINVAL;
+    }
+
+    const uint32_t kp_in = int8_padded_depth(k_in);
+    const uint32_t kp_dn = int8_padded_depth(n_ff);
+    const uint32_t kp_max = std::max(kp_in, kp_dn);
+    const uint32_t max_m = min_u32(128u, (262144u / kp_max) & ~3u);
+    const uint32_t n_ff_p = align_up(n_ff), n_out_p = align_up(n_out);
+    const bool shape_ok = !device->use_rocket && k_in <= int8_max_slice_k && n_ff <= int8_max_slice_k &&
+                          n_ff_p >= 96u && n_out_p >= 96u && n_ff_p <= 12288u && n_out_p <= 12288u &&
+                          split_columns(n_ff_p, 2, 3).width <= 4096u &&
+                          split_columns(n_out_p, 2, 3).width <= 4096u && max_m >= 8u;
+    if (!shape_ok) {
+        for (uint32_t e = 0; e < n_experts; ++e) {
+            if (int rc = freerknpu_ffn_glu_i8(device, m_per_expert[e], inputs[e], w_gate[e], w_up[e],
+                                              w_down[e], glu_op, outputs[e]))
+                return rc;
+        }
+        return 0;
+    }
+
+    std::vector<uint8_t> done(n_experts, 0);
+    for (uint32_t e0 = 0; e0 < n_experts; ++e0) {
+        if (done[e0])
+            continue;
+        const int32_t dom = w_gate[e0]->domain;
+        const auto can_batch = [&](uint32_t e) {
+            return m_per_expert[e] <= max_m && w_gate[e]->domain == dom && w_up[e]->domain == dom &&
+                   w_down[e]->domain == dom && n_ff <= w_gate[e]->i8_strip_n && n_ff <= w_up[e]->i8_strip_n &&
+                   n_out <= w_down[e]->i8_strip_n;
+        };
+        if (!can_batch(e0)) {
+            if (int rc = freerknpu_ffn_glu_i8(device, m_per_expert[e0], inputs[e0], w_gate[e0], w_up[e0],
+                                              w_down[e0], glu_op, outputs[e0]))
+                return rc;
+            done[e0] = 1;
+            continue;
+        }
+        uint32_t bm[64];
+        const float *bi[64];
+        const freerknpu_weight *bg[64], *bu[64], *bd[64];
+        float *bo[64];
+        uint32_t cnt = 0;
+        uint64_t batch_rows = 0;
+        const uint64_t row_out_bytes = uint64_t(std::max(2u * n_ff_p, n_out_p)) * sizeof(int32_t);
+        for (uint32_t e = e0; e < n_experts && cnt < 64u; ++e) {
+            if (done[e] || !can_batch(e))
+                continue;
+            const uint32_t mp =
+                m_per_expert[e] >= 2u ? std::max<uint32_t>(8u, (m_per_expert[e] + 3u) & ~3u) : 1u;
+            if (cnt > 0 && ((batch_rows + mp) * kp_max > 16u * 1024u * 1024u ||
+                            (batch_rows + mp) * row_out_bytes > 32u * 1024u * 1024u))
+                break;
+            bm[cnt] = m_per_expert[e];
+            bi[cnt] = inputs[e];
+            bg[cnt] = w_gate[e];
+            bu[cnt] = w_up[e];
+            bd[cnt] = w_down[e];
+            bo[cnt] = outputs[e];
+            ++cnt;
+            batch_rows += mp;
+            done[e] = 1;
+        }
+        if (cnt == 1u) {
+            if (int rc = freerknpu_ffn_glu_i8(device, bm[0], bi[0], bg[0], bu[0], bd[0], glu_op, bo[0]))
+                return rc;
+            continue;
+        }
+        try {
+            int rc = 0;
+            {
+                std::lock_guard<std::mutex> guard(device->lock);
+                if (device->failed)
+                    return -EIO;
+                if (device->lock_per_submit) {
+                    std::lock_guard<std::mutex> session_guard(vendor_session_lock);
+                    if (exclusive_sessions)
+                        return -EBUSY;
+                }
+                shared_submit_guard submit_guard;
+                if (device->lock_per_submit) {
+                    if ((rc = submit_guard.acquire()) || (rc = lock_fd(device->fd, LOCK_EX)))
+                        return rc;
+                }
+                rc = glu_op == FREERKNPU_GLU_GEGLU
+                         ? run_moe_ffn_glu_batched_i8_vendor_domain<FREERKNPU_GLU_GEGLU>(device, dom, cnt, bm,
+                                                                                         bi, bg, bu, bd, bo)
+                     : glu_op == FREERKNPU_GLU_GEGLU_ERF
+                         ? run_moe_ffn_glu_batched_i8_vendor_domain<FREERKNPU_GLU_GEGLU_ERF>(
+                               device, dom, cnt, bm, bi, bg, bu, bd, bo)
+                         : run_moe_ffn_glu_batched_i8_vendor_domain<FREERKNPU_GLU_SWIGLU>(
+                               device, dom, cnt, bm, bi, bg, bu, bd, bo);
                 if (device->lock_per_submit) {
                     int unlock_rc = lock_fd(device->fd, LOCK_UN);
                     if (!rc && unlock_rc)
