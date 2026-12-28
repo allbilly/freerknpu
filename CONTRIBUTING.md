@@ -162,6 +162,19 @@ that policy for the matching run. The `rocket-patched` job label alone
 does not establish synchronous decode support. The NPU sample reports
 completed synchronous batches and scheduled fallbacks when supported.
 
+Both boards also run `bash scripts/ci_whisper.sh rocket` (use `rknpu` on the
+vendor board) after Vulkan. Run `scripts/ci_build.sh` first for the release
+install. This check builds unmodified whisper.cpp `c331e9c` and a separate
+dynamic FreeRKNPU plugin from llama.cpp PR #35856 at `e1970a9`. It uses the
+test dependency provider for the PR's 0.3.0 request. Source archives and the
+base.en model are checksum-verified under `~/.cache/freerknpu/whisper`.
+
+The same `whisper-cli` transcribes `samples/jfk.wav` on CPU and then with
+`GGML_BACKEND_PATH` pointing to the plugin. Both must match the reference
+words ignoring case, punctuation and spacing. The second run must record
+matmuls and submissions on the requested driver. Encode and total times are
+single samples on cores 4–7, with no performance threshold.
+
 After CPU/NPU measurements, both boards run `scripts/ci_vulkan.sh` with the
 matrix driver. It uses the paired build's llama-bench and builds the Vulkan
 plugin from the same adapter SHA. Each run extracts its dependencies into

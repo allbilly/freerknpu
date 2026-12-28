@@ -76,6 +76,7 @@ jobs:
           [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid llama.cpp SHA"; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "baseline=$BASELINE_SHA" >> "$GITHUB_OUTPUT"
+          echo "Whisper check on both boards: [whisper.cpp c331e9c](https://github.com/ggml-org/whisper.cpp/commit/c331e9ca30b539cb5104150cabd654b6d6cd011c), [PR #35856 plugin e1970a9](https://github.com/allbilly/llama.cpp/commit/e1970a9b19026d492eccbe6c8d95d17fd7a1d717)." >> "$GITHUB_STEP_SUMMARY"
           echo "Review [FreeRKNPU $TEST_SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$TEST_SHA) and [llama.cpp $sha]($GITHUB_SERVER_URL/allbilly/llama.cpp/commit/$sha) before approving both boards." >> "$GITHUB_STEP_SUMMARY"
           if [[ $BASELINE_SHA != "$sha" ]]; then
             echo "Also review [baseline adapter $BASELINE_SHA]($GITHUB_SERVER_URL/allbilly/llama.cpp/commit/$BASELINE_SHA) for the ops smoke test on both boards." >> "$GITHUB_STEP_SUMMARY"
@@ -223,6 +224,10 @@ jobs:
         id: vulkan
         timeout-minutes: 35
         run: bash scripts/ci_vulkan.sh "${{ matrix.driver }}"
+      - name: Verify whisper.cpp transcription with the llama.cpp PR plugin
+        id: whisper
+        timeout-minutes: 15
+        run: GITHUB_STEP_SUMMARY="$REPORT_DIR/whisper" bash scripts/ci_whisper.sh "${{ matrix.driver }}"
       - name: Summarize hardware results
         if: ${{ !cancelled() && steps.revision.outcome == 'success' }}
         env:
@@ -264,6 +269,12 @@ jobs:
             if [[ -s $REPORT_DIR/details ]]; then cat "$REPORT_DIR/details"; fi
             echo
             echo "</details>"
+            if [[ ${{ steps.whisper.outcome }} == success ]]; then
+              cat "$REPORT_DIR/whisper"
+            else
+              echo
+              echo "Whisper check: ${{ steps.whisper.outcome }}. See the hardware logs."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Require performance gate
         # A failed prerequisite already fails the job. Still enforce an unexpected
@@ -303,6 +314,7 @@ jobs:
             .ci/build/bench-*.log
             .ci/build/perf-*.tsv
             .ci/llama-*.log
+            .ci/whisper-*.log
             .ci/perf-*.log
             .ci/perf-step.log
             .ci/diagnostics
