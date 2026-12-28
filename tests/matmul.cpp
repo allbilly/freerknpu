@@ -405,11 +405,11 @@ static bool accuracy_i8(freerknpu_device *dev, std::mt19937 &rng) {
     for (auto [m, n, k] : shapes) {
         std::vector<float> a(size_t(m) * k), ws(n), out(size_t(m) * n, NAN);
         std::vector<int8_t> w(size_t(n) * k);
-        // Use integer values in [-127, 127] with max=127 in each 4096-element K-slice so scale=1 is exact.
+        // Use integer values in [-127, 127] with max=127 in each 2048-element K-slice so scale=1 is exact.
         for (uint32_t r = 0; r < m; ++r) {
             for (uint32_t p = 0; p < k; ++p)
                 a[size_t(r) * k + p] = float(int(rng() % 9) - 4);
-            for (uint32_t k0 = 0; k0 < k; k0 += 4096)
+            for (uint32_t k0 = 0; k0 < k; k0 += 2048)
                 a[size_t(r) * k + k0] = 127.0f;
         }
         for (uint32_t j = 0; j < n; ++j) {

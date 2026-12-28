@@ -1680,8 +1680,17 @@ void freerknpu_weight_free(freerknpu_device *device, freerknpu_weight *weight) {
 
 // --- INT8 W8A8 matmul ---
 
-static constexpr uint32_t int8_max_slice_k = 4096;
+static constexpr uint32_t int8_max_slice_k = 2048;
+static constexpr uint32_t int8_max_slices = 8;
 static constexpr uint32_t int8_max_output_bytes = 32u << 20;
+
+static uint32_t int8_slice_k(uint32_t k) {
+    if (k == 2304u)
+        return 1152u;
+    if (k == 6400u)
+        return 1280u;
+    return int8_max_slice_k;
+}
 
 static uint32_t int8_padded_depth(uint32_t k) {
     switch (k) {
@@ -1924,7 +1933,7 @@ static void dequant_row_1d(const int32_t *const srcs[], uint32_t nk, const float
             vst1q_f32(dst + j, v);
         }
     } else {
-        float32x4_t vsa[4];
+        float32x4_t vsa[int8_max_slices];
         for (uint32_t ki = 0; ki < nk; ++ki)
             vsa[ki] = vdupq_n_f32(sa[ki]);
         for (; j + 4 <= cols; j += 4) {
@@ -1949,8 +1958,9 @@ static void dequant_row_1d(const int32_t *const srcs[], uint32_t nk, const float
     }
 }
 
-static void dequant_4rows_sdk(const int32_t *const srcs[], uint32_t nk, const float sa[4][4], const float *ws,
-                              float *const drow[4], uint32_t mr, uint32_t rb, uint32_t cols, bool acc) {
+static void dequant_4rows_sdk(const int32_t *const srcs[], uint32_t nk, const float sa[int8_max_slices][4],
+                              const float *ws, float *const drow[4], uint32_t mr, uint32_t rb, uint32_t cols,
+                              bool acc) {
     uint32_t c = 0;
 #if defined(__aarch64__) && defined(__ARM_NEON)
     const size_t step = size_t(mr) * 4;
@@ -2052,7 +2062,8 @@ static int pack_weights_i8(submit_context &ctx, buffer &buf, uint32_t n, uint32_
 static uint32_t int8_bo_strip_n(bool use_rocket, uint32_t k) {
     if (use_rocket)
         return 12288u;
-    const uint32_t max_kp = k > int8_max_slice_k ? int8_max_slice_k : int8_padded_depth(k);
+    const uint32_t sk = int8_slice_k(k);
+    const uint32_t max_kp = k > sk ? sk : int8_padded_depth(k);
     const uint32_t units = (512u << 20) / (24384u * max_kp);
     return std::max(1u, units) * 24384u;
 }
@@ -2064,8 +2075,8 @@ struct i8_ktile {
 
 static int quantize_i8_vendor_input(freerknpu_device *device, buffer &in_buf, int32_t domain,
                                     uint32_t m_batch, uint32_t k, const float *a_batch,
-                                    const i8_ktile ktiles[4], uint32_t nk, uint32_t max_kp, uint32_t max_m,
-                                    size_t a_total, bool use_sdk, float *scales_a) {
+                                    const i8_ktile ktiles[int8_max_slices], uint32_t nk, uint32_t max_kp,
+                                    uint32_t max_m, size_t a_total, bool use_sdk, float *scales_a) {
     if (int rc = device->prepare_write(in_buf, uint32_t(a_total), domain))
         return rc;
     auto *a_base = static_cast<int8_t *>(in_buf.ptr);
@@ -2171,14 +2182,14 @@ static void dequant_i8_vendor_sdk_blk(const int32_t *c_out, const i8_part_slice 
         }
         CACHE_SYNC();
     }
-    float sa[4][4];
+    float sa[int8_max_slices][4];
     for (uint32_t local_ki = 0; local_ki < ki_cnt; ++local_ki)
         for (uint32_t l = 0; l < 4; ++l)
             sa[local_ki][l] = scales_a[size_t(ki_beg + local_ki) * m_batch + r_abs + l];
     float *drow[4];
     for (uint32_t l = 0; l < 4; ++l)
         drow[l] = c_batch + size_t(r_abs + l) * n_stride + col_base;
-    const int32_t *srcs[4];
+    const int32_t *srcs[int8_max_slices];
     for (size_t pi = 0; pi < slices_per_rk; ++pi) {
         const auto &ps0 = slices[base_s + pi];
         if (ps0.col_off >= chunk_n)
@@ -2207,7 +2218,7 @@ static void dequant_i8_vendor_item(const int32_t *c_out, const i8_part_slice *sl
                                       acc);
         }
     } else if (m_batch == 1) {
-        float sa[4];
+        float sa[int8_max_slices];
         for (uint32_t local_ki = 0; local_ki < ki_cnt; ++local_ki)
             sa[local_ki] = scales_a[size_t(ki_beg + local_ki) * m_batch];
         float *drow = c_batch + col_base;
@@ -2217,7 +2228,7 @@ static void dequant_i8_vendor_item(const int32_t *c_out, const i8_part_slice *sl
             if (ps0.col_off >= chunk_n)
                 continue;
             const uint32_t cols = min_u32(ps0.width, chunk_n - ps0.col_off);
-            const int32_t *srcs[4];
+            const int32_t *srcs[int8_max_slices];
             for (uint32_t local_ki = 0; local_ki < ki_cnt; ++local_ki)
                 srcs[local_ki] = c_out + slices[local_ki * slices_per_rk + pi].c_off;
             if (inline_inval) {
@@ -2236,11 +2247,11 @@ static void dequant_i8_vendor_item(const int32_t *c_out, const i8_part_slice *sl
         FAST_OMP(omp parallel for num_threads(transfer_threads) if (m_batch > 1 && size_t(m_batch) * chunk_n >= 16384u))
         for (uint32_t r_abs = 0; r_abs < m_batch; ++r_abs) {
             const uint32_t ri = r_abs / max_m, r = r_abs % max_m;
-            float sa[4];
+            float sa[int8_max_slices];
             for (uint32_t local_ki = 0; local_ki < ki_cnt; ++local_ki)
                 sa[local_ki] = scales_a[size_t(ki_beg + local_ki) * m_batch + r_abs];
             float *drow = c_batch + size_t(r_abs) * n_stride + col_base;
-            const int32_t *srcs[4];
+            const int32_t *srcs[int8_max_slices];
             const size_t base_s = size_t(ri) * ki_cnt * slices_per_rk;
             for (size_t pi = 0; pi < slices_per_rk; ++pi) {
                 const auto &ps0 = slices[base_s + pi];
@@ -2261,13 +2272,14 @@ static void dequant_i8_vendor_item(const int32_t *c_out, const i8_part_slice *sl
 static int run_i8_vendor(freerknpu_device *device, uint32_t m_batch, uint32_t n, uint32_t k,
                          const float *a_batch, const int8_t *w, const freerknpu_weight *packed,
                          const float *w_scale, float *c_batch) {
-    const uint32_t nk = 1u + (k - 1u) / int8_max_slice_k;
-    i8_ktile ktiles[4]{};
+    const uint32_t sk = int8_slice_k(k);
+    const uint32_t nk = 1u + (k - 1u) / sk;
+    i8_ktile ktiles[int8_max_slices]{};
     uint32_t max_kp = 0;
     size_t a_total = 0;
     for (uint32_t ki = 0; ki < nk; ++ki) {
-        const uint32_t k0 = ki * int8_max_slice_k;
-        const uint32_t kl = min_u32(int8_max_slice_k, k - k0);
+        const uint32_t k0 = ki * sk;
+        const uint32_t kl = min_u32(sk, k - k0);
         const uint32_t kp = int8_padded_depth(kl);
         ktiles[ki] = {k0, kl, kp, a_total};
         max_kp = std::max(max_kp, kp);
@@ -2323,7 +2335,7 @@ static int run_i8_vendor(freerknpu_device *device, uint32_t m_batch, uint32_t n,
             for (uint32_t kp_idx = 0; kp_idx < k_passes; ++kp_idx) {
                 const uint32_t ki_beg = packed ? 0u : kp_idx;
                 const uint32_t ki_cnt = packed ? nk : 1u;
-                uint32_t w_dma[4]{};
+                uint32_t w_dma[int8_max_slices]{};
                 if (packed) {
                     for (uint32_t ki = 0; ki < nk; ++ki)
                         w_dma[ki] = packed->strips[ki * n_bo_strips + bs].dma + ch_off * ktiles[ki].k_pad;
@@ -2498,10 +2510,10 @@ static int run_i8_vendor(freerknpu_device *device, uint32_t m_batch, uint32_t n,
     return 0;
 }
 
-static int submit_i8_vendor_multi_cached(freerknpu_device *device, uint32_t m_batch, const i8_ktile ktiles[4],
-                                         uint32_t nk, uint32_t max_m, uint32_t n_rtiles, bool use_sdk,
-                                         uint32_t count, const freerknpu_weight *const *weights,
-                                         vendor_i8_cache &vc) {
+static int submit_i8_vendor_multi_cached(freerknpu_device *device, uint32_t m_batch,
+                                         const i8_ktile ktiles[int8_max_slices], uint32_t nk, uint32_t max_m,
+                                         uint32_t n_rtiles, bool use_sdk, uint32_t count,
+                                         const freerknpu_weight *const *weights, vendor_i8_cache &vc) {
     const int32_t domain = weights[0]->domain;
     const buffer &in_buf = device->input_for(domain);
     const buffer &out_buf = device->output_for(domain);
@@ -2562,10 +2574,11 @@ static int submit_i8_vendor_multi_cached(freerknpu_device *device, uint32_t m_ba
                             const auto part = split_columns(cw, ci, cores);
                             const uint32_t col = c0 + part.start;
                             vc.slices[s_idx++] = {col, part.width, c_cur};
-                            const uint32_t strip_idx = kt.k_off / int8_max_slice_k;
-                            const uint32_t strip_off = kt.k_off - strip_idx * int8_max_slice_k;
-                            const uint32_t strip_kp = int8_padded_depth(
-                                min_u32(int8_max_slice_k, weights[wi]->k - strip_idx * int8_max_slice_k));
+                            const uint32_t sk = int8_slice_k(weights[wi]->k);
+                            const uint32_t strip_idx = kt.k_off / sk;
+                            const uint32_t strip_off = kt.k_off - strip_idx * sk;
+                            const uint32_t strip_kp =
+                                int8_padded_depth(min_u32(sk, weights[wi]->k - strip_idx * sk));
                             cb[ci].push_back(
                                 {mr, part.width, kt.k_pad, sh, sw, sdb, reuse, lhs,
                                  weights[wi]->strips[strip_idx].dma + col * strip_kp + strip_off * 32u,
@@ -2635,13 +2648,14 @@ static int submit_i8_vendor_multi_cached(freerknpu_device *device, uint32_t m_ba
 static int run_i8_vendor_multi(freerknpu_device *device, uint32_t m_batch, uint32_t k, const float *a_batch,
                                uint32_t count, const freerknpu_weight *const *weights,
                                float *const *outputs) {
-    const uint32_t nk = 1u + (k - 1u) / int8_max_slice_k;
-    i8_ktile ktiles[4]{};
+    const uint32_t sk = int8_slice_k(k);
+    const uint32_t nk = 1u + (k - 1u) / sk;
+    i8_ktile ktiles[int8_max_slices]{};
     uint32_t max_kp = 0;
     size_t a_total = 0;
     for (uint32_t ki = 0; ki < nk; ++ki) {
-        const uint32_t k0 = ki * int8_max_slice_k;
-        const uint32_t kl = min_u32(int8_max_slice_k, k - k0);
+        const uint32_t k0 = ki * sk;
+        const uint32_t kl = min_u32(sk, k - k0);
         const uint32_t kp = int8_padded_depth(kl);
         ktiles[ki] = {k0, kl, kp, a_total};
         max_kp = std::max(max_kp, kp);
@@ -2818,26 +2832,28 @@ static int run_ffn_glu_i8_vendor(freerknpu_device *device, uint32_t mb, const fl
                                  const freerknpu_weight *w_gate, const freerknpu_weight *w_up,
                                  const freerknpu_weight *w_down, float *c_batch) {
     const uint32_t k_in = w_gate->k, n_ff = w_gate->n, n_out = w_down->n;
-    const uint32_t nk_gu = 1u + (k_in - 1u) / int8_max_slice_k;
-    i8_ktile kt_in[4]{};
+    const uint32_t sk_gu = int8_slice_k(k_in);
+    const uint32_t nk_gu = 1u + (k_in - 1u) / sk_gu;
+    i8_ktile kt_in[int8_max_slices]{};
     uint32_t max_kp_gu = 0;
     size_t a_total_gu = 0;
     for (uint32_t ki = 0; ki < nk_gu; ++ki) {
-        const uint32_t k0 = ki * int8_max_slice_k;
-        const uint32_t kl = min_u32(int8_max_slice_k, k_in - k0);
+        const uint32_t k0 = ki * sk_gu;
+        const uint32_t kl = min_u32(sk_gu, k_in - k0);
         const uint32_t kp = int8_padded_depth(kl);
         kt_in[ki] = {k0, kl, kp, a_total_gu};
         max_kp_gu = std::max(max_kp_gu, kp);
         a_total_gu += ((size_t(mb) * kp + 63u) & ~size_t(63u));
     }
 
-    const uint32_t nk_dn = 1u + (n_ff - 1u) / int8_max_slice_k;
-    i8_ktile kt_dn[4]{};
+    const uint32_t sk_dn = int8_slice_k(n_ff);
+    const uint32_t nk_dn = 1u + (n_ff - 1u) / sk_dn;
+    i8_ktile kt_dn[int8_max_slices]{};
     uint32_t max_kp_dn = 0;
     size_t a_total_dn = 0;
     for (uint32_t ki = 0; ki < nk_dn; ++ki) {
-        const uint32_t k0 = ki * int8_max_slice_k;
-        const uint32_t kl = min_u32(int8_max_slice_k, n_ff - k0);
+        const uint32_t k0 = ki * sk_dn;
+        const uint32_t kl = min_u32(sk_dn, n_ff - k0);
         const uint32_t kp = int8_padded_depth(kl);
         kt_dn[ki] = {k0, kl, kp, a_total_dn};
         max_kp_dn = std::max(max_kp_dn, kp);
@@ -2868,7 +2884,7 @@ static int run_ffn_glu_i8_vendor(freerknpu_device *device, uint32_t mb, const fl
     buffer &in_dn = device->input_for(d_dn);
     buffer &out_dn_buf = device->output_for(d_dn);
     const uint64_t a_max = std::max(a_total_gu, a_total_dn);
-    const uint64_t out_gu = uint64_t(2u) * mb * align_up(n_ff) * sizeof(int32_t);
+    const uint64_t out_gu = uint64_t(2u) * nk_gu * mb * align_up(n_ff) * sizeof(int32_t);
     const uint64_t out_dn = uint64_t(nk_dn) * mb * align_up(n_out) * sizeof(int32_t);
     const uint64_t out_max = std::max(out_gu, out_dn);
     if (a_max > UINT32_MAX - page_bytes || out_max > UINT32_MAX - page_bytes)
@@ -2895,7 +2911,7 @@ static int run_ffn_glu_i8_vendor(freerknpu_device *device, uint32_t mb, const fl
             return rc;
     }
 
-    float sc_in[512]{}, sc_mid[2048]{};
+    float sc_in[1024]{}, sc_mid[2048]{};
     if (int rc = quantize_i8_vendor_input(device, in_gu, d_gu, mb, k_in, a_batch, kt_in, nk_gu, max_kp_gu,
                                           max_m_gu, a_total_gu, use_sdk_gu, sc_in))
         return rc;
@@ -3833,7 +3849,8 @@ static int run_moe_ffn_glu_batched_i8_vendor_domain(freerknpu_device *device, in
 static int run_i8_rocket(freerknpu_device *device, uint32_t m_batch, uint32_t n, uint32_t k,
                          const float *a_batch, const int8_t *w, const freerknpu_weight *packed,
                          const float *w_scale, float *c_batch) {
-    const uint32_t nk = 1u + (k - 1u) / int8_max_slice_k;
+    const uint32_t sk = int8_slice_k(k);
+    const uint32_t nk = 1u + (k - 1u) / sk;
     const uint32_t strip_n = 12288u;
     const uint32_t n_strips = 1u + (n - 1u) / strip_n;
     const uint32_t stride = device->lanes(n);
@@ -3841,8 +3858,8 @@ static int run_i8_rocket(freerknpu_device *device, uint32_t m_batch, uint32_t n,
     std::vector<float> scales_a(m_batch);
 
     for (uint32_t ki = 0; ki < nk; ++ki) {
-        const uint32_t k0 = ki * int8_max_slice_k;
-        const uint32_t kl = min_u32(int8_max_slice_k, k - k0);
+        const uint32_t k0 = ki * sk;
+        const uint32_t kl = min_u32(sk, k - k0);
         const uint32_t kp = int8_padded_depth(kl);
         const uint32_t max_m = kp <= 2048u ? 128u : 64u;
         const uint32_t n_rtiles = (m_batch + max_m - 1u) / max_m;
@@ -4061,7 +4078,8 @@ static int multiply_i8(freerknpu_device *device, uint32_t m, uint32_t n, uint32_
                 return rc;
         }
         int rc = 0;
-        const uint32_t max_kp = k > int8_max_slice_k ? int8_max_slice_k : int8_padded_depth(k);
+        const uint32_t sk = int8_slice_k(k);
+        const uint32_t max_kp = k > sk ? sk : int8_padded_depth(k);
         const uint32_t tile_m = max_kp <= 2048u ? 128u : 64u;
         const uint32_t batch_cap = device->use_rocket ? min_u32(512u, max_rocket_tasks * tile_m) : tile_m;
         for (uint32_t row = 0; row < m && !rc;) {
@@ -4126,8 +4144,9 @@ int freerknpu_matmul_prepared_i8_multi(freerknpu_device *device, uint32_t m, con
             can_chain = false;
         sum_np += np;
     }
-    const uint32_t nk = 1u + (k - 1u) / int8_max_slice_k;
-    const uint32_t max_kp = k > int8_max_slice_k ? int8_max_slice_k : int8_padded_depth(k);
+    const uint32_t sk = int8_slice_k(k);
+    const uint32_t nk = 1u + (k - 1u) / sk;
+    const uint32_t max_kp = k > sk ? sk : int8_padded_depth(k);
     const uint32_t tile_m = max_kp <= 2048u ? 128u : 64u;
     if (!can_chain || sum_np * nk * min_u32(m, tile_m) * sizeof(int32_t) > int8_max_output_bytes) {
         for (uint32_t i = 0; i < count; ++i) {
@@ -4190,14 +4209,18 @@ int freerknpu_ffn_glu_i8(freerknpu_device *device, uint32_t m, const float *a, c
         return -EINVAL;
 
     const uint32_t k_in = w_gate->k, n_ff = w_gate->n, n_out = w_down->n;
-    const uint32_t kp_in = k_in <= int8_max_slice_k ? int8_padded_depth(k_in) : 0;
+    const uint32_t sk_gu = int8_slice_k(k_in);
+    const uint32_t nk_gu = 1u + (k_in - 1u) / sk_gu;
+    const uint32_t kp_in = k_in > sk_gu ? sk_gu : int8_padded_depth(k_in);
     const uint32_t tile_m = kp_in <= 2048u ? 128u : 64u;
-    const uint32_t nk_dn = 1u + (n_ff - 1u) / int8_max_slice_k;
+    const uint32_t sk_dn = int8_slice_k(n_ff);
+    const uint32_t nk_dn = 1u + (n_ff - 1u) / sk_dn;
     const bool can_fuse =
-        !device->use_rocket && w_gate->domain == w_up->domain && k_in <= int8_max_slice_k &&
-        n_ff <= w_gate->i8_strip_n && n_out <= w_down->i8_strip_n && align_up(n_ff) >= 96u &&
-        align_up(n_out) >= 96u &&
-        uint64_t(2u) * min_u32(m, tile_m) * align_up(n_ff) * sizeof(int32_t) <= int8_max_output_bytes &&
+        !device->use_rocket && w_gate->domain == w_up->domain && nk_gu <= int8_max_slices &&
+        nk_dn <= int8_max_slices && n_ff <= w_gate->i8_strip_n && n_out <= w_down->i8_strip_n &&
+        align_up(n_ff) >= 96u && align_up(n_out) >= 96u &&
+        uint64_t(2u) * nk_gu * min_u32(m, tile_m) * align_up(n_ff) * sizeof(int32_t) <=
+            int8_max_output_bytes &&
         uint64_t(nk_dn) * min_u32(m, tile_m) * align_up(n_out) * sizeof(int32_t) <= int8_max_output_bytes;
 
     auto run_fallback = [&](uint32_t row, uint32_t mb) -> int {
@@ -4559,7 +4582,8 @@ int freerknpu_weight_prepare_i8(freerknpu_device *device, uint32_t n, uint32_t k
         std::lock_guard<std::mutex> guard(device->lock);
         if (device->failed)
             return -EIO;
-        const uint32_t nk = 1u + (k - 1u) / int8_max_slice_k;
+        const uint32_t sk = int8_slice_k(k);
+        const uint32_t nk = 1u + (k - 1u) / sk;
         const uint32_t strip_n = int8_bo_strip_n(device->use_rocket, k);
         const uint32_t n_strips = 1u + (n - 1u) / strip_n;
         const uint32_t stride = device->lanes(n);
@@ -4567,8 +4591,8 @@ int freerknpu_weight_prepare_i8(freerknpu_device *device, uint32_t n, uint32_t k
         uint64_t total_weight_bytes = 0;
         if (!device->use_rocket) {
             for (uint32_t ki = 0; ki < nk; ++ki) {
-                const uint32_t k0 = ki * int8_max_slice_k;
-                const uint32_t kl = min_u32(int8_max_slice_k, k - k0);
+                const uint32_t k0 = ki * sk;
+                const uint32_t kl = min_u32(sk, k - k0);
                 const uint32_t kp = int8_padded_depth(kl);
                 for (uint32_t s = 0; s < n_strips; ++s) {
                     const uint32_t n0 = s * strip_n;
@@ -4591,8 +4615,8 @@ int freerknpu_weight_prepare_i8(freerknpu_device *device, uint32_t n, uint32_t k
         if (w_scale)
             weight->scales.assign(w_scale, w_scale + n);
         for (uint32_t ki = 0; ki < nk; ++ki) {
-            const uint32_t k0 = ki * int8_max_slice_k;
-            const uint32_t kl = min_u32(int8_max_slice_k, k - k0);
+            const uint32_t k0 = ki * sk;
+            const uint32_t kl = min_u32(sk, k - k0);
             const uint32_t kp = int8_padded_depth(kl);
             for (uint32_t s = 0; s < n_strips; ++s) {
                 const uint32_t n0 = s * strip_n;
