@@ -80,6 +80,11 @@ int freerknpu_ffn_swiglu_i8(struct freerknpu_device *device, uint32_t m, const f
 int freerknpu_ffn_glu_i8(struct freerknpu_device *device, uint32_t m, const float *a,
                          const struct freerknpu_weight *w_gate, const struct freerknpu_weight *w_up,
                          const struct freerknpu_weight *w_down, int glu_op, float *c);
+// Batched m=1 fused GLU FFN across n_experts active experts sharing input a[1, K_in].
+int freerknpu_moe_ffn_glu_i8(struct freerknpu_device *device, uint32_t n_experts, const float *a,
+                             const struct freerknpu_weight *const *w_gate,
+                             const struct freerknpu_weight *const *w_up,
+                             const struct freerknpu_weight *const *w_down, int glu_op, float *const *outputs);
 
 // Fused FP16 prefill attention for n_kv KV-head groups (each with gh query heads):
 //   Q [n_kv, gh, n_q, dk], K [n_kv, j_len, dk], Vt [n_kv, dv, j_len] (FP16),

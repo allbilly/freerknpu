@@ -37,6 +37,8 @@ int main() {
         freerknpu_matmul_prepared_i8_multi(nullptr, 1, af, 1, nullptr, nullptr) != -EINVAL ||
         freerknpu_ffn_swiglu_i8(nullptr, 1, af, nullptr, nullptr, nullptr, c) != -EINVAL ||
         freerknpu_ffn_glu_i8(nullptr, 1, af, nullptr, nullptr, nullptr, FREERKNPU_GLU_GEGLU, c) != -EINVAL ||
+        freerknpu_moe_ffn_glu_i8(nullptr, 1, af, nullptr, nullptr, nullptr, FREERKNPU_GLU_SWIGLU, nullptr) !=
+            -EINVAL ||
         freerknpu_flash_attn_f16(nullptr, 1, 1, 1, 32, 32, 32, a, w, w, nullptr, 0, -1, 0.0f, c, 0, 0) !=
             -EINVAL) {
         return 1;

@@ -554,6 +554,34 @@ static bool accuracy_i8(freerknpu_device *dev, std::mt19937 &rng) {
             ok = false;
             break;
         }
+        if (m == 1) {
+            const freerknpu_weight *wg3[3] = {pwg, pwu, pwg};
+            const freerknpu_weight *wu3[3] = {pwu, pwg, pwu};
+            const freerknpu_weight *wd3[3] = {pwd, pwd, pwd};
+            std::vector<float> mo0(n_out), mo1(n_out), mo2(n_out), mref(n_out);
+            float *mouts[3] = {mo0.data(), mo1.data(), mo2.data()};
+            if (freerknpu_moe_ffn_glu_i8(dev, 3, a.data(), wg3, wu3, wd3, FREERKNPU_GLU_SWIGLU, mouts)) {
+                ok = false;
+                break;
+            }
+            for (int e = 0; e < 3; ++e) {
+                if (freerknpu_ffn_glu_i8(dev, 1, a.data(), wg3[e], wu3[e], wd3[e], FREERKNPU_GLU_SWIGLU,
+                                         mref.data())) {
+                    ok = false;
+                    break;
+                }
+                float md = 0.0f;
+                for (uint32_t i = 0; i < n_out; ++i)
+                    md = std::max(md, std::fabs(mouts[e][i] - mref[i]));
+                if (md > 1e-4f) {
+                    std::fprintf(stderr, "i8 moe_ffn_glu e=%d max_diff=%g\n", e, md);
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok)
+                break;
+        }
     }
     freerknpu_weight_free(dev, pwg);
     freerknpu_weight_free(dev, pwu);
