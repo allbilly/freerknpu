@@ -164,9 +164,11 @@ completed synchronous batches and scheduled fallbacks when supported.
 
 Both boards also run `bash scripts/ci_whisper.sh rocket` (use `rknpu` on the
 vendor board) after Vulkan. Run `scripts/ci_build.sh` first for the release
-install. This check builds unmodified whisper.cpp `c331e9c` and a separate
-dynamic FreeRKNPU plugin from llama.cpp PR #35856 at `e1970a9`. It uses the
-test dependency provider for the PR's 0.3.0 request. Source archives and the
+install. Each workflow resolves upstream whisper.cpp `master` once before
+approval. Both boards build that revision unchanged and report its full SHA.
+Local runs follow `master` unless `WHISPER_COMMIT` specifies a full SHA.
+The separate dynamic FreeRKNPU plugin from llama.cpp PR #35856 at `e1970a9`
+uses the test dependency provider for the PR's 0.3.0 request. Its archive and the
 base.en model are checksum-verified under `~/.cache/freerknpu/whisper`.
 
 The same `whisper-cli` transcribes `samples/jfk.wav` on CPU and then with

@@ -5,7 +5,11 @@ cd "$(dirname "$0")/.."
 source scripts/board_lock.sh
 driver=${1:?expected rocket or rknpu}
 [[ $driver == rocket || $driver == rknpu ]]
-whisper=c331e9ca30b539cb5104150cabd654b6d6cd011c
+repo=https://github.com/ggml-org/whisper.cpp.git
+whisper=${WHISPER_COMMIT:-master}
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    [[ $whisper =~ ^[0-9a-f]{40}$ ]] || { echo "Missing or invalid candidate Whisper SHA" >&2; exit 1; }
+fi
 adapter=e1970a9b19026d492eccbe6c8d95d17fd7a1d717
 prefix=$PWD/.ci/build/install
 log=$PWD/.ci/whisper
@@ -22,13 +26,17 @@ fetch() {
         mv "$file.part" "$file"
     fi
 }
-fetch "$whisper.tar.gz" eb9477674d4688b6ceb2681730b1ebb7967c14330e951a8dd30a925feaa11643 \
-    "https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/$whisper"
+git init -q "$work/whisper"
+git -C "$work/whisper" fetch -q --no-tags --depth=1 "$repo" "$whisper"
+git -C "$work/whisper" checkout -q --detach FETCH_HEAD
+head=$(git -C "$work/whisper" rev-parse HEAD)
+[[ $whisper == master || $head == "$whisper" ]]
+whisper=$head
+echo "Testing whisper.cpp $whisper"
 fetch "$adapter.tar.gz" 1350eb17e507f484221b5df49b8442ceb103238279985f2fb44ca963a2129f67 \
     "https://codeload.github.com/allbilly/llama.cpp/tar.gz/$adapter"
 fetch ggml-base.en.bin a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002 \
     https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en.bin
-tar -xzf "$cache/$whisper.tar.gz" --strip-components=1 -C "$work/whisper"
 tar -xzf "$cache/$adapter.tar.gz" --strip-components=1 -C "$work/adapter"
 common=(-DCMAKE_BUILD_TYPE=Release -DGGML_BACKEND_DL=ON -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=ON)
 {
