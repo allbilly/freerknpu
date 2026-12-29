@@ -258,6 +258,7 @@ jobs:
             if [[ -s $REPORT_DIR/quality ]]; then cat "$REPORT_DIR/quality"; fi
             if [[ ${{ steps.paired.outcome }} == failure ]]; then echo "- **Adapter integration failed.** See the paired benchmark log."; fi
             if [[ ${{ steps.ppl.outcome }} == failure ]]; then echo "- **Perplexity check failed.** See the WikiText-2 log."; fi
+            if [[ ${{ steps.parakeet.outcome }} == failure ]]; then echo "- **Parakeet transcription failed.** See the parakeet log."; fi
             echo
             echo "<details><summary>Drivers, adapter checks and FP16 rounding</summary>"
             echo

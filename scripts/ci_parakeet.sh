@@ -95,16 +95,16 @@ note "  [ok] parakeet-cli built (whisper.cpp $whisper_commit)"
 run_cli() { # cpu|npu, output file
     local mode=$1 out=$2
     if [ "$mode" = cpu ]; then
-        LD_LIBRARY_PATH="$prefix/lib:$plugin_dir:$build/bin" \
+        GGML_BACKEND_PATH= LD_LIBRARY_PATH="$prefix/lib:$plugin_dir:$build/bin" \
             taskset -c 4-7 "$build/bin/parakeet-cli" \
-            -m "$model" -f "$whisper_dir/samples/jfk.wav" -t 4 -np -ng \
+            -m "$model" -f "$whisper_dir/samples/jfk.wav" -t 4 -ng \
             > "$out" 2> ".ci/parakeet-$mode.log" \
             || { tail -20 ".ci/parakeet-$mode.log"; die "$mode parakeet-cli failed"; }
     else
         GGML_BACKEND_PATH="$plugin" FREERKNPU_PROFILE=1 FREERKNPU_DRIVER="$driver" \
             LD_LIBRARY_PATH="$prefix/lib:$plugin_dir:$build/bin" \
             taskset -c 4-7 "$build/bin/parakeet-cli" \
-            -m "$model" -f "$whisper_dir/samples/jfk.wav" -t 4 -np \
+            -m "$model" -f "$whisper_dir/samples/jfk.wav" -t 4 \
             > "$out" 2> ".ci/parakeet-$mode.log" \
             || { tail -20 ".ci/parakeet-$mode.log"; die "$mode parakeet-cli failed"; }
     fi
@@ -125,8 +125,26 @@ cmp -s .ci/parakeet-cpu.txt .ci/parakeet-npu.txt \
 grep -Fq 'And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.' \
     .ci/parakeet-npu.txt || die "unexpected JFK transcript"
 
+total_time() { # log file
+    grep -o 'total time = *[0-9.]*' "$1" | awk '{print $NF}'
+}
+cpu_ms=$(total_time .ci/parakeet-cpu.log)
+npu_ms=$(total_time .ci/parakeet-npu.log)
+profile_line=$(grep -m1 '^FreeRKNPU: driver=' .ci/parakeet-npu.log)
+[[ $cpu_ms =~ ^[0-9.]+$ && $npu_ms =~ ^[0-9.]+$ ]] \
+    || die "missing total time in Parakeet logs"
+words=$(wc -w < .ci/parakeet-npu.txt)
+speedup=$(awk -v c="$cpu_ms" -v n="$npu_ms" 'BEGIN { printf "%.2f", c / n }')
+npu_wps=$(awk -v w="$words" -v n="$npu_ms" 'BEGIN { printf "%.2f", w * 1000 / n }')
+
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-    printf '\n### Parakeet TDT 0.6B v3 F16 (whisper.cpp parakeet-cli, %s)\n\n' "$driver" >> "$GITHUB_STEP_SUMMARY"
-    printf 'Transcript matches CPU control; NPU submissions verified.\n' >> "$GITHUB_STEP_SUMMARY"
+    {
+        printf '\n### Parakeet TDT 0.6B v3 F16 (whisper.cpp parakeet-cli, %s)\n\n' "$driver"
+        printf '| | Total time | Words/s |\n|---|---:|---:|\n'
+        printf '| CPU | %s ms | %s |\n' "$cpu_ms" "-"
+        printf '| FreeRKNPU | %s ms | %s |\n' "$npu_ms" "$npu_wps"
+        printf '\nSpeedup: %sx · %s · Transcript matches CPU control.\n' \
+            "$speedup" "$profile_line"
+    } >> "$GITHUB_STEP_SUMMARY"
 fi
 note "  [ok] Parakeet transcription identical on CPU and FreeRKNPU ($driver)"
