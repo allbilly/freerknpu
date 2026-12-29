@@ -1,7 +1,9 @@
 #include "freerknpu.h"
 #include "device_discovery.h"
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +20,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 // Command word layout: type[63:48] | value[47:16] | register[15:0].
 // regcfg_amount counts the 108 64-bit register words emitted by the program
@@ -80,10 +86,17 @@ static constexpr uint32_t submit_flags = 5;
 static constexpr uint32_t task_enable_mask = 0xd;
 static constexpr uint32_t task_interrupt_mask = 0x300;
 static constexpr uint32_t task_interrupt_clear = 0x1ffff;
+static constexpr uint32_t max_iommu_domains = 16;
+static constexpr uint64_t iommu_domain_budget = 3ULL << 30;
+static constexpr uint32_t vendor_act_set_domain = 25;
 
 using u16x8 = uint16_t __attribute__((vector_size(16)));
 
 // Vendor DRM ABI (drivers/gpu/drm/rockchip/rknpu).
+struct vendor_action {
+    uint32_t flags, value;
+};
+
 struct mem_create {
     uint32_t handle, flags;
     uint64_t size, obj_addr, dma_addr, sram_size;
@@ -164,8 +177,8 @@ static constexpr uint64_t rocket_chain = 1;
 static constexpr uint64_t rocket_cap_output = 2;
 static constexpr uint64_t rocket_sync_batch = 4;
 
-static_assert(sizeof(mem_create) == 48 && sizeof(mem_map) == 16 && sizeof(mem_destroy) == 16 &&
-              sizeof(mem_sync) == 32);
+static_assert(sizeof(vendor_action) == 8 && sizeof(mem_create) == 48 && sizeof(mem_map) == 16 &&
+              sizeof(mem_destroy) == 16 && sizeof(mem_sync) == 32);
 static_assert(sizeof(vendor_task) == 40 && offsetof(vendor_task, regcmd_addr) == 32);
 static_assert(sizeof(vendor_submit) == 104 && offsetof(vendor_submit, task_obj_addr) == 24 &&
               offsetof(vendor_submit, subcore_task) == 64);
@@ -177,6 +190,7 @@ struct buffer {
     void *ptr = nullptr;
     uint64_t object = 0;
     uint32_t handle = 0, dma = 0, size = 0, active = 0, clean = 0;
+    int32_t domain = 0;
     bool device_owned = false;
 };
 
@@ -437,6 +451,20 @@ struct command_cache {
     rocket_task tasks[max_rocket_tasks]{};
 };
 
+struct i8_part_slice {
+    uint32_t col_off, width;
+    size_t c_off;
+};
+
+struct vendor_i8_cache {
+    buffer cmd{}, task{};
+    vendor_submit submit{};
+    uint32_t key[8]{};
+    std::vector<i8_part_slice> slices{};
+    uint32_t slices_per_rk[4]{};
+    uint32_t item_slice_base[4]{};
+};
+
 struct freerknpu_weight {
     freerknpu_device *dev;
     std::vector<buffer> strips;
@@ -444,6 +472,12 @@ struct freerknpu_weight {
     freerknpu_weight *next;
     std::unique_ptr<command_cache[]> commands;
     uint32_t decode_lanes = 0;
+    int32_t domain = 0;
+    bool int8 = false;
+    uint32_t i8_strip_n = 0;
+    std::vector<float> scales{};
+    mutable vendor_i8_cache vendor_i8[2]{};
+    mutable vendor_i8_cache vendor_i8_multi[2]{};
 };
 
 static uint32_t core_count(uint32_t n) {
@@ -471,8 +505,32 @@ struct submit_context {
     unsigned long long submissions = 0;
     buffer input_buf{}, weight_buf{}, output_buf{}, task_buf{};
     buffer spare_input{}, spare_output{};
+    buffer extra_input[max_iommu_domains - 1]{};
+    buffer extra_output[max_iommu_domains - 1]{};
+    uint64_t domain_used[max_iommu_domains]{};
+    int32_t max_domain = 0;
     command_cache commands{};
     vendor_submit cached_submit{};
+
+    buffer &input_for(int32_t domain) {
+        return domain > 0 ? extra_input[domain - 1] : input_buf;
+    }
+
+    buffer &output_for(int32_t domain) {
+        return domain > 0 ? extra_output[domain - 1] : output_buf;
+    }
+
+    bool is_output_buf(const buffer &buf) const {
+        return &buf == &output_buf || (&buf >= extra_output && &buf < extra_output + (max_iommu_domains - 1));
+    }
+
+    int32_t pick_domain(uint64_t need) const {
+        for (uint32_t d = 0; d < max_iommu_domains; ++d) {
+            if (domain_used[d] + need <= iommu_domain_budget)
+                return int32_t(d);
+        }
+        return -1;
+    }
 
     void shutdown() {
         if (fd < 0)
@@ -480,6 +538,16 @@ struct submit_context {
         for (buffer *buf :
              {&task_buf, &commands.buf, &output_buf, &weight_buf, &input_buf, &spare_input, &spare_output})
             release(*buf);
+        for (uint32_t i = 0; i < max_iommu_domains - 1; ++i) {
+            release(extra_output[i]);
+            release(extra_input[i]);
+        }
+        if (!use_rocket && max_domain > 0) {
+            vendor_action act = {vendor_act_set_domain, 0};
+            drm_ioctl(fd, _IOWR('d', 0x40, vendor_action), &act);
+        }
+        memset(domain_used, 0, sizeof(domain_used));
+        max_domain = 0;
         if (!borrowed_fd)
             close(fd);
         fd = -1;
@@ -497,6 +565,9 @@ struct submit_context {
         memset(commands.key, 0, sizeof(commands.key));
         if (!buf.handle)
             return 0;
+        if (!use_rocket && buf.domain >= 0 && uint32_t(buf.domain) < max_iommu_domains &&
+            domain_used[buf.domain] >= buf.size)
+            domain_used[buf.domain] -= buf.size;
         if (buf.ptr) {
             munmap(buf.ptr, buf.size);
         }
@@ -518,7 +589,9 @@ struct submit_context {
         return rc;
     }
 
-    int reserve(buffer &buf, uint32_t bytes) {
+    int reserve(buffer &buf, uint32_t bytes, bool kernel_map = false, int32_t domain = 0) {
+        if (domain < 0 || uint32_t(domain) >= max_iommu_domains)
+            return -EINVAL;
         // Rocket PREP/FINI sync the entire allocation, even for smaller projections.
         if (use_rocket && (&buf == &input_buf || &buf == &output_buf)) {
             auto &spare = &buf == &input_buf ? spare_input : spare_output;
@@ -527,7 +600,7 @@ struct submit_context {
                 std::swap(buf, spare);
         }
         buf.active = bytes;
-        if (bytes <= buf.size)
+        if (bytes <= buf.size && buf.domain == domain)
             return 0;
         if (int rc = release(buf))
             return rc;
@@ -551,8 +624,9 @@ struct submit_context {
         } else {
             mem_create create = {};
             create.flags = mem_non_contiguous | mem_cacheable | mem_iommu_limit_alignment |
-                           (&buf == &task_buf ? mem_kernel_mapping : 0);
+                           ((kernel_map || &buf == &task_buf) ? mem_kernel_mapping : 0);
             create.size = size;
+            create.iommu_domain_id = domain;
             if (int rc = drm_ioctl(fd, _IOWR('d', 0x42, mem_create), &create))
                 return rc;
             buf.handle = create.handle;
@@ -582,7 +656,13 @@ struct submit_context {
         buf.size = size;
         buf.active = bytes;
         buf.clean = 0;
+        buf.domain = domain;
         buf.device_owned = use_rocket;
+        if (!use_rocket) {
+            domain_used[domain] += size;
+            if (domain > max_domain)
+                max_domain = domain;
+        }
         // Output-only BOs stay device-owned until the first completion.
         return use_rocket && !output ? sync(buf, false) : 0;
     }
@@ -615,7 +695,7 @@ struct submit_context {
             return rc;
         }
         if (fast_cache_enabled) {
-            if (&buf == &output_buf && to_device) {
+            if (is_output_buf(buf) && to_device) {
                 if (buf.active <= buf.clean)
                     return 0;
                 buf.clean = buf.active;
@@ -642,15 +722,16 @@ struct submit_context {
         return drm_ioctl(fd, _IOWR('d', 0x45, mem_sync), &sync_args);
     }
 
-    int prepare_write(buffer &buf, uint32_t bytes) {
-        if (int rc = reserve(buf, bytes))
+    int prepare_write(buffer &buf, uint32_t bytes, int32_t domain = 0) {
+        if (int rc = reserve(buf, bytes, false, domain))
             return rc;
         return buf.device_owned ? sync(buf, false) : 0;
     }
 
-    int pack_weights(buffer &buf, uint32_t n, uint32_t k, uint32_t stride, const uint16_t *src) {
+    int pack_weights(buffer &buf, uint32_t n, uint32_t k, uint32_t stride, const uint16_t *src,
+                     int32_t domain = 0) {
         uint32_t np = align_up(n), kp = align_up(k);
-        if (int rc = prepare_write(buf, np * kp * 2))
+        if (int rc = prepare_write(buf, np * kp * 2, domain))
             return rc;
         auto *dst = static_cast<uint16_t *>(buf.ptr);
         int bad = 0;
@@ -736,28 +817,29 @@ struct submit_context {
     }
 
     int submit_strip(uint32_t m, uint32_t n, uint32_t kp, uint32_t tile, uint32_t tiles, const buffer &input,
-                     const buffer &weight, rocket_job &job, command_cache &cache) {
+                     const buffer &weight, rocket_job &job, command_cache &cache, int32_t domain = 0) {
         auto &command_buf = cache.buf;
         auto &cached_key = cache.key;
         auto &cached_tasks = cache.tasks;
+        auto &out_buf = output_for(domain);
         uint32_t np = align_up(n);
         uint32_t cores = use_rocket ? 1 : core_count(np);
         uint32_t total = cores * tiles;
         if (use_rocket && tiles > max_rocket_tasks)
             return -EINVAL;
-        if (int rc = reserve(output_buf, m * np * 4))
+        if (int rc = reserve(out_buf, m * np * 4, false, domain))
             return rc;
-        if (int rc = reserve(command_buf, total * command_bytes))
+        if (int rc = reserve(command_buf, total * command_bytes, false, domain))
             return rc;
         if (!use_rocket) {
-            if (int rc = reserve(task_buf, total * sizeof(vendor_task)))
+            if (int rc = reserve(task_buf, total * sizeof(vendor_task), true, domain))
                 return rc;
         }
 
-        if (int rc = sync(output_buf, true))
+        if (int rc = sync(out_buf, true))
             return rc;
 
-        uint32_t current_key[6] = {m, np, kp, input.dma, weight.dma, output_buf.dma};
+        uint32_t current_key[6] = {m, np, kp, input.dma, weight.dma, out_buf.dma};
         if (memcmp(current_key, cached_key, sizeof(current_key))) {
             if (command_buf.device_owned)
                 if (int rc = sync(command_buf, false))
@@ -773,7 +855,7 @@ struct submit_context {
                         (!use_rocket || chained) && t + 1 < tiles ? command_address + command_bytes : 0;
                     if (!emit_task(words + idx * command_words, rows, bank_width, kp,
                                    input.dma + row * kp * 2, weight.dma + bank_start * kp * 2,
-                                   output_buf.dma + row * np * 4 + bank_start * rows * 4, next_command,
+                                   out_buf.dma + row * np * 4 + bank_start * rows * 4, next_command,
                                    use_rocket))
                         return -EOVERFLOW;
                     if (use_rocket) {
@@ -803,6 +885,7 @@ struct submit_context {
                 cached_submit.timeout = submit_timeout_ms;
                 cached_submit.task_number = total;
                 cached_submit.task_obj_addr = task_buf.object;
+                cached_submit.iommu_domain_id = uint32_t(domain);
                 cached_submit.core_mask = (1u << cores) - 1u;
                 cached_submit.fence_fd = -1;
                 // Three-core jobs use subcore slots 2-4; one- and two-core
@@ -821,7 +904,7 @@ struct submit_context {
             input_handles[2] = weight.handle;
             job.tasks = uintptr_t(cached_tasks);
             job.in_bo_handles = uintptr_t(input_handles);
-            job.out_bo_handles = uintptr_t(&output_buf.handle);
+            job.out_bo_handles = uintptr_t(&out_buf.handle);
             job.task_count = tiles;
             job.task_struct_size = sizeof(rocket_task);
             job.in_bo_handle_count = 3;
@@ -847,7 +930,7 @@ struct submit_context {
             if (profile)
                 ++submissions;
             if (!fast_cache_enabled || m == 1)
-                if (int rc = sync(output_buf, false)) {
+                if (int rc = sync(out_buf, false)) {
                     // The job was submitted, so the kernel may still own the BOs.
                     submit_failed = true;
                     return rc;
@@ -857,15 +940,16 @@ struct submit_context {
     }
 
     int finish_strip(uint32_t m, uint32_t n, uint32_t dst_stride, uint32_t n0, uint32_t tile, uint32_t tiles,
-                     float *dst, bool accumulate) {
-        if (use_rocket && output_buf.device_owned) {
-            if (int rc = sync(output_buf, false)) {
+                     float *dst, bool accumulate, int32_t domain = 0) {
+        auto &out_buf = output_for(domain);
+        if (use_rocket && out_buf.device_owned) {
+            if (int rc = sync(out_buf, false)) {
                 submit_failed = true;
                 return rc;
             }
         }
         const uint32_t np = align_up(n), strips = np / 16;
-        auto *out = static_cast<float *>(output_buf.ptr);
+        auto *out = static_cast<float *>(out_buf.ptr);
         if (m == 1) {
             if (accumulate) {
                 for (uint32_t j = 0; j < n; ++j)
@@ -927,11 +1011,12 @@ struct freerknpu_device : submit_context {
         return extra ? core_count(n) : 1;
     }
 
-    int sync_inputs(uint32_t count, bool to_device) {
+    int sync_inputs(uint32_t count, bool to_device, int32_t domain = 0) {
         if (shared_vm || count == 1) {
-            if (!to_device && (!use_rocket || submit_failed || !input_buf.device_owned))
+            auto &in_buf = input_for(domain);
+            if (!to_device && (!use_rocket || submit_failed || !in_buf.device_owned))
                 return 0;
-            int rc = sync(input_buf, to_device);
+            int rc = sync(in_buf, to_device);
             if (rc && !to_device)
                 submit_failed = true;
             return rc;
@@ -960,6 +1045,20 @@ struct freerknpu_device : submit_context {
             if (weight->commands)
                 lane(i % count).release(weight->commands[i].buf);
             lane(i % count).release(weight->strips[i]);
+        }
+        if (weight->int8) {
+            for (auto &vc : weight->vendor_i8) {
+                if (vc.cmd.handle)
+                    release(vc.cmd);
+                if (vc.task.handle)
+                    release(vc.task);
+            }
+            for (auto &vc : weight->vendor_i8_multi) {
+                if (vc.cmd.handle)
+                    release(vc.cmd);
+                if (vc.task.handle)
+                    release(vc.task);
+            }
         }
         delete weight;
     }
@@ -999,12 +1098,14 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
     const uint32_t kp = align_up(width);
     const uint32_t stride = device->lanes(n);
     const uint32_t copies = device->shared_vm ? 1 : stride;
+    const int32_t domain = (!device->use_rocket && packed) ? packed->domain : 0;
     uint16_t *inputs[3];
     for (uint32_t i = 0; i < copies; ++i) {
         auto &ctx = device->lane(i);
-        if (int rc = ctx.prepare_write(ctx.input_buf, plan.rows * kp * 2))
+        auto &in_buf = ctx.input_for(domain);
+        if (int rc = ctx.prepare_write(in_buf, plan.rows * kp * 2, domain))
             return rc;
-        inputs[i] = static_cast<uint16_t *>(ctx.input_buf.ptr);
+        inputs[i] = static_cast<uint16_t *>(in_buf.ptr);
     }
     if (int rc = device->pack_input(inputs, copies, plan.rows, width, kp, plan.tile, k, a + k0))
         return rc;
@@ -1027,21 +1128,21 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
             }
         }
         if (!direct && s == 0)
-            if (int rc = device->sync_inputs(lanes, true))
+            if (int rc = device->sync_inputs(lanes, true, domain))
                 return rc;
         rocket_job jobs[3]{};
         uint32_t queued = 0;
         int rc = 0;
         for (; queued < lanes; ++queued) {
             auto &ctx = device->lane(queued);
-            const auto &input = device->shared_vm ? device->input_buf : ctx.input_buf;
+            const auto &input = device->shared_vm ? device->input_buf : ctx.input_for(domain);
             buffer weight = packed ? packed->strips[base + (compact ? 0 : queued)] : ctx.weight_buf;
             if (compact)
                 weight.dma += columns[queued].start * kp * 2;
             const bool reuse = packed && packed->commands && plan.tiles * command_bytes <= max_cached_bytes;
             auto &cache = reuse ? packed->commands[base + queued] : ctx.commands;
             rc = ctx.submit_strip(plan.rows, columns[queued].width, kp, plan.tile, plan.tiles, input, weight,
-                                  jobs[queued], cache);
+                                  jobs[queued], cache, domain);
             if (rc)
                 break;
         }
@@ -1085,7 +1186,7 @@ static int run_batch(freerknpu_device *device, row_plan plan, uint32_t n, uint32
         // Drain earlier jobs even when a later submission or wait fails.
         for (uint32_t i = 0; i < queued; ++i) {
             int result = device->lane(i).finish_strip(plan.rows, columns[i].width, n, n0 + columns[i].start,
-                                                      plan.tile, plan.tiles, c, k0 != 0);
+                                                      plan.tile, plan.tiles, c, k0 != 0, domain);
             if (!rc)
                 rc = result;
         }
@@ -1408,7 +1509,7 @@ int freerknpu_matmul(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t 
 
 int freerknpu_matmul_prepared(freerknpu_device *device, uint32_t m, const uint16_t *a,
                               const freerknpu_weight *w, float *c) {
-    return !w || w->dev != device ? -EINVAL : multiply(device, m, w->n, w->k, a, nullptr, w, c);
+    return !w || w->dev != device || w->int8 ? -EINVAL : multiply(device, m, w->n, w->k, a, nullptr, w, c);
 }
 
 int freerknpu_weight_prepare(freerknpu_device *device, uint32_t n, uint32_t k, const uint16_t *w,
@@ -1428,10 +1529,25 @@ int freerknpu_weight_prepare(freerknpu_device *device, uint32_t n, uint32_t k, c
         std::unique_ptr<command_cache[]> commands;
         if (strips.size() <= device->command_slots)
             commands.reset(new (std::nothrow) command_cache[strips.size()]);
+        uint64_t total_weight_bytes = 0;
+        if (!device->use_rocket) {
+            for (uint32_t s = 0; s < num_strips; ++s) {
+                const uint32_t n0 = s % strip_count(n) * max_strip_n;
+                const uint32_t k0 = s / strip_count(n) * max_slice_k;
+                const uint32_t chunk = min_u32(max_strip_n, n - n0);
+                const uint32_t width = min_u32(max_slice_k, k - k0);
+                uint64_t bo_bytes = uint64_t(align_up(chunk)) * align_up(width) * 2;
+                total_weight_bytes += (bo_bytes + page_bytes - 1) & ~uint64_t(page_bytes - 1);
+            }
+        }
+        const int32_t domain = device->use_rocket ? 0 : device->pick_domain(total_weight_bytes);
+        if (domain < 0)
+            return -ENOMEM;
         auto *weight = new (std::nothrow)
             freerknpu_weight{device, std::move(strips), n, k, device->weights, std::move(commands)};
         if (!weight)
             return -ENOMEM;
+        weight->domain = domain;
         if (weight->commands)
             device->command_slots -= weight->strips.size();
         // A single mapping lets short decode projections avoid extra scheduler
@@ -1451,7 +1567,7 @@ int freerknpu_weight_prepare(freerknpu_device *device, uint32_t n, uint32_t k, c
                 const auto part = split_columns(chunk, i, lanes);
                 const auto *src = w + size_t(n0 + part.start) * k + k0;
                 if (int rc = device->lane(i).pack_weights(weight->strips[s * stride + i], part.width, width,
-                                                          k, src)) {
+                                                          k, src, domain)) {
                     device->failed = rc < 0;
                     device->release_weight(weight);
                     return rc == nonfinite_input ? -ERANGE : rc;
@@ -1482,5 +1598,1497 @@ void freerknpu_weight_free(freerknpu_device *device, freerknpu_weight *weight) {
             }
     } catch (...) {
         // std::mutex::lock can throw; the device close path still frees the list.
+    }
+}
+
+// --- INT8 W8A8 matmul ---
+
+static constexpr uint32_t int8_max_slice_k = 2048;
+static constexpr uint32_t int8_max_slices = 8;
+static constexpr uint32_t int8_max_output_bytes = 32u << 20;
+
+static uint32_t int8_slice_k(uint32_t k) {
+    if (k == 2304u)
+        return 1152u;
+    if (k == 6400u)
+        return 1280u;
+    return int8_max_slice_k;
+}
+
+static uint32_t int8_padded_depth(uint32_t k) {
+    switch (k) {
+    case 576:
+    case 768:
+    case 896:
+    case 1152:
+    case 1280:
+    case 2304:
+        return k;
+    default:
+        return k <= 512 ? 512 : ((k + 511u) & ~511u);
+    }
+}
+
+static bool pick_int8_sdk_hw(uint32_t m, uint32_t kp, uint32_t &h, uint32_t &w, uint32_t &db) {
+    if (m < 8 || (m & 3u) != 0 || uint64_t(m) * kp > 262144u)
+        return false;
+    db = (m * kp + 32767u) / 32768u;
+    if (db < 1 || db > 8)
+        return false;
+    for (uint32_t cand_h : {1u, 2u, 4u, 8u}) {
+        if (m % cand_h == 0) {
+            uint32_t cand_w = m / cand_h;
+            if (cand_w >= 8 && uint64_t(cand_w) * kp <= 131072u && (cand_w * kp) % 64u == 0) {
+                h = cand_h;
+                w = cand_w;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool emit_int8_task(uint64_t *dst, uint32_t m, uint32_t n, uint32_t k, uint32_t a, uint32_t wt,
+                           uint32_t c, uint32_t next, bool rocket, bool sdk, uint32_t sh, uint32_t sw,
+                           uint32_t sdb, bool data_reuse) {
+    uint32_t word_count = 0;
+    bool overflow = false;
+    if (!m || !n || n % cna_weight_bank || n > (m == 1 ? 8160u : 4096u) || k < 512 || k > int8_max_slice_k ||
+        k % 64u)
+        return false;
+
+    uint32_t grains = 0, cbuf0 = 0;
+    if (sdk) {
+        const uint32_t max_lines = (sdb * 32768u) / (sw * k);
+        grains = 16u * min_u32(sh + 1u, std::max(2u, max_lines));
+        cbuf0 = (((cna_bank_limit - sdb) << 4) | sdb) | (data_reuse ? (1u << 12) : 0u);
+    } else {
+        const uint32_t cap = 1u << (31 - __builtin_clz(131072u / k));
+        const uint32_t grp = (k + 511u) / 512u;
+        const int32_t raw_banks =
+            177 - 15 * int32_t(grp - 1u) - 15 * int32_t(grp) * int32_t((m + 63u) / 64u - 1u);
+        cbuf0 = raw_banks > 0x1b ? uint32_t(raw_banks) : 0x1bu;
+        if (m == 1 && (k == 3584 || k == 4096) && (n >= 512 || n == 320 || n == 352))
+            cbuf0 = 0xb1;
+        grains = 16u * min_u32(m + 1u, cap);
+    }
+    const uint32_t shp = sdk ? ((sw << 16) | sh) : ((1u << 16) | m);
+    const uint32_t ext = sdk ? (((sh - 1u) << 16) | (sw - 1u)) : ((m - 1u) << 16);
+    const uint32_t u = 1u << 16;
+
+    auto write_command = [&](uint64_t type, uint32_t address, uint32_t value = 0) {
+        if (word_count >= command_words) {
+            overflow = true;
+            return;
+        }
+        dst[word_count++] = (type << 48) | (uint64_t(value) << 16) | address;
+    };
+
+    const struct {
+        uint32_t address;
+        std::initializer_list<uint32_t> values;
+        uint32_t zero_words = 0;
+    } program[] = {
+        {npu::cna_cbuf_con0, {cbuf0}},
+        {npu::cna_control_1104, {0}},
+        {npu::cna_control_1100, {0}},
+        {npu::cna_conv_con1, {1u << 29}},
+        {npu::dpu_s_pointer, {0xe}},
+        {npu::cna_conv_con1, {1u << 29, grains, 9}},
+        {npu::cna_data_size0, {shp, ((k - 1u) << 16) | k, sdk ? sw : 1u, m, k * n, k, 0x01010000u | n}},
+        {npu::cna_cbuf_con0, {cbuf0, sdk ? (sw * k / 64u) : ((k + 63u) / 64u)}},
+        {npu::cna_cvt_con0, {11, u, u, u, u}, 3},
+        {npu::cna_feature_data_addr,
+         {a, 0, 0x000f000fu, sdk ? sw : (k / 16u), sdk ? (sw * (sh - 1u)) : 0u, shp, k}},
+        {npu::cna_control_1100, {}, 2},
+        {npu::cna_dcomp_addr0, {wt}},
+        {npu::cna_control_1140, {}, 18},
+        {npu::core_misc_cfg, {1, ext, n - 1u, 0}},
+        {npu::core_reserved_3030, {0}},
+        {npu::dpu_feature_mode_cfg, {0x1e4, 0x80000000u, 0}},
+        {npu::dpu_dst_base_addr, {c, sdk ? (m * 16u) : 16u}},
+        {npu::dpu_data_cube_width,
+         {sdk ? (sw - 1u) : 0u, sdk ? (sh - 1u) : (m - 1u),
+          sdk ? 0u : (((n / 4u - 1u) << 16) | (n / 4u - 1u)), ((n - 1u) << 16) | (n - 1u)}},
+        {npu::dpu_bs_cfg, {0x53, 0, 0, 0, 0x7fc, 0, n - 1u, ext, 0x53}, 3},
+        {npu::dpu_ew_cfg, {0x383, 0, 1, 0, 0, 1, 0}},
+        {npu::dpu_reserved_4090, {}, 8},
+        {npu::dpu_surface_add, {sdk ? (m * 128u) : 0x80u, 0}},
+        {npu::dpu_lut_access_cfg, {}, 12},
+    };
+
+    for (auto [address, values, zero_words] : program) {
+        uint64_t type = address < npu::core_misc_cfg   ? npu::cna_command
+                        : address < npu::dpu_s_pointer ? npu::core_command
+                                                       : npu::dpu_command;
+        for (auto value : values) {
+            write_command(type, address, value);
+            address += 4;
+        }
+        for (uint32_t i = 0; i < zero_words; ++i)
+            write_command(type, address + 4 * i);
+    }
+
+    write_command(next || rocket ? 0x101 : 1, next || rocket ? 0x10 : 0, next);
+    write_command(0x101, 0x14, next ? 55 : 0);
+    write_command(0x41, 0);
+    write_command(0x81, 8, 0xd);
+    return !overflow && word_count == command_words;
+}
+
+static bool row_amax_finite(const float *x, uint32_t k, float &amax) {
+    uint32_t i = 0;
+    float best = 0.0f;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const uint32x4_t exp_mask = vdupq_n_u32(0x7f800000u);
+    uint32x4_t bad = vdupq_n_u32(0);
+    float32x4_t vmax0 = vdupq_n_f32(0.0f), vmax1 = vdupq_n_f32(0.0f);
+    for (; i + 8 <= k; i += 8) {
+        float32x4_t v0 = vld1q_f32(x + i), v1 = vld1q_f32(x + i + 4);
+        bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), exp_mask), exp_mask));
+        bad = vorrq_u32(bad, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), exp_mask), exp_mask));
+        vmax0 = vmaxq_f32(vmax0, vabsq_f32(v0));
+        vmax1 = vmaxq_f32(vmax1, vabsq_f32(v1));
+    }
+    if (vmaxvq_u32(bad))
+        return false;
+    best = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
+#endif
+    for (; i < k; ++i) {
+        if (!std::isfinite(x[i]))
+            return false;
+        float a = std::fabs(x[i]);
+        if (a > best)
+            best = a;
+    }
+    amax = best;
+    return true;
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static inline int8x16_t pack_s32x16_to_s8x16(int32x4_t q0, int32x4_t q1, int32x4_t q2, int32x4_t q3) {
+    int16x8_t lo = vqmovn_high_s32(vqmovn_s32(q0), q1);
+    int16x8_t hi = vqmovn_high_s32(vqmovn_s32(q2), q3);
+    return vmaxq_s8(vqmovn_high_s16(vqmovn_s16(lo), hi), vdupq_n_s8(-127));
+}
+#endif
+
+static void quantize_row_1d(const float *x, uint32_t kl, uint32_t kp, float inv, int8_t *dst) {
+    uint32_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    for (; i + 16 <= kl; i += 16) {
+        vst1q_s8(dst + i, pack_s32x16_to_s8x16(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i), vinv)),
+                                               vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv)),
+                                               vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 8), vinv)),
+                                               vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + i + 12), vinv))));
+    }
+#endif
+    for (; i < kl; ++i)
+        dst[i] = int8_t(std::max(-127.0f, std::min(127.0f, std::nearbyintf(x[i] * inv))));
+    if (kp > kl)
+        memset(dst + kl, 0, kp - kl);
+}
+
+static void quantize_4rows_sdk(const float *const xr[4], const float inv[4], uint32_t kl, uint32_t kp,
+                               uint32_t mr, uint32_t rb, int8_t *tile, bool flush) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const float32x4_t vs[4] = {vdupq_n_f32(inv[0]), vdupq_n_f32(inv[1]), vdupq_n_f32(inv[2]),
+                               vdupq_n_f32(inv[3])};
+#endif
+    for (uint32_t c = 0; c < kp; c += 16) {
+        int8_t *dst64 = tile + (size_t(c >> 4) * mr + rb) * 16;
+        if (c + 16 <= kl) {
+            for (uint32_t l = 0; l < 4; ++l) {
+                const float *xk = xr[l] + c;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                vst1q_s8(dst64 + l * 16,
+                         pack_s32x16_to_s8x16(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xk), vs[l])),
+                                              vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xk + 4), vs[l])),
+                                              vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xk + 8), vs[l])),
+                                              vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xk + 12), vs[l]))));
+#else
+                for (uint32_t j = 0; j < 16; ++j)
+                    dst64[l * 16 + j] =
+                        int8_t(std::max(-127.0f, std::min(127.0f, std::nearbyintf(xk[j] * inv[l]))));
+#endif
+            }
+        } else if (c < kl) {
+            const uint32_t rem = kl - c;
+            for (uint32_t l = 0; l < 4; ++l) {
+                const float *xk = xr[l] + c;
+                int8_t *d16 = dst64 + l * 16;
+                for (uint32_t j = 0; j < rem; ++j)
+                    d16[j] = int8_t(std::max(-127.0f, std::min(127.0f, std::nearbyintf(xk[j] * inv[l]))));
+                memset(d16 + rem, 0, 16 - rem);
+            }
+        } else {
+            memset(dst64, 0, 64);
+        }
+        if (flush)
+            cache_line_sync(dst64, true);
+    }
+}
+
+static void dequant_row_1d(const int32_t *const srcs[], uint32_t nk, const float sa[], const float *ws,
+                           float *dst, uint32_t cols, bool acc) {
+    uint32_t j = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (nk == 1) {
+        const int32_t *s0 = srcs[0];
+        const float32x4_t vsa = vdupq_n_f32(sa[0]);
+        for (; j + 16 <= cols; j += 16) {
+            for (uint32_t o = 0; o < 16; o += 4) {
+                float32x4_t v = vmulq_f32(vcvtq_f32_s32(vld1q_s32(s0 + j + o)), vsa);
+                if (ws)
+                    v = vmulq_f32(v, vld1q_f32(ws + j + o));
+                if (acc)
+                    v = vaddq_f32(v, vld1q_f32(dst + j + o));
+                vst1q_f32(dst + j + o, v);
+            }
+        }
+        for (; j + 4 <= cols; j += 4) {
+            float32x4_t v = vmulq_f32(vcvtq_f32_s32(vld1q_s32(s0 + j)), vsa);
+            if (ws)
+                v = vmulq_f32(v, vld1q_f32(ws + j));
+            if (acc)
+                v = vaddq_f32(v, vld1q_f32(dst + j));
+            vst1q_f32(dst + j, v);
+        }
+    } else {
+        float32x4_t vsa[int8_max_slices];
+        for (uint32_t ki = 0; ki < nk; ++ki)
+            vsa[ki] = vdupq_n_f32(sa[ki]);
+        for (; j + 4 <= cols; j += 4) {
+            float32x4_t v = vmulq_f32(vcvtq_f32_s32(vld1q_s32(srcs[0] + j)), vsa[0]);
+            for (uint32_t ki = 1; ki < nk; ++ki)
+                v = vfmaq_f32(v, vcvtq_f32_s32(vld1q_s32(srcs[ki] + j)), vsa[ki]);
+            if (ws)
+                v = vmulq_f32(v, vld1q_f32(ws + j));
+            if (acc)
+                v = vaddq_f32(v, vld1q_f32(dst + j));
+            vst1q_f32(dst + j, v);
+        }
+    }
+#endif
+    for (; j < cols; ++j) {
+        float v = 0.0f;
+        for (uint32_t ki = 0; ki < nk; ++ki)
+            v += float(srcs[ki][j]) * sa[ki];
+        if (ws)
+            v *= ws[j];
+        dst[j] = acc ? dst[j] + v : v;
+    }
+}
+
+static void dequant_4rows_sdk(const int32_t *const srcs[], uint32_t nk, const float sa[int8_max_slices][4],
+                              const float *ws, float *const drow[4], uint32_t mr, uint32_t rb, uint32_t cols,
+                              bool acc) {
+    uint32_t c = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const size_t step = size_t(mr) * 4;
+    const float32x4_t vsa00 = vdupq_n_f32(sa[0][0]), vsa01 = vdupq_n_f32(sa[0][1]);
+    const float32x4_t vsa02 = vdupq_n_f32(sa[0][2]), vsa03 = vdupq_n_f32(sa[0][3]);
+    for (; c + 4 <= cols; c += 4) {
+        const size_t blk_off = (size_t(c >> 2) * mr + rb) * 4;
+        const int32_t *s0 = srcs[0] + blk_off;
+        __builtin_prefetch(s0 + step * 4, 0, 0);
+        float32x4_t a0 = vmulq_f32(vcvtq_f32_s32(vld1q_s32(s0 + 0)), vsa00);
+        float32x4_t a1 = vmulq_f32(vcvtq_f32_s32(vld1q_s32(s0 + 4)), vsa01);
+        float32x4_t a2 = vmulq_f32(vcvtq_f32_s32(vld1q_s32(s0 + 8)), vsa02);
+        float32x4_t a3 = vmulq_f32(vcvtq_f32_s32(vld1q_s32(s0 + 12)), vsa03);
+        for (uint32_t ki = 1; ki < nk; ++ki) {
+            const int32_t *sk = srcs[ki] + blk_off;
+            __builtin_prefetch(sk + step * 4, 0, 0);
+            a0 = vfmaq_f32(a0, vcvtq_f32_s32(vld1q_s32(sk + 0)), vdupq_n_f32(sa[ki][0]));
+            a1 = vfmaq_f32(a1, vcvtq_f32_s32(vld1q_s32(sk + 4)), vdupq_n_f32(sa[ki][1]));
+            a2 = vfmaq_f32(a2, vcvtq_f32_s32(vld1q_s32(sk + 8)), vdupq_n_f32(sa[ki][2]));
+            a3 = vfmaq_f32(a3, vcvtq_f32_s32(vld1q_s32(sk + 12)), vdupq_n_f32(sa[ki][3]));
+        }
+        if (ws) {
+            const float32x4_t vw = vld1q_f32(ws + c);
+            a0 = vmulq_f32(a0, vw);
+            a1 = vmulq_f32(a1, vw);
+            a2 = vmulq_f32(a2, vw);
+            a3 = vmulq_f32(a3, vw);
+        }
+        if (acc) {
+            a0 = vaddq_f32(a0, vld1q_f32(drow[0] + c));
+            a1 = vaddq_f32(a1, vld1q_f32(drow[1] + c));
+            a2 = vaddq_f32(a2, vld1q_f32(drow[2] + c));
+            a3 = vaddq_f32(a3, vld1q_f32(drow[3] + c));
+        }
+        vst1q_f32(drow[0] + c, a0);
+        vst1q_f32(drow[1] + c, a1);
+        vst1q_f32(drow[2] + c, a2);
+        vst1q_f32(drow[3] + c, a3);
+    }
+#endif
+    for (; c < cols; ++c) {
+        const size_t off_el = (size_t(c >> 2) * mr + rb) * 4 + (c & 3u);
+        for (uint32_t l = 0; l < 4; ++l) {
+            float v = 0.0f;
+            for (uint32_t ki = 0; ki < nk; ++ki)
+                v += float(srcs[ki][off_el + size_t(l) * 4]) * sa[ki][l];
+            if (ws)
+                v *= ws[c];
+            drow[l][c] = acc ? drow[l][c] + v : v;
+        }
+    }
+}
+
+static int pack_weights_i8(submit_context &ctx, buffer &buf, uint32_t n, uint32_t kl, uint32_t kp,
+                           uint32_t stride, const int8_t *src, int32_t domain = 0) {
+    const uint32_t np = align_up(n);
+    const uint64_t total_bytes = uint64_t(np) * kp;
+    if (total_bytes > UINT32_MAX - page_bytes)
+        return -EOVERFLOW;
+    if (int rc = ctx.prepare_write(buf, uint32_t(total_bytes), domain))
+        return rc;
+    auto *dst = static_cast<int8_t *>(buf.ptr);
+    const uint32_t nblocks = np >> 5;
+    const uint32_t kblocks = kp >> 5;
+    [[maybe_unused]] const bool parallel = total_bytes >= parallel_pack_elements;
+    FAST_OMP(omp parallel num_threads(transfer_threads) if (parallel)) {
+        FAST_OMP(omp for)
+        for (uint32_t nb = 0; nb < nblocks; ++nb) {
+            for (uint32_t kb = 0; kb < kblocks; ++kb) {
+                int8_t *tile = dst + (size_t(nb) * kblocks + kb) * 1024;
+                const uint32_t k0 = kb << 5;
+                for (uint32_t nn = 0; nn < 32; ++nn) {
+                    const uint32_t row = (nb << 5) + nn;
+                    int8_t *d32 = tile + size_t(nn) * 32;
+                    if (row < n && k0 + 32 <= kl) {
+                        memcpy(d32, src + size_t(row) * stride + k0, 32);
+                    } else if (row < n && k0 < kl) {
+                        const uint32_t av = kl - k0;
+                        memcpy(d32, src + size_t(row) * stride + k0, av);
+                        memset(d32 + av, 0, 32 - av);
+                    } else {
+                        memset(d32, 0, 32);
+                    }
+                }
+                if (!ctx.use_rocket && fast_cache_enabled) {
+                    for (uint32_t off = 0; off < 1024; off += cache_line_bytes)
+                        cache_line_sync(tile + off, true);
+                }
+            }
+        }
+        if (!ctx.use_rocket && fast_cache_enabled)
+            CACHE_SYNC();
+    }
+    if (ctx.use_rocket || !fast_cache_enabled)
+        return ctx.sync(buf, true);
+    return 0;
+}
+
+static uint32_t int8_bo_strip_n(bool use_rocket, uint32_t k) {
+    if (use_rocket)
+        return 12288u;
+    const uint32_t sk = int8_slice_k(k);
+    const uint32_t max_kp = k > sk ? sk : int8_padded_depth(k);
+    const uint32_t units = (512u << 20) / (24384u * max_kp);
+    return std::max(1u, units) * 24384u;
+}
+
+struct i8_ktile {
+    uint32_t k_off, k_len, k_pad;
+    size_t a_off;
+};
+
+static int quantize_i8_vendor_input(freerknpu_device *device, buffer &in_buf, int32_t domain,
+                                    uint32_t m_batch, uint32_t k, const float *a_batch,
+                                    const i8_ktile ktiles[int8_max_slices], uint32_t nk, uint32_t max_kp,
+                                    uint32_t max_m, size_t a_total, bool use_sdk, float *scales_a) {
+    if (int rc = device->prepare_write(in_buf, uint32_t(a_total), domain))
+        return rc;
+    auto *a_base = static_cast<int8_t *>(in_buf.ptr);
+    int bad = 0;
+    const bool inline_clean = fast_cache_enabled;
+
+    if (use_sdk) {
+        const uint32_t n_blk = m_batch / 4u;
+        FAST_OMP(omp parallel num_threads(transfer_threads)
+                     reduction(| : bad) if (n_blk > 1 && m_batch * max_kp >= 16384u)) {
+            FAST_OMP(omp for)
+            for (uint32_t blk = 0; blk < n_blk; ++blk) {
+                const uint32_t r_abs = blk * 4u;
+                const uint32_t ri = r_abs / max_m, r0 = ri * max_m;
+                const uint32_t mr = min_u32(max_m, m_batch - r0), rb = r_abs - r0;
+                for (uint32_t ki = 0; ki < nk; ++ki) {
+                    const auto &kt = ktiles[ki];
+                    const float *xr[4];
+                    float inv[4];
+                    bool ok = true;
+                    for (uint32_t l = 0; l < 4; ++l) {
+                        xr[l] = a_batch + size_t(r_abs + l) * k + kt.k_off;
+                        float amax = 0.0f;
+                        if (!row_amax_finite(xr[l], kt.k_len, amax)) {
+                            ok = false;
+                            break;
+                        }
+                        float sc = amax / 127.0f;
+                        if (sc > 1e-30f) {
+                            scales_a[size_t(ki) * m_batch + r_abs + l] = sc;
+                            inv[l] = 1.0f / sc;
+                        } else {
+                            scales_a[size_t(ki) * m_batch + r_abs + l] = 0.0f;
+                            inv[l] = 0.0f;
+                        }
+                    }
+                    if (!ok) {
+                        bad = 1;
+                        continue;
+                    }
+                    int8_t *tile = a_base + kt.a_off + size_t(r0) * kt.k_pad;
+                    quantize_4rows_sdk(xr, inv, kt.k_len, kt.k_pad, mr, rb, tile, inline_clean);
+                }
+            }
+            if (inline_clean)
+                CACHE_SYNC();
+        }
+    } else {
+        FAST_OMP(omp parallel num_threads(transfer_threads)
+                     reduction(| : bad) if (m_batch > 1 && m_batch * max_kp >= 16384u)) {
+            FAST_OMP(omp for)
+            for (uint32_t r = 0; r < m_batch; ++r) {
+                for (uint32_t ki = 0; ki < nk; ++ki) {
+                    const auto &kt = ktiles[ki];
+                    const float *xr = a_batch + size_t(r) * k + kt.k_off;
+                    float amax = 0.0f;
+                    if (!row_amax_finite(xr, kt.k_len, amax)) {
+                        bad = 1;
+                        continue;
+                    }
+                    float sc = amax / 127.0f;
+                    float inv = sc > 1e-30f ? 1.0f / sc : 0.0f;
+                    scales_a[size_t(ki) * m_batch + r] = sc > 1e-30f ? sc : 0.0f;
+                    int8_t *dst_row = a_base + kt.a_off + size_t(r) * kt.k_pad;
+                    quantize_row_1d(xr, kt.k_len, kt.k_pad, inv, dst_row);
+                    if (inline_clean) {
+                        for (uint32_t off = 0; off < kt.k_pad; off += cache_line_bytes)
+                            cache_line_sync(dst_row + off, true);
+                    }
+                }
+            }
+            if (inline_clean)
+                CACHE_SYNC();
+        }
+    }
+    if (bad)
+        return nonfinite_input;
+    if (!inline_clean)
+        return device->sync(in_buf, true);
+    return 0;
+}
+
+static void dequant_i8_vendor_sdk_blk(const int32_t *c_out, const i8_part_slice *slices, size_t slices_per_rk,
+                                      uint32_t ki_beg, uint32_t ki_cnt, uint32_t m_batch, uint32_t max_m,
+                                      uint32_t blk, bool inline_inval, const float *scales_a,
+                                      const float *ws_chunk, float *c_batch, uint32_t n_stride,
+                                      uint32_t col_base, uint32_t chunk_n, bool acc) {
+    const uint32_t r_abs = blk * 4u;
+    const uint32_t ri = r_abs / max_m, r0 = ri * max_m;
+    const uint32_t mr = min_u32(max_m, m_batch - r0), rb = r_abs - r0;
+    const size_t base_s = size_t(ri) * ki_cnt * slices_per_rk;
+    if (inline_inval) {
+        for (size_t pi = 0; pi < slices_per_rk; ++pi) {
+            const auto &ps0 = slices[base_s + pi];
+            if (ps0.col_off >= chunk_n)
+                continue;
+            const uint32_t groups = (min_u32(ps0.width, chunk_n - ps0.col_off) + 3u) >> 2;
+            for (uint32_t local_ki = 0; local_ki < ki_cnt; ++local_ki) {
+                const int32_t *base = c_out + slices[base_s + local_ki * slices_per_rk + pi].c_off;
+                for (uint32_t g = 0; g < groups; ++g)
+                    cache_line_sync(const_cast<int32_t *>(base + (size_t(g) * mr + rb) * 4), false);
+            }
+        }
+        CACHE_SYNC();
+    }
+    float sa[int8_max_slices][4];
+    for (uint32_t local_ki = 0; local_ki < ki_cnt; ++local_ki)
+        for (uint32_t l = 0; l < 4; ++l)
+            sa[local_ki][l] = scales_a[size_t(ki_beg + local_ki) * m_batch + r_abs + l];
+    float *drow[4];
+    for (uint32_t l = 0; l < 4; ++l)
+        drow[l] = c_batch + size_t(r_abs + l) * n_stride + col_base;
+    const int32_t *srcs[int8_max_slices];
+    for (size_t pi = 0; pi < slices_per_rk; ++pi) {
+        const auto &ps0 = slices[base_s + pi];
+        if (ps0.col_off >= chunk_n)
+            continue;
+        const uint32_t cols = min_u32(ps0.width, chunk_n - ps0.col_off);
+        for (uint32_t local_ki = 0; local_ki < ki_cnt; ++local_ki)
+            srcs[local_ki] = c_out + slices[base_s + local_ki * slices_per_rk + pi].c_off;
+        float *drow_c[4] = {drow[0] + ps0.col_off, drow[1] + ps0.col_off, drow[2] + ps0.col_off,
+                            drow[3] + ps0.col_off};
+        dequant_4rows_sdk(srcs, ki_cnt, sa, ws_chunk ? ws_chunk + ps0.col_off : nullptr, drow_c, mr, rb, cols,
+                          acc);
+    }
+}
+
+static void dequant_i8_vendor_item(const int32_t *c_out, const i8_part_slice *slices, size_t slices_per_rk,
+                                   uint32_t ki_beg, uint32_t ki_cnt, uint32_t m_batch, uint32_t max_m,
+                                   bool use_sdk, bool inline_inval, const float *scales_a,
+                                   const float *ws_chunk, float *c_batch, uint32_t n_stride,
+                                   uint32_t col_base, uint32_t chunk_n, bool acc) {
+    if (use_sdk) {
+        const uint32_t n_blk = m_batch / 4u;
+        FAST_OMP(omp parallel for num_threads(transfer_threads) if (n_blk > 1 && size_t(m_batch) * chunk_n >= 16384u))
+        for (uint32_t blk = 0; blk < n_blk; ++blk) {
+            dequant_i8_vendor_sdk_blk(c_out, slices, slices_per_rk, ki_beg, ki_cnt, m_batch, max_m, blk,
+                                      inline_inval, scales_a, ws_chunk, c_batch, n_stride, col_base, chunk_n,
+                                      acc);
+        }
+    } else if (m_batch == 1) {
+        float sa[int8_max_slices];
+        for (uint32_t local_ki = 0; local_ki < ki_cnt; ++local_ki)
+            sa[local_ki] = scales_a[size_t(ki_beg + local_ki) * m_batch];
+        float *drow = c_batch + col_base;
+        FAST_OMP(omp parallel for num_threads(transfer_threads) if (chunk_n >= 16384u && slices_per_rk > 1))
+        for (size_t pi = 0; pi < slices_per_rk; ++pi) {
+            const auto &ps0 = slices[pi];
+            if (ps0.col_off >= chunk_n)
+                continue;
+            const uint32_t cols = min_u32(ps0.width, chunk_n - ps0.col_off);
+            const int32_t *srcs[int8_max_slices];
+            for (uint32_t local_ki = 0; local_ki < ki_cnt; ++local_ki)
+                srcs[local_ki] = c_out + slices[local_ki * slices_per_rk + pi].c_off;
+            if (inline_inval) {
+                const uint32_t bytes =
+                    ((cols * uint32_t(sizeof(int32_t)) + cache_line_bytes - 1u) & ~(cache_line_bytes - 1u));
+                for (uint32_t local_ki = 0; local_ki < ki_cnt; ++local_ki)
+                    for (uint32_t off = 0; off < bytes; off += cache_line_bytes)
+                        cache_line_sync(
+                            const_cast<char *>(reinterpret_cast<const char *>(srcs[local_ki]) + off), false);
+                CACHE_SYNC();
+            }
+            dequant_row_1d(srcs, ki_cnt, sa, ws_chunk ? ws_chunk + ps0.col_off : nullptr, drow + ps0.col_off,
+                           cols, acc);
+        }
+    } else {
+        FAST_OMP(omp parallel for num_threads(transfer_threads) if (m_batch > 1 && size_t(m_batch) * chunk_n >= 16384u))
+        for (uint32_t r_abs = 0; r_abs < m_batch; ++r_abs) {
+            const uint32_t ri = r_abs / max_m, r = r_abs % max_m;
+            float sa[int8_max_slices];
+            for (uint32_t local_ki = 0; local_ki < ki_cnt; ++local_ki)
+                sa[local_ki] = scales_a[size_t(ki_beg + local_ki) * m_batch + r_abs];
+            float *drow = c_batch + size_t(r_abs) * n_stride + col_base;
+            const int32_t *srcs[int8_max_slices];
+            const size_t base_s = size_t(ri) * ki_cnt * slices_per_rk;
+            for (size_t pi = 0; pi < slices_per_rk; ++pi) {
+                const auto &ps0 = slices[base_s + pi];
+                if (ps0.col_off >= chunk_n)
+                    continue;
+                const uint32_t cols = min_u32(ps0.width, chunk_n - ps0.col_off);
+                for (uint32_t local_ki = 0; local_ki < ki_cnt; ++local_ki) {
+                    const auto &psk = slices[base_s + local_ki * slices_per_rk + pi];
+                    srcs[local_ki] = c_out + psk.c_off + size_t(r) * psk.width;
+                }
+                dequant_row_1d(srcs, ki_cnt, sa, ws_chunk ? ws_chunk + ps0.col_off : nullptr,
+                               drow + ps0.col_off, cols, acc);
+            }
+        }
+    }
+}
+
+static int run_i8_vendor(freerknpu_device *device, uint32_t m_batch, uint32_t n, uint32_t k,
+                         const float *a_batch, const int8_t *w, const freerknpu_weight *packed,
+                         const float *w_scale, float *c_batch) {
+    const uint32_t sk = int8_slice_k(k);
+    const uint32_t nk = 1u + (k - 1u) / sk;
+    i8_ktile ktiles[int8_max_slices]{};
+    uint32_t max_kp = 0;
+    size_t a_total = 0;
+    for (uint32_t ki = 0; ki < nk; ++ki) {
+        const uint32_t k0 = ki * sk;
+        const uint32_t kl = min_u32(sk, k - k0);
+        const uint32_t kp = int8_padded_depth(kl);
+        ktiles[ki] = {k0, kl, kp, a_total};
+        max_kp = std::max(max_kp, kp);
+        a_total += ((size_t(m_batch) * kp + 63u) & ~size_t(63u));
+    }
+    if (a_total > UINT32_MAX - page_bytes)
+        return -EOVERFLOW;
+
+    const uint32_t max_m = max_kp <= 2048u ? 128u : 64u;
+    const uint32_t n_rtiles = (m_batch + max_m - 1u) / max_m;
+    bool use_sdk = true;
+    for (uint32_t ri = 0; ri < n_rtiles && use_sdk; ++ri) {
+        const uint32_t mr = min_u32(max_m, m_batch - ri * max_m);
+        for (uint32_t ki = 0; ki < nk; ++ki) {
+            uint32_t sh, sw, sdb;
+            if (!pick_int8_sdk_hw(mr, ktiles[ki].k_pad, sh, sw, sdb)) {
+                use_sdk = false;
+                break;
+            }
+        }
+    }
+
+    const int32_t domain = packed ? packed->domain : 0;
+    buffer &in_buf = device->input_for(domain);
+    buffer &out_buf = device->output_for(domain);
+
+    float scales_stack[512];
+    std::vector<float> scales_heap;
+    float *scales_a = scales_stack;
+    if (size_t(nk) * m_batch > 512u) {
+        scales_heap.resize(size_t(nk) * m_batch);
+        scales_a = scales_heap.data();
+    }
+    if (int rc = quantize_i8_vendor_input(device, in_buf, domain, m_batch, k, a_batch, ktiles, nk, max_kp,
+                                          max_m, a_total, use_sdk, scales_a))
+        return rc;
+
+    const uint32_t bo_strip_n = packed ? packed->i8_strip_n : int8_bo_strip_n(false, k);
+    const uint32_t n_bo_strips = 1u + (n - 1u) / bo_strip_n;
+    const uint32_t max_nt = m_batch == 1 ? 24384u : 12288u;
+    const uint32_t max_chunk_by_out =
+        std::max(max_nt, uint32_t(int8_max_output_bytes / (size_t(nk) * m_batch * sizeof(int32_t))) & ~31u);
+
+    for (uint32_t bs = 0; bs < n_bo_strips; ++bs) {
+        const uint32_t bo_n0 = bs * bo_strip_n;
+        const uint32_t bo_n = min_u32(bo_strip_n, n - bo_n0);
+        for (uint32_t ch_off = 0; ch_off < bo_n;) {
+            const uint32_t chunk_n = min_u32(bo_n - ch_off, packed ? max_chunk_by_out : max_nt);
+            const uint32_t chunk_np = align_up(chunk_n);
+            const uint32_t cores = core_count(chunk_np);
+
+            const uint32_t k_passes = packed ? 1u : nk;
+            for (uint32_t kp_idx = 0; kp_idx < k_passes; ++kp_idx) {
+                const uint32_t ki_beg = packed ? 0u : kp_idx;
+                const uint32_t ki_cnt = packed ? nk : 1u;
+                uint32_t w_dma[int8_max_slices]{};
+                if (packed) {
+                    for (uint32_t ki = 0; ki < nk; ++ki)
+                        w_dma[ki] = packed->strips[ki * n_bo_strips + bs].dma + ch_off * ktiles[ki].k_pad;
+                } else {
+                    const auto &kt = ktiles[ki_beg];
+                    if (int rc = pack_weights_i8(*device, device->weight_buf, chunk_n, kt.k_len, kt.k_pad, k,
+                                                 w + size_t(bo_n0 + ch_off) * k + kt.k_off))
+                        return rc;
+                    w_dma[0] = device->weight_buf.dma;
+                }
+
+                const uint64_t out_bytes = uint64_t(ki_cnt) * m_batch * chunk_np * sizeof(int32_t);
+                if (out_bytes > UINT32_MAX - page_bytes)
+                    return -EOVERFLOW;
+                if (int rc = device->reserve(out_buf, uint32_t(out_bytes), false, domain))
+                    return rc;
+                if (int rc = device->sync(out_buf, true))
+                    return rc;
+
+                const bool can_cache = packed && n_bo_strips == 1 && ch_off == 0 && chunk_n == bo_n;
+                vendor_i8_cache *vc = can_cache ? &packed->vendor_i8[m_batch == 1 ? 0 : 1] : nullptr;
+                const uint32_t cur_key[8] = {m_batch,     bo_n0 + ch_off, chunk_n, in_buf.dma,
+                                             out_buf.dma, w_dma[0],       0,       0};
+                const bool cache_hit =
+                    vc && vc->cmd.handle && vc->task.handle && memcmp(vc->key, cur_key, sizeof(cur_key)) == 0;
+
+                std::vector<i8_part_slice> tmp_slices;
+                const i8_part_slice *slices_ptr = nullptr;
+                size_t slices_per_rk = 0;
+                vendor_submit submit{};
+
+                if (cache_hit) {
+                    submit = vc->submit;
+                    slices_ptr = vc->slices.data();
+                    slices_per_rk = vc->slices_per_rk[0];
+                } else {
+                    column_range ctiles[64];
+                    uint32_t n_ctiles = 0;
+                    for (uint32_t c0 = 0; c0 < chunk_np;) {
+                        if (n_ctiles >= 64u)
+                            return -EOVERFLOW;
+                        uint32_t cw = min_u32(max_nt, chunk_np - c0);
+                        if (cores == 3 && chunk_np - (c0 + cw) > 0 && chunk_np - (c0 + cw) < 96u)
+                            cw -= 64u;
+                        ctiles[n_ctiles++] = {c0, cw};
+                        c0 += cw;
+                    }
+                    const uint32_t per_core = n_rtiles * ki_cnt * n_ctiles;
+                    const uint32_t ntasks = per_core * cores;
+
+                    struct body_spec {
+                        uint32_t mr, width, kp, sh, sw, sdb;
+                        bool reuse;
+                        uint32_t lhs, rhs, dst;
+                    };
+
+                    std::vector<i8_part_slice> &slices_vec = vc ? vc->slices : tmp_slices;
+                    slices_per_rk = size_t(n_ctiles) * cores;
+                    slices_vec.resize(size_t(n_rtiles) * ki_cnt * slices_per_rk);
+                    std::vector<body_spec> cb[3];
+                    for (uint32_t ci = 0; ci < cores; ++ci)
+                        cb[ci].reserve(per_core);
+
+                    size_t c_cur = 0;
+                    for (uint32_t ri = 0; ri < n_rtiles; ++ri) {
+                        const uint32_t r0 = ri * max_m;
+                        const uint32_t mr = min_u32(max_m, m_batch - r0);
+                        for (uint32_t local_ki = 0; local_ki < ki_cnt; ++local_ki) {
+                            const uint32_t ki = ki_beg + local_ki;
+                            const auto &kt = ktiles[ki];
+                            uint32_t sh = 0, sw = 0, sdb = 0;
+                            if (use_sdk)
+                                pick_int8_sdk_hw(mr, kt.k_pad, sh, sw, sdb);
+                            const uint32_t lhs = in_buf.dma + uint32_t(kt.a_off + size_t(r0) * kt.k_pad);
+                            size_t s_idx = (size_t(ri) * ki_cnt + local_ki) * slices_per_rk;
+                            for (uint32_t cti = 0; cti < n_ctiles; ++cti) {
+                                const uint32_t c0 = ctiles[cti].start, cw = ctiles[cti].width;
+                                const bool reuse = use_sdk && cti > 0;
+                                for (uint32_t ci = 0; ci < cores; ++ci) {
+                                    const auto part = split_columns(cw, ci, cores);
+                                    const uint32_t col = c0 + part.start;
+                                    slices_vec[s_idx++] = {col, part.width, c_cur};
+                                    cb[ci].push_back({mr, part.width, kt.k_pad, sh, sw, sdb, reuse, lhs,
+                                                      w_dma[local_ki] + col * kt.k_pad,
+                                                      out_buf.dma + uint32_t(c_cur * sizeof(int32_t))});
+                                    c_cur += size_t(mr) * part.width;
+                                }
+                            }
+                        }
+                    }
+
+                    buffer &cmd_buf = vc ? vc->cmd : device->commands.buf;
+                    buffer &tsk_buf = vc ? vc->task : device->task_buf;
+                    if (int rc = device->reserve(cmd_buf, ntasks * command_bytes, false, domain))
+                        return rc;
+                    if (int rc = device->reserve(tsk_buf, ntasks * sizeof(vendor_task), true, domain))
+                        return rc;
+                    if (!vc)
+                        memset(device->commands.key, 0, sizeof(device->commands.key));
+                    auto *words = static_cast<uint64_t *>(cmd_buf.ptr);
+                    auto *descs = static_cast<vendor_task *>(tsk_buf.ptr);
+                    for (uint32_t ci = 0, tid = 0; ci < cores; ++ci) {
+                        for (uint32_t j = 0; j < per_core; ++j, ++tid) {
+                            const auto &b = cb[ci][j];
+                            const uint32_t cmd_addr = cmd_buf.dma + tid * command_bytes;
+                            const uint32_t next_cmd = j + 1 < per_core ? cmd_addr + command_bytes : 0;
+                            if (!emit_int8_task(words + size_t(tid) * command_words, b.mr, b.width, b.kp,
+                                                b.lhs, b.rhs, b.dst, next_cmd, false, use_sdk, b.sh, b.sw,
+                                                b.sdb, b.reuse))
+                                return -EOVERFLOW;
+                            vendor_task &desc = descs[tid];
+                            desc.flags = 0;
+                            desc.op_idx = 0;
+                            desc.enable_mask = task_enable_mask;
+                            desc.int_mask = task_interrupt_mask;
+                            desc.int_clear = task_interrupt_clear;
+                            desc.int_status = 0;
+                            desc.regcfg_amount = vendor_task_words;
+                            desc.regcfg_offset = 0;
+                            desc.regcmd_addr = cmd_addr;
+                        }
+                    }
+                    if (int rc = device->sync(cmd_buf, true))
+                        return rc;
+                    if (int rc = device->sync(tsk_buf, true))
+                        return rc;
+                    submit.flags = submit_flags;
+                    submit.timeout = submit_timeout_ms;
+                    submit.task_number = ntasks;
+                    submit.task_obj_addr = tsk_buf.object;
+                    submit.iommu_domain_id = uint32_t(domain);
+                    submit.core_mask = (1u << cores) - 1u;
+                    submit.fence_fd = -1;
+                    for (uint32_t ci = 0; ci < cores; ++ci) {
+                        uint32_t slot = (cores == 3 ? 2 : 0) + ci;
+                        submit.subcore_task[slot].task_start = ci * per_core;
+                        submit.subcore_task[slot].task_number = per_core;
+                    }
+                    if (vc) {
+                        vc->submit = submit;
+                        vc->slices_per_rk[0] = uint32_t(slices_per_rk);
+                        memcpy(vc->key, cur_key, sizeof(cur_key));
+                    }
+                    slices_ptr = slices_vec.data();
+                }
+
+                if (int rc = drm_ioctl(device->fd, _IOWR('d', 0x41, vendor_submit), &submit)) {
+                    device->submit_failed = true;
+                    return rc;
+                }
+                if (device->profile)
+                    ++device->submissions;
+                const bool inline_inval = fast_cache_enabled && (use_sdk || m_batch == 1);
+                if (!inline_inval) {
+                    if (int rc = device->sync(out_buf, false)) {
+                        device->submit_failed = true;
+                        return rc;
+                    }
+                }
+
+                const auto *c_out = static_cast<const int32_t *>(out_buf.ptr);
+                const float *ws_chunk =
+                    packed ? (packed->scales.empty() ? nullptr : packed->scales.data() + bo_n0 + ch_off)
+                           : (w_scale ? w_scale + bo_n0 + ch_off : nullptr);
+                dequant_i8_vendor_item(c_out, slices_ptr, slices_per_rk, ki_beg, ki_cnt, m_batch, max_m,
+                                       use_sdk, inline_inval, scales_a, ws_chunk, c_batch, n, bo_n0 + ch_off,
+                                       chunk_n, !packed && kp_idx > 0);
+            }
+            ch_off += chunk_n;
+        }
+    }
+    return 0;
+}
+
+static int submit_i8_vendor_multi_cached(freerknpu_device *device, uint32_t m_batch,
+                                         const i8_ktile ktiles[int8_max_slices], uint32_t nk, uint32_t max_m,
+                                         uint32_t n_rtiles, bool use_sdk, uint32_t count,
+                                         const freerknpu_weight *const *weights, vendor_i8_cache &vc) {
+    const int32_t domain = weights[0]->domain;
+    const buffer &in_buf = device->input_for(domain);
+    const buffer &out_buf = device->output_for(domain);
+    uint32_t w_hash = 0;
+    for (uint32_t wi = 0; wi < count; ++wi)
+        w_hash = w_hash * 1315423911u ^ weights[wi]->strips[0].dma ^ (weights[wi]->n << 1);
+    const uint32_t cur_key[8] = {m_batch,     count,
+                                 w_hash,      in_buf.dma,
+                                 out_buf.dma, weights[count - 1]->strips[0].dma,
+                                 nk,          nk ? ktiles[0].k_pad : 0};
+    const bool cache_hit = vc.cmd.handle && vc.task.handle && memcmp(vc.key, cur_key, sizeof(cur_key)) == 0;
+
+    vendor_submit submit{};
+    if (cache_hit) {
+        submit = vc.submit;
+    } else {
+        const uint32_t cores = 3u;
+        const uint32_t max_nt = m_batch == 1 ? 24384u : 12288u;
+
+        struct body_spec {
+            uint32_t mr, width, kp, sh, sw, sdb;
+            bool reuse;
+            uint32_t lhs, rhs, dst;
+        };
+
+        std::vector<body_spec> cb[3];
+        vc.slices.clear();
+        size_t c_cur = 0;
+        for (uint32_t wi = 0; wi < count; ++wi) {
+            const uint32_t w_np = align_up(weights[wi]->n);
+            column_range ctiles[64];
+            uint32_t n_ctiles = 0;
+            for (uint32_t c0 = 0; c0 < w_np;) {
+                if (n_ctiles >= 64u)
+                    return -EOVERFLOW;
+                uint32_t cw = min_u32(max_nt, w_np - c0);
+                if (w_np - (c0 + cw) > 0 && w_np - (c0 + cw) < 96u)
+                    cw -= 64u;
+                ctiles[n_ctiles++] = {c0, cw};
+                c0 += cw;
+            }
+            vc.item_slice_base[wi] = uint32_t(vc.slices.size());
+            vc.slices_per_rk[wi] = n_ctiles * cores;
+            vc.slices.resize(vc.slices.size() + size_t(n_rtiles) * nk * vc.slices_per_rk[wi]);
+            for (uint32_t ri = 0; ri < n_rtiles; ++ri) {
+                const uint32_t r0 = ri * max_m, mr = min_u32(max_m, m_batch - r0);
+                for (uint32_t ki = 0; ki < nk; ++ki) {
+                    const auto &kt = ktiles[ki];
+                    uint32_t sh = 0, sw = 0, sdb = 0;
+                    if (use_sdk)
+                        pick_int8_sdk_hw(mr, kt.k_pad, sh, sw, sdb);
+                    const uint32_t lhs = in_buf.dma + uint32_t(kt.a_off + size_t(r0) * kt.k_pad);
+                    size_t s_idx = vc.item_slice_base[wi] + (size_t(ri) * nk + ki) * vc.slices_per_rk[wi];
+                    for (uint32_t cti = 0; cti < n_ctiles; ++cti) {
+                        const uint32_t c0 = ctiles[cti].start, cw = ctiles[cti].width;
+                        const bool reuse = use_sdk && (cti > 0 || (wi > 0 && n_rtiles == 1 && nk == 1));
+                        for (uint32_t ci = 0; ci < cores; ++ci) {
+                            const auto part = split_columns(cw, ci, cores);
+                            const uint32_t col = c0 + part.start;
+                            vc.slices[s_idx++] = {col, part.width, c_cur};
+                            const uint32_t sk = int8_slice_k(weights[wi]->k);
+                            const uint32_t strip_idx = kt.k_off / sk;
+                            const uint32_t strip_off = kt.k_off - strip_idx * sk;
+                            const uint32_t strip_kp =
+                                int8_padded_depth(min_u32(sk, weights[wi]->k - strip_idx * sk));
+                            cb[ci].push_back(
+                                {mr, part.width, kt.k_pad, sh, sw, sdb, reuse, lhs,
+                                 weights[wi]->strips[strip_idx].dma + col * strip_kp + strip_off * 32u,
+                                 out_buf.dma + uint32_t(c_cur * sizeof(int32_t))});
+                            c_cur += size_t(mr) * part.width;
+                        }
+                    }
+                }
+            }
+        }
+        const uint32_t per_core = uint32_t(cb[0].size());
+        const uint32_t ntasks = per_core * cores;
+        if (int rc = device->reserve(vc.cmd, ntasks * command_bytes, false, domain))
+            return rc;
+        if (int rc = device->reserve(vc.task, ntasks * sizeof(vendor_task), true, domain))
+            return rc;
+        auto *words = static_cast<uint64_t *>(vc.cmd.ptr);
+        auto *descs = static_cast<vendor_task *>(vc.task.ptr);
+        for (uint32_t ci = 0, tid = 0; ci < cores; ++ci) {
+            for (uint32_t j = 0; j < per_core; ++j, ++tid) {
+                const auto &b = cb[ci][j];
+                const uint32_t cmd_addr = vc.cmd.dma + tid * command_bytes;
+                const uint32_t next_cmd = j + 1 < per_core ? cmd_addr + command_bytes : 0;
+                if (!emit_int8_task(words + size_t(tid) * command_words, b.mr, b.width, b.kp, b.lhs, b.rhs,
+                                    b.dst, next_cmd, false, use_sdk, b.sh, b.sw, b.sdb, b.reuse))
+                    return -EOVERFLOW;
+                vendor_task &desc = descs[tid];
+                desc.flags = 0;
+                desc.op_idx = 0;
+                desc.enable_mask = task_enable_mask;
+                desc.int_mask = task_interrupt_mask;
+                desc.int_clear = task_interrupt_clear;
+                desc.int_status = 0;
+                desc.regcfg_amount = vendor_task_words;
+                desc.regcfg_offset = 0;
+                desc.regcmd_addr = cmd_addr;
+            }
+        }
+        if (int rc = device->sync(vc.cmd, true))
+            return rc;
+        if (int rc = device->sync(vc.task, true))
+            return rc;
+        submit.flags = submit_flags;
+        submit.timeout = submit_timeout_ms;
+        submit.task_number = ntasks;
+        submit.task_obj_addr = vc.task.object;
+        submit.iommu_domain_id = uint32_t(domain);
+        submit.core_mask = 7u;
+        submit.fence_fd = -1;
+        for (uint32_t ci = 0; ci < cores; ++ci) {
+            submit.subcore_task[2 + ci].task_start = ci * per_core;
+            submit.subcore_task[2 + ci].task_number = per_core;
+        }
+        vc.submit = submit;
+        memcpy(vc.key, cur_key, sizeof(cur_key));
+    }
+
+    if (int rc = drm_ioctl(device->fd, _IOWR('d', 0x41, vendor_submit), &submit)) {
+        device->submit_failed = true;
+        return rc;
+    }
+    if (device->profile)
+        ++device->submissions;
+    return 0;
+}
+
+static int run_i8_vendor_multi(freerknpu_device *device, uint32_t m_batch, uint32_t k, const float *a_batch,
+                               uint32_t count, const freerknpu_weight *const *weights,
+                               float *const *outputs) {
+    const uint32_t sk = int8_slice_k(k);
+    const uint32_t nk = 1u + (k - 1u) / sk;
+    i8_ktile ktiles[int8_max_slices]{};
+    uint32_t max_kp = 0;
+    size_t a_total = 0;
+    for (uint32_t ki = 0; ki < nk; ++ki) {
+        const uint32_t k0 = ki * sk;
+        const uint32_t kl = min_u32(sk, k - k0);
+        const uint32_t kp = int8_padded_depth(kl);
+        ktiles[ki] = {k0, kl, kp, a_total};
+        max_kp = std::max(max_kp, kp);
+        a_total += ((size_t(m_batch) * kp + 63u) & ~size_t(63u));
+    }
+    if (a_total > UINT32_MAX - page_bytes)
+        return -EOVERFLOW;
+
+    const uint32_t max_m = max_kp <= 2048u ? 128u : 64u;
+    const uint32_t n_rtiles = (m_batch + max_m - 1u) / max_m;
+    bool use_sdk = true;
+    for (uint32_t ri = 0; ri < n_rtiles && use_sdk; ++ri) {
+        const uint32_t mr = min_u32(max_m, m_batch - ri * max_m);
+        for (uint32_t ki = 0; ki < nk; ++ki) {
+            uint32_t sh, sw, sdb;
+            if (!pick_int8_sdk_hw(mr, ktiles[ki].k_pad, sh, sw, sdb)) {
+                use_sdk = false;
+                break;
+            }
+        }
+    }
+
+    const int32_t domain = weights[0]->domain;
+    buffer &in_buf = device->input_for(domain);
+    buffer &out_buf = device->output_for(domain);
+
+    float scales_stack[512];
+    std::vector<float> scales_heap;
+    float *scales_a = scales_stack;
+    if (size_t(nk) * m_batch > 512u) {
+        scales_heap.resize(size_t(nk) * m_batch);
+        scales_a = scales_heap.data();
+    }
+    if (int rc = quantize_i8_vendor_input(device, in_buf, domain, m_batch, k, a_batch, ktiles, nk, max_kp,
+                                          max_m, a_total, use_sdk, scales_a))
+        return rc;
+
+    uint64_t total_out_elems = 0;
+    for (uint32_t wi = 0; wi < count; ++wi)
+        total_out_elems += uint64_t(nk) * m_batch * align_up(weights[wi]->n);
+    const uint64_t out_bytes = total_out_elems * sizeof(int32_t);
+    if (out_bytes > UINT32_MAX - page_bytes)
+        return -EOVERFLOW;
+    if (int rc = device->reserve(out_buf, uint32_t(out_bytes), false, domain))
+        return rc;
+    if (int rc = device->sync(out_buf, true))
+        return rc;
+
+    vendor_i8_cache &vc = weights[0]->vendor_i8_multi[m_batch == 1 ? 0 : 1];
+    if (int rc = submit_i8_vendor_multi_cached(device, m_batch, ktiles, nk, max_m, n_rtiles, use_sdk, count,
+                                               weights, vc))
+        return rc;
+
+    const bool inline_inval = fast_cache_enabled && (use_sdk || m_batch == 1);
+    if (!inline_inval) {
+        if (int rc = device->sync(out_buf, false)) {
+            device->submit_failed = true;
+            return rc;
+        }
+    }
+
+    const auto *c_out = static_cast<const int32_t *>(out_buf.ptr);
+    if (use_sdk) {
+        const uint32_t n_blk = m_batch / 4u;
+        FAST_OMP(omp parallel for num_threads(transfer_threads) if (n_blk > 1))
+        for (uint32_t blk = 0; blk < n_blk; ++blk) {
+            for (uint32_t wi = 0; wi < count; ++wi) {
+                const float *ws = weights[wi]->scales.empty() ? nullptr : weights[wi]->scales.data();
+                dequant_i8_vendor_sdk_blk(c_out, vc.slices.data() + vc.item_slice_base[wi],
+                                          vc.slices_per_rk[wi], 0, nk, m_batch, max_m, blk, inline_inval,
+                                          scales_a, ws, outputs[wi], weights[wi]->n, 0, weights[wi]->n,
+                                          false);
+            }
+        }
+    } else {
+        for (uint32_t wi = 0; wi < count; ++wi) {
+            const float *ws = weights[wi]->scales.empty() ? nullptr : weights[wi]->scales.data();
+            dequant_i8_vendor_item(c_out, vc.slices.data() + vc.item_slice_base[wi], vc.slices_per_rk[wi], 0,
+                                   nk, m_batch, max_m, false, inline_inval, scales_a, ws, outputs[wi],
+                                   weights[wi]->n, 0, weights[wi]->n, false);
+        }
+    }
+    return 0;
+}
+
+static int run_i8_rocket(freerknpu_device *device, uint32_t m_batch, uint32_t n, uint32_t k,
+                         const float *a_batch, const int8_t *w, const freerknpu_weight *packed,
+                         const float *w_scale, float *c_batch) {
+    const uint32_t sk = int8_slice_k(k);
+    const uint32_t nk = 1u + (k - 1u) / sk;
+    const uint32_t strip_n = 12288u;
+    const uint32_t n_strips = 1u + (n - 1u) / strip_n;
+    const uint32_t stride = device->lanes(n);
+    const uint32_t copies = device->shared_vm ? 1u : stride;
+    std::vector<float> scales_a(m_batch);
+
+    for (uint32_t ki = 0; ki < nk; ++ki) {
+        const uint32_t k0 = ki * sk;
+        const uint32_t kl = min_u32(sk, k - k0);
+        const uint32_t kp = int8_padded_depth(kl);
+        const uint32_t max_m = kp <= 2048u ? 128u : 64u;
+        const uint32_t n_rtiles = (m_batch + max_m - 1u) / max_m;
+        if (n_rtiles > max_rocket_tasks)
+            return -EINVAL;
+        bool use_sdk = true;
+        for (uint32_t ri = 0; ri < n_rtiles && use_sdk; ++ri) {
+            uint32_t sh, sw, sdb;
+            if (!pick_int8_sdk_hw(min_u32(max_m, m_batch - ri * max_m), kp, sh, sw, sdb))
+                use_sdk = false;
+        }
+
+        int8_t *inputs[3]{};
+        for (uint32_t i = 0; i < copies; ++i) {
+            auto &ctx = device->lane(i);
+            if (int rc = ctx.prepare_write(ctx.input_buf, m_batch * kp))
+                return rc;
+            inputs[i] = static_cast<int8_t *>(ctx.input_buf.ptr);
+        }
+        int bad = 0;
+        if (use_sdk) {
+            for (uint32_t blk = 0; blk < m_batch / 4u; ++blk) {
+                const uint32_t r_abs = blk * 4u, ri = r_abs / max_m, r0 = ri * max_m;
+                const uint32_t mr = min_u32(max_m, m_batch - r0), rb = r_abs - r0;
+                const float *xr[4];
+                float inv[4];
+                for (uint32_t l = 0; l < 4; ++l) {
+                    xr[l] = a_batch + size_t(r_abs + l) * k + k0;
+                    float amax = 0.0f;
+                    if (!row_amax_finite(xr[l], kl, amax)) {
+                        bad = 1;
+                        break;
+                    }
+                    float sc = amax / 127.0f;
+                    scales_a[r_abs + l] = sc > 1e-30f ? sc : 0.0f;
+                    inv[l] = sc > 1e-30f ? 1.0f / sc : 0.0f;
+                }
+                if (bad)
+                    break;
+                quantize_4rows_sdk(xr, inv, kl, kp, mr, rb, inputs[0] + size_t(r0) * kp, false);
+            }
+        } else {
+            for (uint32_t r = 0; r < m_batch; ++r) {
+                const float *xr = a_batch + size_t(r) * k + k0;
+                float amax = 0.0f;
+                if (!row_amax_finite(xr, kl, amax)) {
+                    bad = 1;
+                    break;
+                }
+                float sc = amax / 127.0f;
+                scales_a[r] = sc > 1e-30f ? sc : 0.0f;
+                quantize_row_1d(xr, kl, kp, sc > 1e-30f ? 1.0f / sc : 0.0f, inputs[0] + size_t(r) * kp);
+            }
+        }
+        if (bad)
+            return nonfinite_input;
+        for (uint32_t lane = 1; lane < copies; ++lane)
+            memcpy(inputs[lane], inputs[0], size_t(m_batch) * kp);
+        if (int rc = device->sync_inputs(stride, true))
+            return rc;
+
+        for (uint32_t s = 0; s < n_strips; ++s) {
+            const uint32_t n0 = s * strip_n;
+            const uint32_t chunk = min_u32(strip_n, n - n0);
+            const uint32_t lanes = device->lanes(chunk);
+            const uint32_t base = (ki * n_strips + s) * stride;
+            column_range cols[3]{};
+            rocket_job jobs[3]{};
+            uint32_t queued = 0;
+            int rc = 0;
+            for (; queued < lanes; ++queued) {
+                auto &ctx = device->lane(queued);
+                cols[queued] = split_columns(chunk, queued, lanes);
+                const uint32_t w_np = align_up(cols[queued].width);
+                if (!packed) {
+                    if ((rc = pack_weights_i8(ctx, ctx.weight_buf, cols[queued].width, kl, kp, k,
+                                              w + size_t(n0 + cols[queued].start) * k + k0)))
+                        break;
+                }
+                const auto &input = device->shared_vm ? device->input_buf : ctx.input_buf;
+                const auto &weight = packed ? packed->strips[base + queued] : ctx.weight_buf;
+                if ((rc = ctx.reserve(ctx.output_buf, m_batch * w_np * sizeof(int32_t))))
+                    break;
+                if ((rc = ctx.reserve(ctx.commands.buf, n_rtiles * command_bytes)))
+                    break;
+                if ((rc = ctx.sync(ctx.output_buf, true)))
+                    break;
+                if (ctx.commands.buf.device_owned && (rc = ctx.sync(ctx.commands.buf, false)))
+                    break;
+                memset(ctx.commands.key, 0, sizeof(ctx.commands.key));
+                auto *words = static_cast<uint64_t *>(ctx.commands.buf.ptr);
+                for (uint32_t ri = 0; ri < n_rtiles; ++ri) {
+                    const uint32_t r0 = ri * max_m, mr = min_u32(max_m, m_batch - r0);
+                    uint32_t sh = 0, sw = 0, sdb = 0;
+                    if (use_sdk)
+                        pick_int8_sdk_hw(mr, kp, sh, sw, sdb);
+                    const uint32_t cmd_addr = ctx.commands.buf.dma + ri * command_bytes;
+                    const uint32_t next_cmd =
+                        device->chained && ri + 1 < n_rtiles ? cmd_addr + command_bytes : 0;
+                    if (!emit_int8_task(words + size_t(ri) * command_words, mr, w_np, kp, input.dma + r0 * kp,
+                                        weight.dma, ctx.output_buf.dma + r0 * w_np * sizeof(int32_t),
+                                        next_cmd, true, use_sdk, sh, sw, sdb, false)) {
+                        rc = -EOVERFLOW;
+                        break;
+                    }
+                    ctx.commands.tasks[ri].regcmd = cmd_addr;
+                    ctx.commands.tasks[ri].regcmd_count = command_words;
+                }
+                if (rc)
+                    break;
+                if ((rc = ctx.sync(ctx.commands.buf, true)))
+                    break;
+                ctx.input_handles[0] = ctx.commands.buf.handle;
+                ctx.input_handles[1] = input.handle;
+                ctx.input_handles[2] = weight.handle;
+                jobs[queued].tasks = uintptr_t(ctx.commands.tasks);
+                jobs[queued].in_bo_handles = uintptr_t(ctx.input_handles);
+                jobs[queued].out_bo_handles = uintptr_t(&ctx.output_buf.handle);
+                jobs[queued].task_count = n_rtiles;
+                jobs[queued].task_struct_size = sizeof(rocket_task);
+                jobs[queued].in_bo_handle_count = 3;
+                jobs[queued].out_bo_handle_count = 1;
+                if (!device->shared_vm) {
+                    rocket_submit submit{uintptr_t(&jobs[queued]), 1, sizeof(rocket_job), 0};
+                    if ((rc = drm_ioctl(ctx.fd, _IOW('d', 0x41, rocket_submit), &submit))) {
+                        ctx.submit_failed = true;
+                        break;
+                    }
+                    if (ctx.profile)
+                        ++ctx.submissions;
+                }
+            }
+            if (device->shared_vm) {
+                if (rc)
+                    return rc;
+                rocket_submit submit{uintptr_t(jobs), lanes, sizeof(rocket_job),
+                                     device->chained ? rocket_chain : 0};
+                if (int err = drm_ioctl(device->fd, rocket_parallel, &submit)) {
+                    for (uint32_t i = 0; i < 3; ++i)
+                        device->lane(i).submit_failed = true;
+                    return err;
+                }
+                if (device->profile)
+                    for (uint32_t i = 0; i < lanes; ++i)
+                        ++device->lane(i).submissions;
+            }
+            for (uint32_t i = 0; i < queued; ++i) {
+                auto &ctx = device->lane(i);
+                if (ctx.output_buf.device_owned) {
+                    int wrc = ctx.sync(ctx.output_buf, false);
+                    if (wrc) {
+                        ctx.submit_failed = true;
+                        if (!rc)
+                            rc = wrc;
+                        continue;
+                    }
+                }
+                if (rc)
+                    continue;
+                const auto *c_out = static_cast<const int32_t *>(ctx.output_buf.ptr);
+                const uint32_t c_start = n0 + cols[i].start, c_w = cols[i].width, w_np = align_up(c_w);
+                const float *ws = packed
+                                      ? (packed->scales.empty() ? nullptr : packed->scales.data() + c_start)
+                                      : (w_scale ? w_scale + c_start : nullptr);
+                if (use_sdk) {
+                    for (uint32_t blk = 0; blk < m_batch / 4u; ++blk) {
+                        const uint32_t r_abs = blk * 4u, ri = r_abs / max_m, r0 = ri * max_m;
+                        const uint32_t mr = min_u32(max_m, m_batch - r0), rb = r_abs - r0;
+                        float sa[4][4] = {
+                            {scales_a[r_abs], scales_a[r_abs + 1], scales_a[r_abs + 2], scales_a[r_abs + 3]}};
+                        float *drow[4] = {c_batch + size_t(r_abs) * n + c_start,
+                                          c_batch + size_t(r_abs + 1) * n + c_start,
+                                          c_batch + size_t(r_abs + 2) * n + c_start,
+                                          c_batch + size_t(r_abs + 3) * n + c_start};
+                        const int32_t *srcs[1] = {c_out + size_t(r0) * w_np};
+                        dequant_4rows_sdk(srcs, 1, sa, ws, drow, mr, rb, c_w, ki > 0);
+                    }
+                } else {
+                    for (uint32_t r = 0; r < m_batch; ++r) {
+                        const int32_t *srcs[1] = {c_out + size_t(r) * w_np};
+                        dequant_row_1d(srcs, 1, &scales_a[r], ws, c_batch + size_t(r) * n + c_start, c_w,
+                                       ki > 0);
+                    }
+                }
+            }
+            if (rc)
+                return rc;
+        }
+    }
+    return 0;
+}
+
+static int multiply_i8(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k, const float *a,
+                       const int8_t *w, const freerknpu_weight *packed, const float *w_scale, float *c) {
+    if (!device || !a || !c || !freerknpu_supports_matmul(m, n, k))
+        return -EINVAL;
+    if (!packed && w_scale) {
+        for (uint32_t i = 0; i < n; ++i)
+            if (!std::isfinite(w_scale[i]))
+                return -ERANGE;
+    }
+    try {
+        std::lock_guard<std::mutex> guard(device->lock);
+        if (device->failed)
+            return -EIO;
+        if (device->lock_per_submit) {
+            std::lock_guard<std::mutex> session_guard(vendor_session_lock);
+            if (exclusive_sessions)
+                return -EBUSY;
+        }
+        shared_submit_guard submit_guard;
+        if (device->lock_per_submit) {
+            if (int rc = submit_guard.acquire())
+                return rc;
+            if (int rc = lock_fd(device->fd, LOCK_EX))
+                return rc;
+        }
+        int rc = 0;
+        const uint32_t sk = int8_slice_k(k);
+        const uint32_t max_kp = k > sk ? sk : int8_padded_depth(k);
+        const uint32_t tile_m = max_kp <= 2048u ? 128u : 64u;
+        const uint32_t batch_cap = device->use_rocket ? min_u32(512u, max_rocket_tasks * tile_m) : tile_m;
+        for (uint32_t row = 0; row < m && !rc;) {
+            uint32_t left = m - row;
+            uint32_t mb = min_u32(left, batch_cap);
+            // Keep SDK-eligible prefix separated from a tiny unaligned tail (<8 or odd).
+            if (left > tile_m && (mb & 3u) != 0)
+                mb &= ~3u;
+            if (device->use_rocket)
+                rc = run_i8_rocket(device, mb, n, k, a + size_t(row) * k, w, packed, w_scale,
+                                   c + size_t(row) * n);
+            else
+                rc = run_i8_vendor(device, mb, n, k, a + size_t(row) * k, w, packed, w_scale,
+                                   c + size_t(row) * n);
+            row += mb;
+        }
+        int sync_rc = device->sync_inputs(device->lanes(n), false);
+        if (sync_rc && rc >= 0)
+            rc = sync_rc;
+        if (device->lock_per_submit) {
+            int unlock_rc = lock_fd(device->fd, LOCK_UN);
+            if (!rc && unlock_rc)
+                rc = unlock_rc;
+        }
+        device->failed = rc < 0;
+        if (!rc && device->profile)
+            ++device->matmuls;
+        return rc == nonfinite_input ? -ERANGE : rc;
+    } catch (...) {
+        return -EIO;
+    }
+}
+
+int freerknpu_matmul_i8(freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k, const float *a,
+                        const int8_t *w, const float *w_scale, float *c) {
+    return !w || !valid_k(k) || !valid_n(n, k) ? -EINVAL
+                                               : multiply_i8(device, m, n, k, a, w, nullptr, w_scale, c);
+}
+
+int freerknpu_matmul_prepared_i8(freerknpu_device *device, uint32_t m, const float *a,
+                                 const freerknpu_weight *w, float *c) {
+    return !w || w->dev != device || !w->int8 ? -EINVAL
+                                              : multiply_i8(device, m, w->n, w->k, a, nullptr, w, nullptr, c);
+}
+
+int freerknpu_matmul_prepared_i8_multi(freerknpu_device *device, uint32_t m, const float *a, uint32_t count,
+                                       const freerknpu_weight *const *weights, float *const *outputs) {
+    if (!device || !a || !weights || !outputs || !count || count > 4u)
+        return -EINVAL;
+    if (count == 1u)
+        return freerknpu_matmul_prepared_i8(device, m, a, weights[0], outputs[0]);
+    const uint32_t k = weights[0] ? weights[0]->k : 0;
+    uint64_t sum_np = 0;
+    bool can_chain = !device->use_rocket;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto *w = weights[i];
+        if (!w || w->dev != device || !w->int8 || w->k != k || !outputs[i] ||
+            !freerknpu_supports_matmul(m, w->n, k))
+            return -EINVAL;
+        const uint32_t np = align_up(w->n);
+        if (w->n > w->i8_strip_n || np < 96u || w->domain != weights[0]->domain)
+            can_chain = false;
+        sum_np += np;
+    }
+    const uint32_t sk = int8_slice_k(k);
+    const uint32_t nk = 1u + (k - 1u) / sk;
+    const uint32_t max_kp = k > sk ? sk : int8_padded_depth(k);
+    const uint32_t tile_m = max_kp <= 2048u ? 128u : 64u;
+    if (!can_chain || sum_np * nk * min_u32(m, tile_m) * sizeof(int32_t) > int8_max_output_bytes) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (int rc = freerknpu_matmul_prepared_i8(device, m, a, weights[i], outputs[i]))
+                return rc;
+        }
+        return 0;
+    }
+    try {
+        std::lock_guard<std::mutex> guard(device->lock);
+        if (device->failed)
+            return -EIO;
+        if (device->lock_per_submit) {
+            std::lock_guard<std::mutex> session_guard(vendor_session_lock);
+            if (exclusive_sessions)
+                return -EBUSY;
+        }
+        shared_submit_guard submit_guard;
+        if (device->lock_per_submit) {
+            if (int rc = submit_guard.acquire())
+                return rc;
+            if (int rc = lock_fd(device->fd, LOCK_EX))
+                return rc;
+        }
+        int rc = 0;
+        for (uint32_t row = 0; row < m && !rc;) {
+            uint32_t left = m - row;
+            uint32_t mb = min_u32(left, tile_m);
+            if (left > tile_m && (mb & 3u) != 0)
+                mb &= ~3u;
+            float *out_row[4];
+            for (uint32_t i = 0; i < count; ++i)
+                out_row[i] = outputs[i] + size_t(row) * weights[i]->n;
+            rc = run_i8_vendor_multi(device, mb, k, a + size_t(row) * k, count, weights, out_row);
+            row += mb;
+        }
+        if (device->lock_per_submit) {
+            int unlock_rc = lock_fd(device->fd, LOCK_UN);
+            if (!rc && unlock_rc)
+                rc = unlock_rc;
+        }
+        device->failed = rc < 0;
+        if (!rc && device->profile)
+            device->matmuls += count;
+        return rc == nonfinite_input ? -ERANGE : rc;
+    } catch (...) {
+        return -EIO;
+    }
+}
+
+int freerknpu_weight_prepare_i8(freerknpu_device *device, uint32_t n, uint32_t k, const int8_t *w,
+                                const float *w_scale, freerknpu_weight **out) {
+    if (!out)
+        return -EINVAL;
+    *out = nullptr;
+    if (!device || !w || !valid_k(k) || !valid_n(n, k))
+        return -EINVAL;
+    if (w_scale) {
+        for (uint32_t i = 0; i < n; ++i)
+            if (!std::isfinite(w_scale[i]))
+                return -ERANGE;
+    }
+    try {
+        std::lock_guard<std::mutex> guard(device->lock);
+        if (device->failed)
+            return -EIO;
+        const uint32_t sk = int8_slice_k(k);
+        const uint32_t nk = 1u + (k - 1u) / sk;
+        const uint32_t strip_n = int8_bo_strip_n(device->use_rocket, k);
+        const uint32_t n_strips = 1u + (n - 1u) / strip_n;
+        const uint32_t stride = device->lanes(n);
+        std::vector<buffer> strips(size_t(nk) * n_strips * stride);
+        uint64_t total_weight_bytes = 0;
+        if (!device->use_rocket) {
+            for (uint32_t ki = 0; ki < nk; ++ki) {
+                const uint32_t k0 = ki * sk;
+                const uint32_t kl = min_u32(sk, k - k0);
+                const uint32_t kp = int8_padded_depth(kl);
+                for (uint32_t s = 0; s < n_strips; ++s) {
+                    const uint32_t n0 = s * strip_n;
+                    const uint32_t chunk = min_u32(strip_n, n - n0);
+                    uint64_t bo_bytes = uint64_t(align_up(chunk)) * kp;
+                    total_weight_bytes += (bo_bytes + page_bytes - 1) & ~uint64_t(page_bytes - 1);
+                }
+            }
+        }
+        const int32_t domain = device->use_rocket ? 0 : device->pick_domain(total_weight_bytes);
+        if (domain < 0)
+            return -ENOMEM;
+        auto *weight =
+            new (std::nothrow) freerknpu_weight{device, std::move(strips), n, k, device->weights, nullptr};
+        if (!weight)
+            return -ENOMEM;
+        weight->domain = domain;
+        weight->int8 = true;
+        weight->i8_strip_n = strip_n;
+        if (w_scale)
+            weight->scales.assign(w_scale, w_scale + n);
+        for (uint32_t ki = 0; ki < nk; ++ki) {
+            const uint32_t k0 = ki * sk;
+            const uint32_t kl = min_u32(sk, k - k0);
+            const uint32_t kp = int8_padded_depth(kl);
+            for (uint32_t s = 0; s < n_strips; ++s) {
+                const uint32_t n0 = s * strip_n;
+                const uint32_t chunk = min_u32(strip_n, n - n0);
+                const uint32_t lanes = device->lanes(chunk);
+                for (uint32_t i = 0; i < lanes; ++i) {
+                    const auto part = split_columns(chunk, i, lanes);
+                    const auto *src = w + size_t(n0 + part.start) * k + k0;
+                    if (int rc =
+                            pack_weights_i8(device->lane(i), weight->strips[(ki * n_strips + s) * stride + i],
+                                            part.width, kl, kp, k, src, domain)) {
+                        device->failed = rc < 0;
+                        device->release_weight(weight);
+                        return rc;
+                    }
+                }
+            }
+        }
+        *out = device->weights = weight;
+        return 0;
+    } catch (const std::bad_alloc &) {
+        return -ENOMEM;
+    } catch (...) {
+        return -EIO;
     }
 }

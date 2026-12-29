@@ -51,6 +51,20 @@ void freerknpu_weight_free(struct freerknpu_device *device, struct freerknpu_wei
 int freerknpu_matmul_prepared(struct freerknpu_device *device, uint32_t m, const uint16_t *a,
                               const struct freerknpu_weight *weight, float *c);
 
+// Synchronous C[M,N] = A[M,K] W[N,K]^T using dynamic per-row INT8 quantization
+// of finite float32 A and per-row scaled INT8 weights (W_real[j,p] = w[j,p] * w_scale[j]).
+// w_scale may be NULL to treat all weight scales as 1.0f.
+// M=1..4096, N>=1, K=1..16384. Arrays must be contiguous and must not overlap.
+int freerknpu_matmul_i8(struct freerknpu_device *device, uint32_t m, uint32_t n, uint32_t k, const float *a,
+                        const int8_t *w, const float *w_scale, float *c);
+int freerknpu_weight_prepare_i8(struct freerknpu_device *device, uint32_t n, uint32_t k, const int8_t *w,
+                                const float *w_scale, struct freerknpu_weight **out);
+int freerknpu_matmul_prepared_i8(struct freerknpu_device *device, uint32_t m, const float *a,
+                                 const struct freerknpu_weight *weight, float *c);
+int freerknpu_matmul_prepared_i8_multi(struct freerknpu_device *device, uint32_t m, const float *a,
+                                       uint32_t count, const struct freerknpu_weight *const *weights,
+                                       float *const *outputs);
+
 // Thread safety: calls on one device are serialized by an internal lock, so one device
 // may be shared between threads but gains no parallelism. Different devices are
 // independent. close and weight_free must not run concurrently with calls that use

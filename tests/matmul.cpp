@@ -397,6 +397,72 @@ static bool shared_device(freerknpu_device *dev, std::mt19937 &rng) {
     return results[0] && results[1];
 }
 
+static bool accuracy_i8(freerknpu_device *dev, std::mt19937 &rng) {
+    const Shape shapes[] = {
+        {1, 32, 32},    {1, 128, 896},   {1, 896, 4864},   {1, 4864, 896}, {8, 96, 512},
+        {16, 128, 896}, {128, 896, 896}, {128, 896, 4864}, {5, 33, 600},   {129, 97, 1024},
+    };
+    for (auto [m, n, k] : shapes) {
+        std::vector<float> a(size_t(m) * k), ws(n), out(size_t(m) * n, NAN);
+        std::vector<int8_t> w(size_t(n) * k);
+        // Use integer values in [-127, 127] with max=127 in each 2048-element K-slice so scale=1 is exact.
+        for (uint32_t r = 0; r < m; ++r) {
+            for (uint32_t p = 0; p < k; ++p)
+                a[size_t(r) * k + p] = float(int(rng() % 9) - 4);
+            for (uint32_t k0 = 0; k0 < k; k0 += 2048)
+                a[size_t(r) * k + k0] = 127.0f;
+        }
+        for (uint32_t j = 0; j < n; ++j) {
+            ws[j] = 0.25f * float((j % 4) + 1);
+            for (uint32_t p = 0; p < k; ++p)
+                w[size_t(j) * k + p] = int8_t(int(rng() % 7) - 3);
+        }
+        auto check = [&](const char *tag) {
+            for (uint32_t r = 0; r < m; ++r)
+                for (uint32_t j = 0; j < n; ++j) {
+                    int32_t acc = 0;
+                    for (uint32_t p = 0; p < k; ++p)
+                        acc += int32_t(a[size_t(r) * k + p]) * int32_t(w[size_t(j) * k + p]);
+                    float expected = float(acc) * ws[j];
+                    if (out[size_t(r) * n + j] != expected) {
+                        std::fprintf(stderr, "i8 %s M=%u N=%u K=%u [%u,%u] got %g expected %g\n", tag, m, n,
+                                     k, r, j, out[size_t(r) * n + j], expected);
+                        return false;
+                    }
+                }
+            return true;
+        };
+        if (freerknpu_matmul_i8(dev, m, n, k, a.data(), w.data(), ws.data(), out.data()) != 0 ||
+            !check("unprepared"))
+            return false;
+        freerknpu_weight *pw = nullptr;
+        if (freerknpu_weight_prepare_i8(dev, n, k, w.data(), ws.data(), &pw) != 0)
+            return false;
+        std::vector<uint16_t> a16(size_t(m) * k, 0);
+        if (freerknpu_matmul_prepared(dev, m, a16.data(), pw, out.data()) != -EINVAL) {
+            freerknpu_weight_free(dev, pw);
+            return false;
+        }
+        std::fill(out.begin(), out.end(), NAN);
+        int rc = freerknpu_matmul_prepared_i8(dev, m, a.data(), pw, out.data());
+        freerknpu_weight_free(dev, pw);
+        if (rc != 0 || !check("prepared"))
+            return false;
+    }
+
+    float bad_a[32]{}, bad_s[32]{}, out[32]{};
+    int8_t w0[32 * 32]{};
+    bad_a[0] = NAN;
+    if (freerknpu_matmul_i8(dev, 1, 32, 32, bad_a, w0, nullptr, out) != -ERANGE)
+        return false;
+    bad_a[0] = 0.0f;
+    bad_s[0] = INFINITY;
+    freerknpu_weight *pw_bad = nullptr;
+    if (freerknpu_weight_prepare_i8(dev, 32, 32, w0, bad_s, &pw_bad) != -ERANGE || pw_bad)
+        return false;
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 || (std::strcmp(argv[1], "rknpu") && std::strcmp(argv[1], "rocket"))) {
         std::fprintf(stderr, "usage: %s rknpu|rocket\n", argv[0]);
@@ -426,7 +492,17 @@ int main(int argc, char **argv) {
         {1, 33, 8193},    {9, 33, 11008},  {8, 32, 16384},   {4096, 1, 32},    {513, 1, 8193},
         {8, 8192, 8192},  {1, 8193, 8193},
     };
-    bool ok = rejects_invalid(dev) && precision(dev) && lifecycle(argv[1]);
+    bool ok = rejects_invalid(dev) && precision(dev) && lifecycle(argv[1]) && accuracy_i8(dev, rng);
+    // Wide decode INT8 (N >= 24576) must keep per-core N < 8192 so subsequent FP16 tasks stay in FP16 mode.
+    if (ok) {
+        const uint32_t wn = 24576, wk = 512;
+        std::vector<int8_t> wi(size_t(wn) * wk, 0);
+        std::vector<float> af(wk, 1.0f), ws(wn, 0.01f), cf(wn, NAN);
+        freerknpu_weight *pw = nullptr;
+        ok = freerknpu_weight_prepare_i8(dev, wn, wk, wi.data(), ws.data(), &pw) == 0 &&
+             freerknpu_matmul_prepared_i8(dev, 1, af.data(), pw, cf.data()) == 0;
+        freerknpu_weight_free(dev, pw);
+    }
     for (Shape shape : shapes) {
         if (!ok)
             break;
