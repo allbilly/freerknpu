@@ -554,6 +554,78 @@ static bool accuracy_i8(freerknpu_device *dev, std::mt19937 &rng) {
             ok = false;
             break;
         }
+        if (m == 1) {
+            const freerknpu_weight *wg3[3] = {pwg, pwu, pwg};
+            const freerknpu_weight *wu3[3] = {pwu, pwg, pwu};
+            const freerknpu_weight *wd3[3] = {pwd, pwd, pwd};
+            std::vector<float> mo0(n_out), mo1(n_out), mo2(n_out), mref(n_out);
+            float *mouts[3] = {mo0.data(), mo1.data(), mo2.data()};
+            if (freerknpu_moe_ffn_glu_i8(dev, 3, a.data(), wg3, wu3, wd3, FREERKNPU_GLU_SWIGLU, mouts)) {
+                ok = false;
+                break;
+            }
+            for (int e = 0; e < 3; ++e) {
+                if (freerknpu_ffn_glu_i8(dev, 1, a.data(), wg3[e], wu3[e], wd3[e], FREERKNPU_GLU_SWIGLU,
+                                         mref.data())) {
+                    ok = false;
+                    break;
+                }
+                float md = 0.0f;
+                for (uint32_t i = 0; i < n_out; ++i)
+                    md = std::max(md, std::fabs(mouts[e][i] - mref[i]));
+                if (md > 1e-4f) {
+                    std::fprintf(stderr, "i8 moe_ffn_glu e=%d max_diff=%g\n", e, md);
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok)
+                break;
+        }
+    }
+    if (ok) {
+        // Batched multi-token MoE FFN with mixed m=1 and SDK padded m_per_expert (up to 64 experts).
+        const uint32_t ne_b = 64;
+        std::vector<uint32_t> m_list(ne_b);
+        std::vector<std::vector<float>> in_b(ne_b), out_b(ne_b), ref_b(ne_b);
+        std::vector<const float *> in_ptrs(ne_b);
+        std::vector<float *> out_ptrs(ne_b);
+        std::vector<const freerknpu_weight *> wg_b(ne_b), wu_b(ne_b), wd_b(ne_b);
+        const uint32_t m_pat[4] = {1u, 5u, 12u, 16u};
+        for (uint32_t e = 0; e < ne_b; ++e) {
+            m_list[e] = m_pat[e & 3u];
+            in_b[e].resize(size_t(m_list[e]) * k_in);
+            out_b[e].resize(size_t(m_list[e]) * n_out);
+            ref_b[e].resize(size_t(m_list[e]) * n_out);
+            for (auto &v : in_b[e])
+                v = 0.05f * float(int(rng() % 21) - 10);
+            in_ptrs[e] = in_b[e].data();
+            out_ptrs[e] = out_b[e].data();
+            wg_b[e] = (e & 1u) ? pwu : pwg;
+            wu_b[e] = (e & 1u) ? pwg : pwu;
+            wd_b[e] = pwd;
+        }
+        if (freerknpu_moe_ffn_glu_batched_i8(dev, ne_b, m_list.data(), in_ptrs.data(), wg_b.data(),
+                                             wu_b.data(), wd_b.data(), FREERKNPU_GLU_SWIGLU,
+                                             out_ptrs.data())) {
+            std::fprintf(stderr, "i8 moe_ffn_glu_batched failed\n");
+            ok = false;
+        }
+        for (uint32_t e = 0; e < 8 && ok; ++e) {
+            if (freerknpu_ffn_glu_i8(dev, m_list[e], in_ptrs[e], wg_b[e], wu_b[e], wd_b[e],
+                                     FREERKNPU_GLU_SWIGLU, ref_b[e].data())) {
+                ok = false;
+                break;
+            }
+            float md = 0.0f;
+            for (size_t i = 0; i < ref_b[e].size(); ++i)
+                md = std::max(md, std::fabs(out_b[e][i] - ref_b[e][i]));
+            if (md > 1e-3f) {
+                std::fprintf(stderr, "i8 moe_ffn_glu_batched e=%u m=%u max_diff=%g\n", e, m_list[e], md);
+                ok = false;
+                break;
+            }
+        }
     }
     freerknpu_weight_free(dev, pwg);
     freerknpu_weight_free(dev, pwu);

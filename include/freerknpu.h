@@ -80,6 +80,20 @@ int freerknpu_ffn_swiglu_i8(struct freerknpu_device *device, uint32_t m, const f
 int freerknpu_ffn_glu_i8(struct freerknpu_device *device, uint32_t m, const float *a,
                          const struct freerknpu_weight *w_gate, const struct freerknpu_weight *w_up,
                          const struct freerknpu_weight *w_down, int glu_op, float *c);
+// Batched m=1 fused GLU FFN across n_experts active experts sharing input a[1, K_in].
+int freerknpu_moe_ffn_glu_i8(struct freerknpu_device *device, uint32_t n_experts, const float *a,
+                             const struct freerknpu_weight *const *w_gate,
+                             const struct freerknpu_weight *const *w_up,
+                             const struct freerknpu_weight *const *w_down, int glu_op, float *const *outputs);
+// Batched multi-token fused GLU FFN across n_experts active experts.
+// Expert e processes m_per_expert[e] rows from inputs[e][m_per_expert[e], K_in]
+// and writes outputs[e][m_per_expert[e], N_out].
+int freerknpu_moe_ffn_glu_batched_i8(struct freerknpu_device *device, uint32_t n_experts,
+                                     const uint32_t *m_per_expert, const float *const *inputs,
+                                     const struct freerknpu_weight *const *w_gate,
+                                     const struct freerknpu_weight *const *w_up,
+                                     const struct freerknpu_weight *const *w_down, int glu_op,
+                                     float *const *outputs);
 
 // Thread safety: calls on one device are serialized by an internal lock, so one device
 // may be shared between threads but gains no parallelism. Different devices are
