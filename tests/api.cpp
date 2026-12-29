@@ -34,7 +34,9 @@ int main() {
     if (freerknpu_matmul_i8(nullptr, 1, 32, 32, af, wi, nullptr, c) != -EINVAL ||
         freerknpu_weight_prepare_i8(nullptr, 32, 32, wi, nullptr, &weight) != -EINVAL || weight ||
         freerknpu_matmul_prepared_i8(nullptr, 1, af, nullptr, c) != -EINVAL ||
-        freerknpu_matmul_prepared_i8_multi(nullptr, 1, af, 1, nullptr, nullptr) != -EINVAL) {
+        freerknpu_matmul_prepared_i8_multi(nullptr, 1, af, 1, nullptr, nullptr) != -EINVAL ||
+        freerknpu_ffn_swiglu_i8(nullptr, 1, af, nullptr, nullptr, nullptr, c) != -EINVAL ||
+        freerknpu_ffn_glu_i8(nullptr, 1, af, nullptr, nullptr, nullptr, FREERKNPU_GLU_GEGLU, c) != -EINVAL) {
         return 1;
     }
     freerknpu_weight_free(nullptr, nullptr);
