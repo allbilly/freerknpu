@@ -212,6 +212,10 @@ jobs:
         id: ppl
         run: |
           GITHUB_STEP_SUMMARY="$REPORT_DIR/quality" bash scripts/ci_ppl.sh "${{ matrix.driver }}" "$HOME/.cache/freerknpu/models/SmolLM2-135M-Instruct-F16.gguf" 100
+      - name: Parakeet TDT 0.6B F16 transcription via whisper.cpp parakeet-cli
+        id: parakeet
+        run: |
+          GITHUB_STEP_SUMMARY="$REPORT_DIR/quality" bash scripts/ci_parakeet.sh --driver "${{ matrix.driver }}"
       - name: Verify large row batches in the adapter
         run: grep -E 'MUL_MAT\(type_a=f16,type_b=f32,m=1,n=3072,k=8,.*OK' .ci/llama-test-backend-ops.log
       - name: Baseline adapter MUL_MAT smoke test
@@ -303,6 +307,7 @@ jobs:
             .ci/build/bench-*.log
             .ci/build/perf-*.tsv
             .ci/llama-*.log
+            .ci/parakeet*.log
             .ci/perf-*.log
             .ci/perf-step.log
             .ci/diagnostics
