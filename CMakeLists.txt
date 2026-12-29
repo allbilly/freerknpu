@@ -48,11 +48,19 @@ install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/freerknpuConfigVersion.cmake
     DESTINATION ${pkg})
 install(FILES include/freerknpu.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES include/freerknpu/neon.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/freerknpu)
 install(FILES
     LICENSE
     LICENSES/rk3588-matmul-bench-ISC.txt
     DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/freerknpu)
 if(BUILD_TESTING)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+        add_executable(test-neon tests/neon.cpp)
+        target_compile_features(test-neon PRIVATE cxx_std_17)
+        target_link_libraries(test-neon PRIVATE freerknpu)
+        add_test(NAME neon COMMAND test-neon)
+    endif()
+
     add_executable(test-api tests/api.cpp)
     target_compile_features(test-api PRIVATE cxx_std_17)
     target_link_libraries(test-api PRIVATE freerknpu)
