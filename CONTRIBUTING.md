@@ -195,6 +195,17 @@ The check requires `curl`, `unzip` and Python 3. Missing or invalid estimates
 fail, as does an absolute difference above 1% of CPU perplexity. A separate
 check compares 16 greedy token IDs with forced NPU placement against CPU-only.
 
+After the perplexity check, both boards run `scripts/ci_parakeet.sh` with the
+matrix driver. It downloads the checksum-verified Parakeet TDT 0.6B v3 F16
+GGUF (the smallest Parakeet model; F16 is the smallest NPU-offloadable
+quantization), builds whisper.cpp `parakeet-cli` at a pinned commit, and
+transcribes the bundled JFK sample on CPU (`-ng`, `GGML_BACKEND_PATH` pinned
+empty so a plugin beside `parakeet-cli` cannot leak into the control) and on
+FreeRKNPU via the dynamic plugin built by the paired build. The CPU and NPU
+transcripts must be byte-identical and the NPU run must report nonzero
+matmuls and submissions. The summary reports CPU and FreeRKNPU total times,
+words/s and the speedup.
+
 Routine runs measure one paired round. Select `three_rounds` on manual
 hardware dispatch for median throughput, min–max range and median paired
 speedup. CPU results under thermal limits are indicative. Before replacing
